@@ -1,4 +1,5 @@
 import { configCache } from '../../lib/cache.js';
+import { buildCityTopic } from '../push/topics.js';
 import { AppError } from '../../lib/errors.js';
 import {
   AdminAuditLog,
@@ -17,6 +18,7 @@ import type { z } from 'zod';
 import { serviceAreaFor } from '../zones/service.js';
 import { getMapsConfig } from '../maps/config.js';
 import { getDispatchConfig } from '../dispatch/config.js';
+import { DEFAULT_AGE_CONFIG, type AgeConfig } from '../auth/age.js';
 
 type ConfigKey = z.infer<typeof configKeySchema>;
 type BootstrapQuery = z.infer<typeof bootstrapQuerySchema>;
@@ -28,6 +30,22 @@ async function getSingleton(key: ConfigKey): Promise<ConfigSingletonDoc | null> 
   const doc = await ConfigSingleton.findOne({ key });
   if (doc) configCache.set(cacheKey, doc);
   return doc;
+}
+
+function ageConfigFrom(raw: unknown): AgeConfig {
+  const r = (raw ?? {}) as Partial<AgeConfig>;
+  const pick = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+  return {
+    minSignupAge: pick(r.minSignupAge, DEFAULT_AGE_CONFIG.minSignupAge),
+    studentMinAge: pick(r.studentMinAge, DEFAULT_AGE_CONFIG.studentMinAge),
+    studentMaxAge: pick(r.studentMaxAge, DEFAULT_AGE_CONFIG.studentMaxAge),
+  };
+}
+
+/** Live age cutoffs (MIN_SIGNUP_AGE, STUDENT_MIN_AGE, STUDENT_MAX_AGE). Falls back to defaults if never set. */
+export async function getAgeConfig(): Promise<AgeConfig> {
+  const doc = await getSingleton('app_config_customer');
+  return ageConfigFrom((doc?.value as { age?: unknown } | undefined)?.age);
 }
 
 /** Raw stored value for a config key (cached, invalidated on patch). undefined when never set. */
@@ -42,17 +60,26 @@ export async function getConfig(key: ConfigKey) {
   return { key: doc.key, version: doc.version, value: doc.value };
 }
 
-export async function patchConfig(actor: string, key: ConfigKey, rawValue: unknown) {
+export async function patchConfig(actor: string, key: ConfigKey, rawValue: unknown, expectedVersion?: number) {
   const value = validateConfigValue(key, rawValue);
   const existing = await ConfigSingleton.findOne({ key });
   const before = existing ? { version: existing.version, value: existing.value } : null;
   const version = (existing?.version ?? 0) + 1;
+  const conflict = () =>
+    new AppError('VERSION_CONFLICT', 'Someone else saved this setting first. Reload to see their change, then edit again.', 409);
+  if (existing && expectedVersion !== undefined && existing.version !== expectedVersion) throw conflict();
 
-  const doc = await ConfigSingleton.findOneAndUpdate(
-    { key },
-    { key, version, value },
-    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true },
-  );
+  // Compare-and-swap: only replaces the exact version we read, so two admins cannot silently overwrite each other.
+  let doc;
+  try {
+    doc = existing
+      ? await ConfigSingleton.findOneAndUpdate({ key, version: existing.version }, { key, version, value }, { returnDocument: 'after' })
+      : await ConfigSingleton.create({ key, version, value });
+  } catch (e: unknown) {
+    if (e && typeof e === 'object' && (e as { code?: number }).code === 11000) throw conflict();
+    throw e;
+  }
+  if (!doc) throw conflict();
 
   configCache.invalidate(`cfg:${key}`);
   configCache.invalidatePrefix('bootstrap:');
@@ -213,6 +240,8 @@ export async function bootstrap(query: BootstrapQuery) {
         ? await serviceAreaFor(query.app, { lat: query.lat, lng: query.lng })
         : null,
     home: query.app === 'customer' ? appValue.home : undefined,
+    /** Customer only: age cutoffs so the app stays in sync without a release. Server re-checks everything. */
+    age: query.app === 'customer' ? ageConfigFrom(appValue.age) : undefined,
     /** Client hints for the search screen (server still enforces min chars). */
     maps: {
       autocompleteMinChars: mapsCfg.autocompleteMinChars,
@@ -228,7 +257,7 @@ export async function bootstrap(query: BootstrapQuery) {
     support: supportValue,
     languages: (appValue.languages as string[]) ?? ['en', 'te'],
     topics: {
-      city: city ? `city_${city.slug}_${query.app}` : undefined,
+      city: city ? buildCityTopic(city.slug, query.app) : undefined,
       segments: [] as string[],
     },
     kycDocuments:

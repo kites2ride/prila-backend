@@ -139,12 +139,19 @@ const rideSchema = new Schema(
     senderContactViews: { type: Number, default: 0 },
     startOtpHash: { type: String },
     startOtpHint: { type: String }, // never return full OTP after assign except to rider once
+    /** Every pilot this ride was ever offered to (history; also the "do not offer again" list). */
     offeredPilotIds: [{ type: Schema.Types.ObjectId, ref: 'Pilot' }],
+    /** Only the pilots in the offer that is open RIGHT NOW. accept / skip / the offers list check this, not the history. */
+    currentBatchPilotIds: [{ type: Schema.Types.ObjectId, ref: 'Pilot' }],
+    /** Monotonic dispatch generation: each search loop claims the next number, so a stale timer from an older loop does nothing. */
+    dispatchGen: { type: Number, default: 0 },
     skippedPilotIds: [{ type: Schema.Types.ObjectId, ref: 'Pilot' }],
     matchingAttempt: { type: Number, default: 0 },
     searchExpiresAt: { type: Date },
     acceptDeadlineAt: { type: Date },
     pickupEtaSec: { type: Number },
+    /** Set once when the rider has been told the Captain is almost there (RIDE_NEARBY). */
+    nearbyNotifiedAt: { type: Date },
     shakti: { type: Boolean, default: false },
     idempotencyKey: { type: String, index: true },
     cancelReasonCode: { type: String },
@@ -184,6 +191,13 @@ rideSchema.index({ riderId: 1, status: 1 });
 /** A rider's newest rides first: recent places, trip history. Without it Mongo loads and sorts ALL of a rider's rides. */
 rideSchema.index({ riderId: 1, createdAt: -1 });
 rideSchema.index({ pilotId: 1, status: 1 });
+/** One booking per (rider, idempotency key): a retried or double-tapped Book returns the same ride, never a second one. */
+rideSchema.index(
+  { riderId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } },
+);
+/** Sweeper: stale searching / requested rides. */
+rideSchema.index({ status: 1, searchExpiresAt: 1 });
 
 const quoteSchema = new Schema(
   {

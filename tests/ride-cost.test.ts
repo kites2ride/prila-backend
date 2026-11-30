@@ -164,7 +164,8 @@ describe('Google calls per ride (Step 7)', () => {
     const usage = (
       await app.inject({ method: 'GET', url: '/api/v1/admin/maps/usage', headers: { authorization: `Bearer ${admin}` } })
     ).json().data;
-    expect(usage.googleCalls).toEqual({ autocomplete: 2, placeDetails: 1, reverseGeocode: 1, computeRoutes: 2 });
+    // searchText / forwardGeocode are the admin place-search ops: a rider's trip never makes one.
+    expect(usage.googleCalls).toEqual({ autocomplete: 2, placeDetails: 1, reverseGeocode: 1, computeRoutes: 2, searchText: 0, forwardGeocode: 0 });
   });
 
   it('a repeat rider who picks a recent / saved place and books a bike = 1 Google call', async () => {

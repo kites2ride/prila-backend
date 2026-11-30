@@ -151,26 +151,58 @@ export async function listCities() {
       timezone: c.timezone,
       center: { lng: coords[0] ?? 0, lat: coords[1] ?? 0 },
       services: c.services,
+      version: c.version ?? 1,
       pricing: readCityPricing(c.pricing),
     };
   });
 }
 
 export async function upsertCity(actor: string, body: z.infer<typeof cityUpsertSchema>, id?: string) {
+  const before = id ? await City.findById(id).lean() : null;
+  if (id && !before) throw new AppError('NOT_FOUND', 'City not found', 404);
+  let center = body.center;
+  if (!center) {
+    const cur = before?.center?.coordinates;
+    if (cur && cur.length === 2) {
+      center = { lng: cur[0]!, lat: cur[1]! };
+    } else {
+      // New city without a pin: the server finds the town ("Nekkonda" -> "Nekkonda, India").
+      const { adminGeocode } = await import('../maps/service.js');
+      const found = await adminGeocode(actor, `${body.name}, India`);
+      if (!found) {
+        throw new AppError('VALIDATION_ERROR', `Could not find "${body.name}" on the map. Check the spelling or drop a pin.`, 400);
+      }
+      center = { lat: found.lat, lng: found.lng };
+    }
+  }
   const payload = {
     name: body.name,
     slug: body.slug,
     enabled: body.enabled,
     timezone: body.timezone,
-    center: { type: 'Point' as const, coordinates: [body.center.lng, body.center.lat] },
+    center: { type: 'Point' as const, coordinates: [center.lng, center.lat] },
     services: body.services,
     ...(body.pricing ? { pricing: body.pricing } : {}),
   };
-  const before = id ? await City.findById(id).lean() : null;
-  const doc = id
-    ? await City.findByIdAndUpdate(id, payload, { returnDocument: 'after' })
-    : await City.create(payload);
-  if (!doc) throw new AppError('NOT_FOUND', 'City not found', 404);
+  const cityConflict = () => new AppError('VERSION_CONFLICT', 'Someone else changed this city. Reload and try again.', 409);
+  if (before && body.expectedVersion !== undefined && (before.version ?? 1) !== body.expectedVersion) throw cityConflict();
+  let doc;
+  try {
+    doc = id
+      ? await City.findOneAndUpdate(
+          // legacy cities (before versioning) have no version field
+          before?.version == null ? { _id: id, version: { $exists: false } } : { _id: id, version: before.version },
+          before?.version == null ? { $set: { ...payload, version: 2 } } : { $set: payload, $inc: { version: 1 } },
+          { returnDocument: 'after' },
+        )
+      : await City.create({ ...payload, version: 1 });
+  } catch (e: unknown) {
+    if (e && typeof e === 'object' && (e as { code?: number }).code === 11000) {
+      throw new AppError('CITY_SLUG_TAKEN', 'A city with that short ID already exists. Pick another.', 409);
+    }
+    throw e;
+  }
+  if (!doc) throw cityConflict();
   configCache.invalidatePrefix('bootstrap:');
   invalidateZoneCaches();
   await AdminAuditLog.create({
@@ -180,7 +212,7 @@ export async function upsertCity(actor: string, body: z.infer<typeof cityUpsertS
     before,
     after: doc.toObject(),
   });
-  return { id: String(doc._id), slug: doc.slug };
+  return { id: String(doc._id), slug: doc.slug, center: { lat: center.lat, lng: center.lng } };
 }
 
 export async function listZones(cityId?: string) {
@@ -225,6 +257,18 @@ export async function upsertZone(actor: string, body: z.infer<typeof zoneUpsertS
   };
   const before = id ? await Zone.findById(id).lean() : null;
   if (id && !before) throw new AppError('NOT_FOUND', 'Zone not found', 404);
+  // Last-zone guard: with no enabled service zone left, enforcement switches itself OFF and booking opens
+  // everywhere. Never let one edit do that by accident.
+  if (before && before.enabled && (before.type ?? 'service') === 'service' && (!payload.enabled || payload.type === 'blocked')) {
+    const others = await Zone.countDocuments({ _id: { $ne: id }, enabled: true, type: { $ne: 'blocked' } });
+    if (others === 0) {
+      throw new AppError(
+        'LAST_SERVICE_ZONE',
+        'This is the last active service zone. Switching it off would turn the service area off and open booking everywhere. Add another service zone first.',
+        409,
+      );
+    }
+  }
   if (before && body.expectedVersion !== undefined && (before.version ?? 1) !== body.expectedVersion) {
     throw new AppError('VERSION_CONFLICT', 'Someone else changed this zone. Reload and try again.', 409);
   }
@@ -246,6 +290,32 @@ export async function upsertZone(actor: string, body: z.infer<typeof zoneUpsertS
     after: doc.toObject(),
   });
   return { id: String(doc._id), version: doc.version, areaKm2: doc.areaKm2 };
+}
+
+/** Delete a zone for good (the audit log keeps its full shape). Same safety net as disabling the last service zone. */
+export async function deleteZone(actor: string, id: string, expectedVersion?: number) {
+  if (!Types.ObjectId.isValid(id)) throw new AppError('NOT_FOUND', 'Zone not found', 404);
+  const before = await Zone.findById(id).lean();
+  if (!before) throw new AppError('NOT_FOUND', 'Zone not found', 404);
+  if (expectedVersion !== undefined && (before.version ?? 1) !== expectedVersion) {
+    throw new AppError('VERSION_CONFLICT', 'Someone else changed this zone. Reload and try again.', 409);
+  }
+  if (before.enabled && (before.type ?? 'service') === 'service') {
+    const others = await Zone.countDocuments({ _id: { $ne: id }, enabled: true, type: { $ne: 'blocked' } });
+    if (others === 0) {
+      throw new AppError(
+        'LAST_SERVICE_ZONE',
+        'This is the last active service zone. Deleting it would turn the service area off and open booking everywhere. Add another service zone first.',
+        409,
+      );
+    }
+  }
+  // version-checked delete: loses cleanly if someone edited it between our read and now
+  const res = await Zone.deleteOne({ _id: id, ...(before.version == null ? { version: { $exists: false } } : { version: before.version }) });
+  if (!res.deletedCount) throw new AppError('VERSION_CONFLICT', 'Someone else changed this zone. Reload and try again.', 409);
+  invalidateZoneCaches();
+  await AdminAuditLog.create({ actor, action: 'zone.delete', key: 'zone', before, after: null });
+  return { id };
 }
 
 export async function listServices() {
@@ -309,16 +379,30 @@ export async function listFareRules(cityId?: string) {
 }
 
 export async function upsertFareRule(actor: string, body: z.infer<typeof fareUpsertSchema>) {
+  const { expectedVersion, ...rule } = body;
   const before = await FareRule.findOne({
     cityId: body.cityId,
     serviceType: body.serviceType,
   }).lean();
+  const fareConflict = () =>
+    new AppError('VERSION_CONFLICT', 'Someone else changed this fare rule. Reload and try again.', 409);
+  if (before && expectedVersion !== undefined && (before.version ?? 1) !== expectedVersion) throw fareConflict();
   const version = (before?.version ?? 0) + 1;
-  const doc = await FareRule.findOneAndUpdate(
-    { cityId: body.cityId, serviceType: body.serviceType },
-    { ...body, version },
-    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true },
-  );
+  let doc;
+  try {
+    doc = before
+      ? await FareRule.findOneAndUpdate(
+          // Compare-and-swap on the version we just read.
+          { cityId: body.cityId, serviceType: body.serviceType, version: before.version },
+          { ...rule, version },
+          { returnDocument: 'after' },
+        )
+      : await FareRule.create({ ...rule, version });
+  } catch (e: unknown) {
+    if (e && typeof e === 'object' && (e as { code?: number }).code === 11000) throw fareConflict();
+    throw e;
+  }
+  if (!doc) throw fareConflict();
   await AdminAuditLog.create({
     actor,
     action: 'fare.upsert',

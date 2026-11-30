@@ -60,7 +60,7 @@ export async function appRoutes(app: FastifyInstance) {
       const key = configKeySchema.parse((req.params as { key: string }).key);
       const body = patchConfigSchema.parse(req.body);
       const actor = req.user.sub;
-      const data = await appService.patchConfig(actor, key, body.value);
+      const data = await appService.patchConfig(actor, key, body.value, body.expectedVersion);
       return reply.send(ok(data));
     },
   );

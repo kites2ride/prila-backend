@@ -58,7 +58,8 @@ export async function ledgerRoutes(app: FastifyInstance) {
   app.get('/admin/pilots', { preHandler: authenticateAdmin }, async (req, reply) => {
     const q = pageSchema.parse(req.query);
     const status = (req.query as { status?: string }).status;
-    const data = await ledger.listPilots(status, q.page, q.limit);
+    const shakti = (req.query as { shakti?: string }).shakti === '1';
+    const data = await ledger.listPilots(status, q.page, q.limit, shakti);
     return reply.send(ok(data));
   });
 

@@ -7,6 +7,7 @@ Node.js 22 + Fastify + TypeScript (ESM) + MongoDB/Mongoose + Zod + Socket.io.
 ```bash
 cp .env.example .env
 # edit JWT_SECRET, ADMIN_LOGINS, MONGODB_URI
+# production ADMIN_LOGINS values must be hashes: npm run hash-password -- "<password>"
 npm install
 npm run seed
 npm run dev

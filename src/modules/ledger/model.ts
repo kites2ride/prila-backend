@@ -50,6 +50,22 @@ const pilotWalletSchema = new Schema(
     lifetimeNetPaise: { type: Number, default: 0 },
     lifetimeCommissionPaise: { type: Number, default: 0 },
     lifetimeTrips: { type: Number, default: 0 },
+    /**
+     * Rides already added to this wallet (last 500). The wallet update itself is conditioned on "this ride is not
+     * in the list", so a ride can never be credited twice even if two settle calls run at the same instant.
+     */
+    settledRides: { type: [String], default: [], select: false },
+  },
+  { timestamps: true },
+);
+
+/** One row per ride settlement, inserted FIRST (unique key `settle:<rideId>`): the first caller owns the settlement. */
+const settlementClaimSchema = new Schema(
+  {
+    key: { type: String, required: true, unique: true },
+    rideId: { type: String, required: true },
+    startedAt: { type: Date, required: true },
+    doneAt: { type: Date },
   },
   { timestamps: true },
 );
@@ -94,6 +110,7 @@ const incentiveRuleSchema = new Schema(
 
 export const LedgerEntry = model('LedgerEntry', ledgerEntrySchema);
 export const PilotWallet = model('PilotWallet', pilotWalletSchema);
+export const SettlementClaim = model('SettlementClaim', settlementClaimSchema, 'settlement_claims');
 export const PayoutRequest = model('PayoutRequest', payoutRequestSchema);
 export const IncentiveRule = model('IncentiveRule', incentiveRuleSchema);
 

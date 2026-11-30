@@ -3,93 +3,200 @@ import { AppError } from '../../lib/errors.js';
 import { AdminAuditLog, City } from '../app/model.js';
 import { getConfigValue } from '../app/service.js';
 import { Pilot } from '../auth/model.js';
+import { ageFromDob } from '../auth/age.js';
 import { signedGetUrl } from '../uploads/service.js';
+import { resolveDocs, validateMeta, type DocDef } from './docs.js';
 
-type DocDef = { id: string; label: string; required: boolean };
 type VehicleType = 'bike' | 'auto' | 'parcel' | 'logistics';
 
-/** Server-driven list of documents per vehicle (admin → App config → kycDocumentsByVehicle). */
+export const MIN_PILOT_AGE = 18;
+
+/** Statuses in which a pilot may still change their application. */
+const EDITABLE: Array<'not_started' | 'rejected'> = ['not_started', 'rejected'];
+
+/** Server-driven list of documents per vehicle (admin → App config), resolved against the catalog in docs.ts. */
 export async function requiredDocs(vehicleType: string): Promise<DocDef[]> {
-  const cfg = (await getConfigValue('app_config_pilot')) as { kycDocumentsByVehicle?: Record<string, DocDef[]> } | undefined;
-  return cfg?.kycDocumentsByVehicle?.[vehicleType] ?? [];
+  const cfg = (await getConfigValue('app_config_pilot')) as
+    | { kycDocumentsByVehicle?: Record<string, Array<{ id: string; label?: string; required?: boolean }>> }
+    | undefined;
+  return resolveDocs(vehicleType, cfg?.kycDocumentsByVehicle?.[vehicleType]);
 }
 
-/** Indian registration numbers, spaces / dashes removed: TS03AB1234, TS03A1234, 22BH1234AA. */
-export function normalizeVehicleNumber(raw: string): string {
-  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+/** Mongoose gives a Map on documents and a plain object on lean reads. */
+function metaObj(m: unknown): Record<string, string> {
+  if (!m) return {};
+  return m instanceof Map ? Object.fromEntries(m) : { ...(m as Record<string, string>) };
 }
-const VEHICLE_NO = /^([A-Z]{2}\d{1,2}[A-Z]{0,3}\d{1,4}|\d{2}BH\d{4}[A-Z]{1,2})$/;
 
 function assertObjectId(id: string) {
   if (!Types.ObjectId.isValid(id)) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
 }
 
-async function notifyPilot(pilotId: string, title: string, body: string) {
-  try {
-    const { pushToUser } = await import('../push/devices.js');
-    const { createInboxNotification } = await import('../push/inbox.js');
-    const data = { deepLink: 'prilapilot://kyc' };
-    await pushToUser('pilot', pilotId, title, body, data);
-    await createInboxNotification({ userId: pilotId, typ: 'pilot', title, body, data });
-  } catch {
-    /* push is best-effort */
-  }
+async function notifyPilot(pilotId: string, event: 'KYC_APPROVED' | 'KYC_REJECTED', reason?: string) {
+  const { notifyEvent } = await import('../push/notificationService.js');
+  await notifyEvent(event, pilotId, { reason });
+}
+
+/** Details can be edited only before the first submit or after a rejection (never while under review / once approved). */
+function assertEditable(kycStatus: string | null | undefined) {
+  if (kycStatus === 'pending') throw new AppError('KYC_PENDING', 'Your documents are already under review', 409);
+  if (kycStatus === 'approved') throw new AppError('KYC_APPROVED', 'Your documents are already approved', 409);
 }
 
 /* ───────────────────────── pilot side ───────────────────────── */
 
-export async function submit(
-  pilotId: string,
-  body: { name: string; vehicleType: VehicleType; vehicleNumber: string; documents: Record<string, string> },
-) {
-  const pilot = await Pilot.findById(pilotId);
+export type OnboardingProfile = {
+  language?: 'en' | 'te';
+  citySlug: string;
+  vehicleType: VehicleType;
+  name: string;
+  dob: string;
+  gender: 'female' | 'male' | 'other';
+  referralCode?: string;
+};
+
+/** Saves the sign-up details (language, city, vehicle, name, DOB 18+, gender, referral). Safe to call repeatedly. */
+export async function saveProfile(pilotId: string, body: OnboardingProfile) {
+  const pilot = await Pilot.findById(pilotId).lean();
   if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
-  if (pilot.kycStatus === 'pending') throw new AppError('KYC_PENDING', 'Your documents are already under review', 409);
-  if (pilot.kycStatus === 'approved') throw new AppError('KYC_APPROVED', 'Your documents are already approved', 409);
+  assertEditable(pilot.kycStatus);
 
-  const vehicleNumber = normalizeVehicleNumber(body.vehicleNumber);
-  if (!VEHICLE_NO.test(vehicleNumber)) {
-    throw new AppError('VALIDATION_ERROR', 'Enter the vehicle number as on the RC, e.g. TS03AB1234', 400);
+  const city = await City.findOne({ slug: body.citySlug, enabled: true }).select('_id slug services').lean();
+  if (!city) throw new AppError('VALIDATION_ERROR', 'We are not in that city yet', 400);
+  if (city.services?.length && !city.services.includes(body.vehicleType)) {
+    throw new AppError('VALIDATION_ERROR', 'That service is not available in this city yet', 400);
   }
+  const dob = new Date(`${body.dob}T00:00:00.000Z`);
+  const age = ageFromDob(dob);
+  if (age === null || age > 100) throw new AppError('DOB_INVALID', 'Enter a valid date of birth', 400);
+  if (age < MIN_PILOT_AGE) throw new AppError('UNDERAGE', `You must be ${MIN_PILOT_AGE} or older to drive with Prila`, 400);
 
-  const defs = await requiredDocs(body.vehicleType);
-  const known = new Set(defs.map((d) => d.id));
+  // A different vehicle needs a different document list: keep the documents both lists share (selfie, DL, ...)
+  // and drop the rest, so a pilot who switched bike -> auto is not asked for, or approved on, stale documents.
+  const vehicleChanged = !!pilot.vehicleType && pilot.vehicleType !== body.vehicleType;
+  const keepIds = vehicleChanged ? (await requiredDocs(body.vehicleType)).map((d) => d.id) : [];
 
-  const prefix = `kyc/${pilotId}/`;
-  const docs: Array<{ docId: string; key: string; uploadedAt: Date }> = [];
-  for (const [docId, key] of Object.entries(body.documents)) {
-    if (!known.has(docId)) throw new AppError('VALIDATION_ERROR', `Unknown document ${docId}`, 400);
-    // Only files this pilot uploaded through /uploads/presign (blocks pointing at someone else's file).
-    if (!key.startsWith(prefix) || key.includes('..')) {
-      throw new AppError('VALIDATION_ERROR', 'Please upload the document again', 400);
-    }
-    docs.push({ docId, key, uploadedAt: new Date() });
-  }
-
-  // Re-applying after a rejection: keep the documents the admin did not mark as wrong,
-  // so the pilot only re-uploads the wrong ones (works after a reinstall too).
-  if (pilot.kycStatus === 'rejected') {
-    const wrong = new Set(pilot.kycRejectedDocs ?? []);
-    for (const old of pilot.kycDocs ?? []) {
-      if (known.has(old.docId) && !wrong.has(old.docId) && !docs.some((d) => d.docId === old.docId)) {
-        docs.push({ docId: old.docId, key: old.key, uploadedAt: old.uploadedAt ?? new Date() });
-      }
-    }
-  }
-
-  const missing = defs.filter((d) => d.required && !docs.some((k) => k.docId === d.id)).map((d) => d.label);
-  if (missing.length) throw new AppError('KYC_DOCS_MISSING', `Please upload: ${missing.join(', ')}`, 400);
-
-  const updated = await Pilot.findOneAndUpdate(
-    { _id: pilotId, kycStatus: { $in: ['not_started', 'rejected'] } },
+  // One conditional update: it only applies while the application is still editable, so a submit that lands
+  // between our check above and this write cannot be changed underneath the reviewer.
+  const res = await Pilot.updateOne(
+    { _id: pilotId, kycStatus: { $in: EDITABLE } },
     {
       $set: {
-        name: body.name.trim(),
+        ...(body.language ? { language: body.language } : {}),
+        cityId: city._id,
+        citySlug: city.slug,
         vehicleType: body.vehicleType,
-        vehicleNumber,
-        kycDocs: docs,
+        name: body.name,
+        dob,
+        declaredGender: body.gender,
+        referredByCode: body.referralCode ? body.referralCode.toUpperCase() : undefined,
+      },
+      ...(vehicleChanged
+        ? { $pull: { kycDocs: { docId: { $nin: keepIds } }, kycRejectedDocs: { $nin: keepIds } } }
+        : {}),
+    },
+  );
+  if (!res.matchedCount) assertEditable((await Pilot.findById(pilotId).select('kycStatus').lean())?.kycStatus);
+  return status(pilotId);
+}
+
+/** Enabled cities the pilot can pick at sign-up. */
+export async function openCities() {
+  const rows = await City.find({ enabled: true }).sort({ name: 1 }).select('name slug services').lean();
+  return rows.map((c) => ({ slug: c.slug, name: c.name, services: c.services ?? [] }));
+}
+
+/**
+ * Saves ONE document the moment it is uploaded, so a pilot who loses signal or closes the app keeps
+ * everything already uploaded. Photos must be this pilot's own files from /uploads/presign.
+ */
+export async function saveDocument(
+  pilotId: string,
+  docId: string,
+  body: { key: string; backKey?: string; meta?: Record<string, unknown> },
+) {
+  const pilot = await Pilot.findById(pilotId).lean();
+  if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
+  assertEditable(pilot.kycStatus);
+  if (!pilot.vehicleType) throw new AppError('KYC_PROFILE_MISSING', 'Choose your vehicle first', 400);
+
+  const def = (await requiredDocs(pilot.vehicleType)).find((d) => d.id === docId);
+  if (!def) throw new AppError('VALIDATION_ERROR', `Unknown document ${docId}`, 400);
+  if (def.sides === 2 && !body.backKey) throw new AppError('VALIDATION_ERROR', `${def.label}: upload the back side too`, 400);
+  if (def.sides === 1 && body.backKey) throw new AppError('VALIDATION_ERROR', `${def.label}: only one photo is needed`, 400);
+
+  const prefix = `kyc/${pilotId}/`;
+  for (const k of [body.key, body.backKey]) {
+    if (k && (!k.startsWith(prefix) || k.includes('..'))) {
+      throw new AppError('VALIDATION_ERROR', 'Please upload the photo again', 400);
+    }
+  }
+  if (body.backKey && body.backKey === body.key) {
+    throw new AppError('VALIDATION_ERROR', 'Front and back must be two different photos', 400);
+  }
+  const meta = validateMeta(docId, body.meta);
+
+  const doc = { docId, key: body.key, backKey: body.backKey, meta, uploadedAt: new Date() };
+  // Only THIS document is written, and only while the application is still editable. Two uploads at the same
+  // moment (front/back of different documents) can no longer overwrite each other, and nothing can change after
+  // submit / approval. Re-uploading a document the admin sent back clears just its flag.
+  const editable = { _id: pilotId, kycStatus: { $in: EDITABLE } };
+  const replaced = await Pilot.updateOne(
+    { ...editable, 'kycDocs.docId': docId },
+    { $set: { 'kycDocs.$': doc }, $pull: { kycRejectedDocs: docId } },
+  );
+  if (!replaced.matchedCount) {
+    const added = await Pilot.updateOne(
+      { ...editable, 'kycDocs.docId': { $ne: docId } },
+      { $push: { kycDocs: doc }, $pull: { kycRejectedDocs: docId } },
+    );
+    if (!added.matchedCount) {
+      // Not editable any more (submitted / approved in the meantime) or a parallel save of the same document.
+      assertEditable((await Pilot.findById(pilotId).select('kycStatus').lean())?.kycStatus);
+      throw new AppError('KYC_CONFLICT', 'Your documents changed. Please try again.', 409);
+    }
+  }
+  return status(pilotId);
+}
+
+export async function removeDocument(pilotId: string, docId: string) {
+  const pilot = await Pilot.findById(pilotId).lean();
+  if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
+  assertEditable(pilot.kycStatus);
+  const res = await Pilot.updateOne(
+    { _id: pilotId, kycStatus: { $in: EDITABLE } },
+    { $pull: { kycDocs: { docId } } },
+  );
+  if (!res.matchedCount) assertEditable((await Pilot.findById(pilotId).select('kycStatus').lean())?.kycStatus);
+  return status(pilotId);
+}
+
+/** Final "Submit for verification": everything required is saved, and the rules were accepted. */
+export async function submit(pilotId: string) {
+  const pilot = await Pilot.findById(pilotId).lean();
+  if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
+  assertEditable(pilot.kycStatus);
+
+  const missingProfile = !pilot.name || !pilot.dob || !pilot.declaredGender || !pilot.vehicleType || !pilot.cityId;
+  if (missingProfile) throw new AppError('KYC_PROFILE_MISSING', 'Complete your personal details first', 400);
+
+  const defs = await requiredDocs(pilot.vehicleType!);
+  const have = new Map((pilot.kycDocs ?? []).map((d) => [d.docId, d]));
+  const wrong = new Set(pilot.kycRejectedDocs ?? []);
+  const missing = defs.filter((d) => d.required && (!have.has(d.id) || wrong.has(d.id))).map((d) => d.label);
+  if (missing.length) throw new AppError('KYC_DOCS_MISSING', `Please upload: ${missing.join(', ')}`, 400);
+
+  // The RC plate is the vehicle number everywhere else (rides, admin).
+  const rcPlate = metaObj(have.get('rc')?.meta).vehicleNumber;
+  const now = new Date();
+  const updated = await Pilot.findOneAndUpdate(
+    { _id: pilotId, kycStatus: { $in: EDITABLE } },
+    {
+      $set: {
+        ...(rcPlate ? { vehicleNumber: rcPlate } : {}),
         kycStatus: 'pending',
-        kycSubmittedAt: new Date(),
+        kycSubmittedAt: now,
+        kycRulesAcceptedAt: now,
         kycRejectReason: null,
         kycRejectedDocs: [],
       },
@@ -100,19 +207,67 @@ export async function submit(
   return status(pilotId);
 }
 
+type DocState = 'pending' | 'uploaded' | 'in_review' | 'approved' | 'action_needed';
+
+/** Everything the pilot app needs for the checklist hub, the review tracker and the payout card. */
 export async function status(pilotId: string) {
   const p = await Pilot.findById(pilotId).lean();
   if (!p) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
+  const kyc = p.kycStatus ?? 'not_started';
+  const defs = p.vehicleType ? await requiredDocs(p.vehicleType) : [];
+  const have = new Map((p.kycDocs ?? []).map((d) => [d.docId, d]));
+  const wrong = new Set(p.kycRejectedDocs ?? []);
+
+  const documents = defs.map((def) => {
+    const d = have.get(def.id);
+    const flagged = kyc === 'rejected' && wrong.has(def.id);
+    const state: DocState = flagged
+      ? 'action_needed'
+      : !d
+        ? 'pending'
+        : kyc === 'approved'
+          ? 'approved'
+          : kyc === 'pending'
+            ? 'in_review'
+            : 'uploaded';
+    return {
+      ...def,
+      state,
+      rejectReason: flagged ? (d?.rejectReason ?? p.kycRejectReason ?? null) : null,
+      meta: metaObj(d?.meta),
+      uploaded: !!d,
+    };
+  });
+
+  const profileDone = !!(p.name && p.dob && p.declaredGender && p.vehicleType && p.cityId);
   return {
-    status: p.kycStatus ?? 'not_started',
-    rejectReason: p.kycStatus === 'rejected' ? (p.kycRejectReason ?? null) : null,
-    rejectedDocs: p.kycStatus === 'rejected' ? (p.kycRejectedDocs ?? []) : [],
+    status: kyc,
+    /** draft → submitted → approved / rejected */
+    onboarding: kyc === 'pending' ? 'submitted' : kyc === 'not_started' ? 'draft' : kyc,
+    rejectReason: kyc === 'rejected' ? (p.kycRejectReason ?? null) : null,
+    rejectedDocs: kyc === 'rejected' ? (p.kycRejectedDocs ?? []) : [],
     submittedAt: p.kycSubmittedAt ?? null,
     reviewedAt: p.kycReviewedAt ?? null,
+    profile: {
+      language: p.language ?? 'en',
+      citySlug: p.citySlug ?? null,
+      vehicleType: p.vehicleType ?? null,
+      name: p.name ?? null,
+      dob: p.dob ? p.dob.toISOString().slice(0, 10) : null,
+      gender: p.declaredGender ?? null,
+      referralCode: p.referredByCode ?? null,
+      complete: profileDone,
+    },
     name: p.name ?? null,
     vehicleType: p.vehicleType ?? null,
     vehicleNumber: p.vehicleNumber ?? null,
+    documents,
     uploadedDocs: (p.kycDocs ?? []).map((d) => d.docId),
+    payoutSet: !!p.payout?.method,
+    canSubmit:
+      profileDone &&
+      (kyc === 'not_started' || kyc === 'rejected') &&
+      documents.every((d) => !d.required || (d.uploaded && d.state !== 'action_needed')),
   };
 }
 
@@ -144,7 +299,7 @@ export async function list(kycStatus: 'pending' | 'approved' | 'rejected', page:
       .sort(sort)
       .skip((page - 1) * limit)
       .limit(limit)
-      .select('name phone vehicleType vehicleNumber cityId kycSubmittedAt kycReviewedAt kycReviewedBy kycRejectReason')
+      .select('name phone gender vehicleType vehicleNumber cityId kycSubmittedAt kycReviewedAt kycReviewedBy kycRejectReason')
       .lean(),
     Pilot.countDocuments(filter),
   ]);
@@ -155,6 +310,7 @@ export async function list(kycStatus: 'pending' | 'approved' | 'rejected', page:
       phone: p.phone,
       vehicleType: p.vehicleType ?? null,
       vehicleNumber: p.vehicleNumber ?? null,
+      gender: p.gender && p.gender !== 'unspecified' ? p.gender : null,
       submittedAt: p.kycSubmittedAt ?? null,
       reviewedAt: p.kycReviewedAt ?? null,
       reviewedBy: p.kycReviewedBy ?? null,
@@ -173,12 +329,17 @@ export async function detail(pilotId: string) {
   const defs = await requiredDocs(p.vehicleType ?? 'bike');
   const label = new Map(defs.map((d) => [d.id, d.label]));
   const city = p.cityId ? await City.findById(p.cityId).select('name').lean() : null;
+  const fieldLabels = new Map(defs.map((d) => [d.id, new Map(d.fields.map((f) => [f.key, f.label]))]));
   const docs = await Promise.all(
     (p.kycDocs ?? []).map(async (d) => ({
       docId: d.docId,
       label: label.get(d.docId) ?? d.docId,
       isPdf: d.key.toLowerCase().endsWith('.pdf'),
       url: await signedGetUrl(d.key, 300), // 5-minute link; reopen the page for a fresh one
+      backUrl: d.backKey ? await signedGetUrl(d.backKey, 300) : null,
+      /** Typed fields the pilot entered, with readable labels, to compare against the photo. */
+      fields: Object.entries(metaObj(d.meta)).map(([k, v]) => ({ field: k, label: fieldLabels.get(d.docId)?.get(k) ?? k, value: v })),
+      rejectReason: d.rejectReason ?? null,
       uploadedAt: d.uploadedAt ?? null,
     })),
   );
@@ -189,6 +350,22 @@ export async function detail(pilotId: string) {
     city: city?.name ?? null,
     vehicleType: p.vehicleType ?? null,
     vehicleNumber: p.vehicleNumber ?? null,
+    gender: p.gender && p.gender !== 'unspecified' ? p.gender : null,
+    /** What the pilot declared at sign-up; the admin confirms it from the ID before approving. */
+    declaredGender: p.declaredGender ?? null,
+    dob: p.dob ? p.dob.toISOString().slice(0, 10) : null,
+    age: ageFromDob(p.dob ?? null),
+    referralCode: p.referredByCode ?? null,
+    language: p.language ?? 'en',
+    payout: p.payout?.method
+      ? {
+          method: p.payout.method,
+          holderName: p.payout.holderName ?? null,
+          accountLast4: p.payout.accountLast4 ?? null,
+          ifsc: p.payout.ifsc ?? null,
+          upiId: p.payout.upiId ?? null,
+        }
+      : null,
     status: p.kycStatus ?? 'not_started',
     submittedAt: p.kycSubmittedAt ?? null,
     reviewedAt: p.kycReviewedAt ?? null,
@@ -201,11 +378,38 @@ export async function detail(pilotId: string) {
   };
 }
 
-export async function approve(actor: string, pilotId: string) {
+/**
+ * Pilot.gender is read by the strict Shakti filter. Only Admin writes it (KYC review).
+ * A verified female pilot is opted into Shakti by that same verification; anyone else is opted out.
+ */
+function genderFields(gender: 'female' | 'male' | 'other') {
+  return { gender, shaktiOptIn: gender === 'female' };
+}
+
+export async function setGender(actor: string, pilotId: string, gender: 'female' | 'male' | 'other') {
+  assertObjectId(pilotId);
+  const before = await Pilot.findById(pilotId).select('gender shaktiOptIn').lean();
+  if (!before) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
+  await Pilot.updateOne({ _id: pilotId }, { $set: genderFields(gender) });
+  await AdminAuditLog.create({
+    actor,
+    action: 'pilot.gender_verify',
+    key: 'pilot',
+    before: { gender: before.gender },
+    after: { gender },
+    meta: { pilotId },
+  });
+  return { id: pilotId, gender };
+}
+
+export async function approve(actor: string, pilotId: string, gender?: 'female' | 'male' | 'other') {
   assertObjectId(pilotId);
   const before = await Pilot.findById(pilotId).lean();
   if (!before) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
   const selfie = (before.kycDocs ?? []).find((d) => d.docId === 'selfie');
+  const defs = await requiredDocs(before.vehicleType ?? 'bike');
+  const missing = defs.filter((d) => d.required && !(before.kycDocs ?? []).some((k) => k.docId === d.id)).map((d) => d.label);
+  if (missing.length) throw new AppError('KYC_DOCS_MISSING', `Missing: ${missing.join(', ')}`, 400);
   const updated = await Pilot.findOneAndUpdate(
     { _id: pilotId, kycStatus: 'pending' },
     {
@@ -215,7 +419,9 @@ export async function approve(actor: string, pilotId: string) {
         kycReviewedBy: actor,
         kycRejectReason: null,
         kycRejectedDocs: [],
+        kycDocs: (before.kycDocs ?? []).map((d) => ({ ...d, meta: metaObj(d.meta), rejectReason: undefined })),
         ...(selfie ? { photoKey: selfie.key } : {}),
+        ...(gender ? genderFields(gender) : {}),
       },
     },
     { returnDocument: 'after' },
@@ -229,16 +435,23 @@ export async function approve(actor: string, pilotId: string) {
     after: { kycStatus: 'approved' },
     meta: { pilotId },
   });
-  void notifyPilot(pilotId, 'Documents approved', 'You can go online and start taking rides.');
+  void notifyPilot(pilotId, 'KYC_APPROVED');
   return { id: pilotId, status: 'approved' };
 }
 
-export async function reject(actor: string, pilotId: string, reason: string, docIds: string[]) {
+export async function reject(
+  actor: string,
+  pilotId: string,
+  reason: string,
+  docIds: string[],
+  docReasons: Array<{ docId: string; reason: string }> = [],
+) {
   assertObjectId(pilotId);
   const before = await Pilot.findById(pilotId).lean();
   if (!before) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
   const uploaded = new Set((before.kycDocs ?? []).map((d) => d.docId));
-  const wrong = [...new Set(docIds)].filter((d) => uploaded.has(d));
+  const perDoc = new Map(docReasons.filter((d) => uploaded.has(d.docId)).map((d) => [d.docId, d.reason.trim()]));
+  const wrong = [...new Set([...docIds, ...perDoc.keys()])].filter((d) => uploaded.has(d));
   const updated = await Pilot.findOneAndUpdate(
     { _id: pilotId, kycStatus: 'pending' },
     {
@@ -248,6 +461,12 @@ export async function reject(actor: string, pilotId: string, reason: string, doc
         kycReviewedBy: actor,
         kycRejectReason: reason.trim(),
         kycRejectedDocs: wrong,
+        // Each wrong document keeps its own reason (falls back to the overall one in status()).
+        kycDocs: (before.kycDocs ?? []).map((d) => ({
+          ...d,
+          meta: metaObj(d.meta),
+          rejectReason: wrong.includes(d.docId) ? (perDoc.get(d.docId) ?? reason.trim()) : undefined,
+        })),
       },
     },
     { returnDocument: 'after' },
@@ -261,6 +480,6 @@ export async function reject(actor: string, pilotId: string, reason: string, doc
     after: { kycStatus: 'rejected', reason: reason.trim(), docs: wrong },
     meta: { pilotId },
   });
-  void notifyPilot(pilotId, 'Documents rejected', `Reason: ${reason.trim()}`);
+  void notifyPilot(pilotId, 'KYC_REJECTED', reason.trim());
   return { id: pilotId, status: 'rejected' };
 }

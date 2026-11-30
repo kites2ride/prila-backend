@@ -99,8 +99,10 @@ export const rateSchema = z.object({
 export const locationSchema = z.object({
   lat: z.number(),
   lng: z.number(),
+  /** Legacy name for headingDeg. */
   heading: z.number().optional(),
-  speedMps: z.number().optional(),
+  headingDeg: z.number().min(0).max(360).optional(),
+  speedMps: z.number().nonnegative().optional(),
 });
 
 export const pilotOnlineSchema = locationSchema.extend({

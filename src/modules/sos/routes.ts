@@ -4,6 +4,7 @@ import { ok } from '../../lib/envelope.js';
 import { AppError } from '../../lib/errors.js';
 import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
 import { sendPush } from '../push/service.js';
+import { notifyEvent } from '../push/notificationService.js';
 import { SosAlert } from './model.js';
 
 const createSchema = z.object({
@@ -29,6 +30,7 @@ export async function sosRoutes(app: FastifyInstance) {
       body: `Rider SOS${body.rideId ? ` ride ${body.rideId}` : ''}`,
       data: { sosId: String(doc._id), rideId: body.rideId ?? '' },
     });
+    void notifyEvent('SOS_CONFIRMED', req.user.sub, { rideId: body.rideId });
     return reply.send(ok({ id: String(doc._id), status: doc.status }));
   });
 

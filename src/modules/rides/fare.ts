@@ -4,6 +4,7 @@ import { readCityPricing, timeCharges } from './pricing.js';
 import { AppError } from '../../lib/errors.js';
 import { CouponRedemption, CouponRule } from '../coupons/model.js';
 import { Rider } from '../auth/model.js';
+import { isRiderEligibleForStudentCoupon } from '../auth/age.js';
 import { Ride } from './model.js';
 
 export type FareInput = {
@@ -218,8 +219,9 @@ async function applyCoupon(input: {
     if (!input.flags.student_coupon) {
       throw new AppError('COUPON_INVALID', 'Student coupons disabled', 400);
     }
-    if (!rider?.studentVerified) {
-      throw new AppError('COUPON_INVALID', 'Student verification required', 400);
+    // Strictly server-side: needs an approved, unexpired Student ID.
+    if (!isRiderEligibleForStudentCoupon(rider)) {
+      throw new AppError('COUPON_INVALID', 'Verify your Student ID in Account to use student coupons', 400);
     }
     if (completed > 0) {
       throw new AppError('COUPON_INVALID', 'Student first-ride only', 400);

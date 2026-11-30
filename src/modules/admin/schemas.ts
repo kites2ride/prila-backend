@@ -17,10 +17,15 @@ export const cityUpsertSchema = z.object({
   slug: z.string().min(1).regex(/^[a-z0-9-]+$/),
   enabled: z.boolean().default(true),
   timezone: z.string().default('Asia/Kolkata'),
-  center: z.object({
-    lng: z.number(),
-    lat: z.number(),
-  }),
+  /** Omitted on create = the server finds the town ("<name>, India"). Omitted on edit = keep the current centre. */
+  center: z
+    .object({
+      lng: z.number().min(-180).max(180),
+      lat: z.number().min(-90).max(90),
+    })
+    .optional(),
+  /** Optimistic lock: the version the editor loaded. */
+  expectedVersion: z.number().int().positive().optional(),
   services: z.array(z.enum(['bike', 'auto', 'parcel', 'logistics'])).default([]),
   /** Night / rush-hour times + overall price cap. Omitted = keep what the city has. */
   pricing: cityPricingSchema.optional(),
@@ -47,7 +52,12 @@ export const zoneUpsertSchema = z
 
 export const servicePatchSchema = z.object({
   name: z.string().min(1).optional(),
-  iconUrl: z.string().optional(),
+  iconUrl: z
+    .string()
+    .trim()
+    .max(500)
+    .refine((v) => v === '' || /^https:\/\/[^\s]+$/.test(v), 'Icon URL must start with https://')
+    .optional(),
   order: z.number().int().optional(),
   enabled: z.boolean().optional(),
   capacity: z.number().int().positive().optional(),
@@ -58,15 +68,18 @@ export const servicePatchSchema = z.object({
 export const fareUpsertSchema = z.object({
   cityId: z.string().min(1),
   serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics']),
-  baseFarePaise: z.number().int().nonnegative(),
-  perKmPaise: z.number().int().nonnegative(),
-  perMinutePaise: z.number().int().nonnegative(),
-  minimumFarePaise: z.number().int().nonnegative(),
-  nightMultiplier: z.number().positive().default(1),
-  surgeMultiplier: z.number().positive().default(1),
-  waitingPerMinutePaise: z.number().int().nonnegative().default(0),
-  cancellationFeePaise: z.number().int().nonnegative().default(0),
-  platformFeePaise: z.number().int().nonnegative().default(0),
+  // Sane ceilings catch a rupees-vs-paise typo (e.g. 8000 instead of 80) before it prices a ride at 100x.
+  baseFarePaise: z.number().int().min(0).max(100_000), // ≤ ₹1,000
+  perKmPaise: z.number().int().min(0).max(20_000), // ≤ ₹200 / km
+  perMinutePaise: z.number().int().min(0).max(5_000), // ≤ ₹50 / min
+  minimumFarePaise: z.number().int().min(0).max(200_000), // ≤ ₹2,000
+  nightMultiplier: z.number().min(0.5).max(3).default(1),
+  surgeMultiplier: z.number().min(0.5).max(5).default(1),
+  waitingPerMinutePaise: z.number().int().min(0).max(5_000).default(0),
+  cancellationFeePaise: z.number().int().min(0).max(50_000).default(0), // ≤ ₹500
+  platformFeePaise: z.number().int().min(0).max(50_000).default(0), // ≤ ₹500
+  /** Optimistic lock: the version the editor loaded. */
+  expectedVersion: z.number().int().nonnegative().optional(),
 });
 
 export const farePreviewSchema = z.object({

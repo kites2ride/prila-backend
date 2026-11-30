@@ -137,6 +137,7 @@ export const MAPS_FIELDS: FieldSpec[] = [
   { key: 'regionCode', label: 'Region code', description: 'Two-letter uppercase country code, e.g. IN.', group: 'Search', type: 'text', default: 'IN', maxLength: 2 },
   int('autocompleteRateLimitPerMin', 'Autocomplete rate limit', 'Requests per minute.', 'Rate limits', 30, 1, 600, '/min', { risk: 'cost' }),
   int('placeRateLimitPerMin', 'Place details rate limit', 'Requests per minute.', 'Rate limits', 20, 1, 600, '/min', { risk: 'cost' }),
+  int('estimateRateLimitPerMin', 'Fare estimate rate limit', 'Estimates per rider per minute.', 'Rate limits', 20, 1, 600, '/min', { risk: 'cost' }),
   int('reverseRateLimitPerMin', 'Reverse geocode rate limit', 'Requests per minute.', 'Rate limits', 20, 1, 600, '/min', { risk: 'cost' }),
   bool('routeTrafficAware', 'Traffic-aware routes', 'Uses a pricier Google SKU. Keep OFF unless needed.', 'Routing', false, { risk: 'cost' }),
   travel('bike', 'Bike', 'TWO_WHEELER'),

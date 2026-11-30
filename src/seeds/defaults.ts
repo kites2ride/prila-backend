@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import { DEFAULT_DOCS } from '../modules/kyc/docs.js';
 import {
   appConfigCustomerValueSchema,
   appConfigPilotValueSchema,
@@ -16,6 +17,7 @@ import {
 
 export const defaultCustomerConfig: z.infer<typeof appConfigCustomerValueSchema> =
   appConfigCustomerValueSchema.parse({
+    age: { minSignupAge: 17, studentMinAge: 17, studentMaxAge: 21 },
     flags: {
       wallet: false,
       parcel: true,
@@ -43,36 +45,13 @@ export const defaultPilotConfig: z.infer<typeof appConfigPilotValueSchema> = app
   languages: ['en', 'te'],
   locationUpdateIntervalSec: 5,
   locationDistanceFilterM: 25,
-  kycDocumentsByVehicle: {
-    bike: [
-      { id: 'dl', label: 'Driving Licence', required: true },
-      { id: 'rc', label: 'RC', required: true },
-      { id: 'id', label: 'Government ID', required: true },
-      { id: 'selfie', label: 'Selfie', required: true },
-      { id: 'bank', label: 'Bank / UPI', required: true },
-    ],
-    auto: [
-      { id: 'dl', label: 'Driving Licence', required: true },
-      { id: 'rc', label: 'RC', required: true },
-      { id: 'id', label: 'Government ID', required: true },
-      { id: 'selfie', label: 'Selfie', required: true },
-      { id: 'bank', label: 'Bank / UPI', required: true },
-    ],
-    parcel: [
-      { id: 'dl', label: 'Driving Licence', required: true },
-      { id: 'rc', label: 'RC', required: true },
-      { id: 'id', label: 'Government ID', required: true },
-      { id: 'selfie', label: 'Selfie', required: true },
-      { id: 'bank', label: 'Bank / UPI', required: true },
-    ],
-    logistics: [
-      { id: 'dl', label: 'Driving Licence', required: true },
-      { id: 'rc', label: 'RC', required: true },
-      { id: 'id', label: 'Government ID', required: true },
-      { id: 'selfie', label: 'Selfie', required: true },
-      { id: 'bank', label: 'Bank / UPI', required: true },
-    ],
-  },
+  // Which documents each vehicle needs (ids come from the catalog in modules/kyc/docs.ts).
+  kycDocumentsByVehicle: Object.fromEntries(
+    Object.entries(DEFAULT_DOCS).map(([vehicle, docs]) => [
+      vehicle,
+      docs.map((d) => ({ id: d.id, label: d.label, required: d.required })),
+    ]),
+  ),
 });
 
 export const defaultMatching = matchingValueSchema.parse({});

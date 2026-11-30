@@ -1,10 +1,50 @@
+import { Types } from 'mongoose';
 import { Pilot, Rider } from '../auth/model.js';
 import { AppError } from '../../lib/errors.js';
+import { DeviceToken } from './model.js';
+import { sendToTokens, tokensForUser } from './notificationService.js';
 import { sendPush } from './service.js';
 
 type AppTyp = 'access' | 'pilot';
 
+export type DeviceTokenOpts = { appVersion?: string; notificationsEnabled?: boolean };
+
+/**
+ * Registers a token in `device_tokens` (source of truth) and in the legacy embedded `devices[]`.
+ * One physical token belongs to one user: signing in as someone else on the same phone moves it.
+ */
 export async function registerPushToken(
+  typ: AppTyp,
+  userId: string,
+  pushToken: string,
+  platform: 'android' | 'ios' | 'web',
+  opts: DeviceTokenOpts = {},
+) {
+  const res = await registerEmbeddedPushToken(typ, userId, pushToken, platform);
+  await DeviceToken.findOneAndUpdate(
+    { token: pushToken },
+    {
+      $set: {
+        userId: new Types.ObjectId(userId),
+        role: typ === 'pilot' ? 'pilot' : 'customer',
+        platform,
+        lastSeenAt: new Date(),
+        ...(opts.appVersion ? { appVersion: opts.appVersion } : {}),
+        notificationsEnabled: opts.notificationsEnabled ?? true,
+      },
+      $setOnInsert: { promoOptIn: true },
+    },
+    { upsert: true },
+  );
+  // Same phone, different account: drop the token from every other user's legacy list.
+  await Promise.all([
+    Rider.updateMany({ _id: { $ne: userId }, 'devices.pushToken': pushToken }, { $pull: { devices: { pushToken } } }),
+    Pilot.updateMany({ _id: { $ne: userId }, 'devices.pushToken': pushToken }, { $pull: { devices: { pushToken } } }),
+  ]);
+  return res;
+}
+
+async function registerEmbeddedPushToken(
   typ: AppTyp,
   userId: string,
   pushToken: string,
@@ -41,6 +81,7 @@ export async function registerPushToken(
 }
 
 export async function unregisterPushToken(typ: AppTyp, userId: string, pushToken: string) {
+  await DeviceToken.deleteOne({ token: pushToken, userId: new Types.ObjectId(userId) });
   if (typ === 'pilot') {
     await Pilot.updateOne({ _id: userId }, { $pull: { devices: { pushToken } } });
   } else {
@@ -67,14 +108,7 @@ export async function updatePermissions(
 }
 
 export async function getUserPushTokens(typ: 'rider' | 'pilot', userId: string): Promise<string[]> {
-  const user =
-    typ === 'pilot'
-      ? await Pilot.findById(userId).select('devices').lean()
-      : await Rider.findById(userId).select('devices').lean();
-  if (!user?.devices) return [];
-  return (user.devices as Array<{ pushToken?: string }>)
-    .map((d) => d.pushToken)
-    .filter((t): t is string => Boolean(t));
+  return tokensForUser(typ, userId); // device_tokens first, legacy embedded devices as fallback
 }
 
 export async function pushToUser(
@@ -104,19 +138,29 @@ export const RIDE_REQUEST_SOUND = {
   iosSound: 'ride_request.wav',
 } as const;
 
-/** Wake a pilot (app closed / backgrounded) with the ride-request chime. Fire and forget. */
+/**
+ * Wake a pilot (app closed / backgrounded) with the ride-request chime. Fire and forget.
+ * Goes through `sendToTokens`: opt-in check, the pilot app's chime channel, a 30 s TTL (an offer older than
+ * its accept window is worthless), and automatic cleanup of dead tokens.
+ */
 export function pushRideOffer(pilotIds: string[], rideId: string): void {
   for (const pilotId of pilotIds) {
-    void pushToUser(
-      'pilot',
-      pilotId,
-      'New ride request',
-      'Tap to view and accept',
-      { type: 'ride_offer', rideId },
-      RIDE_REQUEST_SOUND,
-    ).catch(() => {
-      /* push optional */
-    });
+    void (async () => {
+      try {
+        const tokens = await tokensForUser('pilot', pilotId);
+        await sendToTokens(tokens, {
+          kind: 'realtime',
+          title: 'New ride request',
+          body: 'Tap to view and accept',
+          channelId: RIDE_REQUEST_SOUND.androidChannelId,
+          sound: { android: RIDE_REQUEST_SOUND.androidSound, ios: RIDE_REQUEST_SOUND.iosSound },
+          ttlMs: 30_000,
+          data: { type: 'ride_offer', rideId },
+        });
+      } catch {
+        /* push optional */
+      }
+    })();
   }
 }
 

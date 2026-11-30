@@ -81,6 +81,7 @@ export function setupTestApp() {
       JWT_SECRET: 'test-jwt-secret-key-32chars!!',
       ADMIN_LOGINS: JSON.stringify({ 'ops@prila.local': 'adminpass' }),
       ALLOW_OTP_DEBUG: 'true',
+      PAYOUT_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
       CORS_ORIGINS: 'http://localhost:5173',
       LOG_LEVEL: 'silent',
       GOOGLE_MAPS_SERVER_KEY: '', // never call Google from tests (maps tests mock fetch)
@@ -88,6 +89,13 @@ export function setupTestApp() {
     await connectDb();
     app = await buildApp({ logger: false });
     await app.ready();
+    // The in-memory DB builds 2dsphere indexes lazily; city / zone / pilot geo queries ($near, $geoNear) fail without them.
+    const [{ City, Zone }, { Pilot }, { Ride }] = await Promise.all([
+      import('../src/modules/app/model.js'),
+      import('../src/modules/auth/model.js'),
+      import('../src/modules/rides/model.js'),
+    ]);
+    await Promise.all([City, Zone, Pilot, Ride].map((m) => m.createIndexes()));
   });
 
   beforeEach(async () => {
@@ -126,6 +134,8 @@ export function setupTestApp() {
         const { SosAlert } = await import('../src/modules/sos/model.js');
         const { AppNotification } = await import('../src/modules/push/inbox.js');
         const { NudgeRule } = await import('../src/modules/nudges/model.js');
+        const { NotificationSendLog, NotificationCampaign } = await import('../src/modules/push/model.js');
+        const { RideSearchSession } = await import('../src/modules/nudges/model.js');
         const { Zone } = await import('../src/modules/app/model.js');
         const { OutOfAreaDemand } = await import('../src/modules/zones/model.js');
         const { Landmark } = await import('../src/modules/places/model.js');
@@ -138,6 +148,9 @@ export function setupTestApp() {
           SosAlert.deleteMany({}),
           AppNotification.deleteMany({}),
           NudgeRule.deleteMany({}),
+          NotificationSendLog.deleteMany({}),
+          NotificationCampaign.deleteMany({}),
+          RideSearchSession.deleteMany({}),
         ]);
       })(),
     ]);

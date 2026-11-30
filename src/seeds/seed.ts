@@ -32,12 +32,15 @@ async function seed() {
   const city = await City.findOneAndUpdate(
     { slug: 'warangal' },
     {
-      name: 'Warangal',
-      slug: 'warangal',
-      timezone: 'Asia/Kolkata',
-      enabled: true,
-      center: { type: 'Point', coordinates: [79.5941, 17.9689] },
-      services: ['bike', 'auto', 'parcel', 'logistics'],
+      // Only on first insert: re-running the seed must never overwrite what ops changed in the admin panel.
+      $setOnInsert: {
+        name: 'Warangal',
+        slug: 'warangal',
+        timezone: 'Asia/Kolkata',
+        enabled: true,
+        center: { type: 'Point', coordinates: [79.5941, 17.9689] },
+        services: ['bike', 'auto', 'parcel', 'logistics'],
+      },
     },
     { upsert: true, new: true },
   );
@@ -49,20 +52,22 @@ async function seed() {
   await Zone.findOneAndUpdate(
     { cityId: city._id, name: 'Warangal Core' },
     {
-      cityId: city._id,
-      name: 'Warangal Core',
-      enabled: true,
-      polygon: {
-        type: 'Polygon',
-        coordinates: [
-          [
-            [lng - d, lat - d],
-            [lng + d, lat - d],
-            [lng + d, lat + d],
-            [lng - d, lat + d],
-            [lng - d, lat - d],
+      $setOnInsert: {
+        cityId: city._id,
+        name: 'Warangal Core',
+        enabled: true,
+        polygon: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [lng - d, lat - d],
+              [lng + d, lat - d],
+              [lng + d, lat + d],
+              [lng - d, lat + d],
+              [lng - d, lat - d],
+            ],
           ],
-        ],
+        },
       },
     },
     { upsert: true, new: true },
@@ -76,7 +81,7 @@ async function seed() {
   ] as const;
 
   for (const s of services) {
-    await ServiceType.findOneAndUpdate({ type: s.type }, { ...s, enabled: true, iconUrl: '' }, { upsert: true });
+    await ServiceType.findOneAndUpdate({ type: s.type }, { $setOnInsert: { ...s, enabled: true, iconUrl: '' } }, { upsert: true });
   }
 
   const fareDefaults: Record<string, { base: number; perKm: number; perMin: number; min: number }> = {
@@ -91,18 +96,20 @@ async function seed() {
     await FareRule.findOneAndUpdate(
       { cityId: city._id, serviceType: type },
       {
-        cityId: city._id,
-        serviceType: type,
-        version: 1,
-        baseFarePaise: f.base,
-        perKmPaise: f.perKm,
-        perMinutePaise: f.perMin,
-        minimumFarePaise: f.min,
-        nightMultiplier: 1.2,
-        surgeMultiplier: 1,
-        waitingPerMinutePaise: 100,
-        cancellationFeePaise: 2000,
-        platformFeePaise: 500,
+        $setOnInsert: {
+          cityId: city._id,
+          serviceType: type,
+          version: 1,
+          baseFarePaise: f.base,
+          perKmPaise: f.perKm,
+          perMinutePaise: f.perMin,
+          minimumFarePaise: f.min,
+          nightMultiplier: 1.2,
+          surgeMultiplier: 1,
+          waitingPerMinutePaise: 100,
+          cancellationFeePaise: 2000,
+          platformFeePaise: 500,
+        },
       },
       { upsert: true },
     );
@@ -111,12 +118,14 @@ async function seed() {
   await CommissionRule.findOneAndUpdate(
     { cityId: city._id, serviceType: 'all', mode: 'percentage' },
     {
-      cityId: city._id,
-      serviceType: 'all',
-      mode: 'percentage',
-      value: 1500, // 15%
-      enabled: true,
-      version: 1,
+      $setOnInsert: {
+        cityId: city._id,
+        serviceType: 'all',
+        mode: 'percentage',
+        value: 1500, // 15%
+        enabled: true,
+        version: 1,
+      },
     },
     { upsert: true },
   );
@@ -139,7 +148,7 @@ async function seed() {
   for (const c of configs) {
     await ConfigSingleton.findOneAndUpdate(
       { key: c.key },
-      { key: c.key, version: 1, value: c.value },
+      { $setOnInsert: { key: c.key, version: 1, value: c.value } },
       { upsert: true },
     );
   }
@@ -179,25 +188,28 @@ async function seed() {
     },
   ];
   for (const c of coupons) {
-    await CouponRule.findOneAndUpdate({ code: c.code }, c, { upsert: true });
+    await CouponRule.findOneAndUpdate({ code: c.code }, { $setOnInsert: c }, { upsert: true });
   }
 
   await IncentiveRule.findOneAndUpdate(
     { code: 'DAY10' },
     {
-      code: 'DAY10',
-      title: 'Complete 10 trips today',
-      enabled: false,
-      amountPaise: 5000,
-      trigger: 'trips_per_day',
-      threshold: 10,
+      $setOnInsert: {
+        code: 'DAY10',
+        title: 'Complete 10 trips today',
+        enabled: false,
+        amountPaise: 5000,
+        trigger: 'trips_per_day',
+        threshold: 10,
+      },
     },
     { upsert: true },
   );
 
   const { NudgeRule } = await import('../modules/nudges/model.js');
-  await NudgeRule.findOneAndUpdate(
-    { code: 'IDLE_PILOT' },
+  // Copy is ride-availability only: no discounts, money or promo claims. Everything is written ONLY on first
+  // insert, so re-running the seed never overwrites a rule (or its wording) an admin already edited.
+  const nudgeRules = [
     {
       code: 'IDLE_PILOT',
       title: 'Riders are nearby',
@@ -205,24 +217,38 @@ async function seed() {
       audience: 'pilot',
       trigger: 'idle_pilot_online',
       threshold: 30,
-      enabled: false,
     },
-    { upsert: true },
-  );
-  await NudgeRule.findOneAndUpdate(
-    { code: 'RIDER_COMEBACK' },
     {
       code: 'RIDER_COMEBACK',
-      title: 'Miss a ride?',
-      body: 'Book a Prila bike or auto in seconds.',
+      title: 'Need a ride today?',
+      body: "Prila Captains are nearby whenever you're ready to head out.",
       audience: 'rider',
       trigger: 'rider_inactive_days',
       threshold: 7,
-      enabled: false,
       deepLink: 'prila://home',
     },
-    { upsert: true },
-  );
+    {
+      code: 'WELCOME_24H_NO_RIDE',
+      title: 'Your first Prila ride is waiting',
+      body: 'Book a quick Bike or Auto ride in minutes.',
+      audience: 'rider',
+      trigger: 'rider_no_ride_24h',
+      threshold: 24,
+      deepLink: 'prila://home',
+    },
+    {
+      code: 'ABANDONED_SEARCH_CHECK',
+      title: 'Still heading to {dropName}?',
+      body: "Prila Captains are available nearby whenever you're ready.",
+      audience: 'rider',
+      trigger: 'abandoned_search',
+      threshold: 20,
+      deepLink: 'prila://home',
+    },
+  ];
+  for (const rule of nudgeRules) {
+    await NudgeRule.findOneAndUpdate({ code: rule.code }, { $setOnInsert: { ...rule, enabled: false } }, { upsert: true });
+  }
 
   console.log('Seed complete: city=warangal, services, configs, coupons, incentives, nudges');
   await disconnectDb();

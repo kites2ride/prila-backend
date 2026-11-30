@@ -32,6 +32,8 @@ export class GoogleError extends Error {
     /** Google status (e.g. PERMISSION_DENIED, OVER_QUERY_LIMIT) or TIMEOUT / NETWORK / HTTP_<n>. */
     readonly status: string,
     readonly httpStatus = 0,
+    /** Google's own explanation (e.g. "Places API (New) has not been used in project..."). Server logs only. */
+    readonly detail = '',
   ) {
     super(`google ${op} failed: ${status}`);
     this.name = 'GoogleError';
@@ -58,9 +60,8 @@ async function call(op: MapsOp, url: string, init: RequestInit, timeoutMs: numbe
   }
   if (!res.ok) {
     usage.error(op);
-    const status =
-      (body as { error?: { status?: string } } | null)?.error?.status ?? `HTTP_${res.status}`;
-    throw new GoogleError(op, status, res.status);
+    const err = (body as { error?: { status?: string; message?: string } } | null)?.error;
+    throw new GoogleError(op, err?.status ?? `HTTP_${res.status}`, res.status, String(err?.message ?? '').slice(0, 300));
   }
   return body;
 }
@@ -186,7 +187,7 @@ export async function reverseGeocode(input: {
   if (status === 'ZERO_RESULTS') return null;
   if (status !== 'OK') {
     usage.error('reverseGeocode');
-    throw new GoogleError('reverseGeocode', status);
+    throw new GoogleError('reverseGeocode', status, 0, String((json as { error_message?: string } | null)?.error_message ?? '').slice(0, 300));
   }
   // Skip plus-code-only results ("XQ9+2V Hanamkonda") — not useful to riders.
   // Address results can also START with a plus code ("692V+94P, Main Rd, Huzurabad…") when the spot has
@@ -264,4 +265,97 @@ export async function computeRoute(input: {
     staticDurationSec: r.staticDuration ? secs(r.staticDuration) : null,
     polyline: r.polyline?.encodedPolyline ?? null,
   };
+}
+
+export type FoundPlace = { name: string; formattedAddress: string; lat: number; lng: number };
+
+/** Roughly Telangana. A soft bias so "Nekkonda" finds the Warangal-district town first. */
+const TELANGANA = { low: { latitude: 15.8, longitude: 77.2 }, high: { latitude: 19.95, longitude: 81.8 } };
+
+/** Places Text Search (New): top towns / places in India for the admin "Add city" box. Admin-only, low volume. */
+export async function searchText(input: {
+  q: string;
+  languageCode: string;
+  timeoutMs: number;
+  max?: number;
+  /** Ranks towns near here first (the launch city), so "Nekkonda" means the one next to our city. */
+  near?: LatLng | null;
+}): Promise<FoundPlace[]> {
+  const json = (await call(
+    'searchText',
+    `${PLACES}/places:searchText`,
+    {
+      method: 'POST',
+      headers: headers('places.displayName.text,places.formattedAddress,places.location'),
+      body: JSON.stringify({
+        textQuery: input.q,
+        languageCode: input.languageCode,
+        regionCode: 'in',
+        maxResultCount: input.max ?? 5,
+        locationBias: input.near
+          ? { circle: { center: { latitude: input.near.lat, longitude: input.near.lng }, radius: 50_000 } }
+          : { rectangle: { low: TELANGANA.low, high: TELANGANA.high } },
+      }),
+    },
+    input.timeoutMs,
+  )) as { places?: Array<{ displayName?: { text?: string }; formattedAddress?: string; location?: { latitude?: number; longitude?: number } }> } | null;
+  const out: FoundPlace[] = [];
+  for (const p of json?.places ?? []) {
+    const lat = p.location?.latitude;
+    const lng = p.location?.longitude;
+    if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+    out.push({ name: p.displayName?.text ?? '', formattedAddress: p.formattedAddress ?? '', lat, lng });
+  }
+  return out;
+}
+
+/** Geocoding API, forward: a plain town name to coordinates (India only, Telangana-biased). */
+export async function forwardGeocode(input: {
+  q: string;
+  languageCode: string;
+  timeoutMs: number;
+  max?: number;
+  near?: LatLng | null;
+}): Promise<FoundPlace[]> {
+  // soft bias box (~65 km each way) around the launch city, else Telangana
+  const box = input.near
+    ? `${input.near.lat - 0.6},${input.near.lng - 0.6}|${input.near.lat + 0.6},${input.near.lng + 0.6}`
+    : `${TELANGANA.low.latitude},${TELANGANA.low.longitude}|${TELANGANA.high.latitude},${TELANGANA.high.longitude}`;
+  const qs = new URLSearchParams({
+    address: input.q,
+    components: 'country:IN',
+    region: 'in',
+    language: input.languageCode,
+    bounds: box,
+    key: googleKey(),
+  });
+  const json = (await call('forwardGeocode', `${GEOCODE}?${qs.toString()}`, { method: 'GET' }, input.timeoutMs)) as {
+    status?: string;
+    error_message?: string;
+    results?: Array<{
+      formatted_address?: string;
+      types?: string[];
+      geometry?: { location?: { lat?: number; lng?: number } };
+      address_components?: Array<{ long_name?: string; types?: string[] }>;
+    }>;
+  } | null;
+  const status = json?.status ?? 'UNKNOWN_ERROR';
+  if (status === 'ZERO_RESULTS') return [];
+  if (status !== 'OK') {
+    usage.error('forwardGeocode');
+    throw new GoogleError('forwardGeocode', status, 0, String(json?.error_message ?? '').slice(0, 300));
+  }
+  const out: FoundPlace[] = [];
+  // A typo ("Zzqxjkvw") makes Google answer with the whole country or state. That is never a town centre.
+  const towns = (json?.results ?? []).filter((r) => !(r.types ?? []).some((t) => t === 'country' || t === 'administrative_area_level_1'));
+  for (const r of towns.slice(0, input.max ?? 5)) {
+    const lat = r.geometry?.location?.lat;
+    const lng = r.geometry?.location?.lng;
+    if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+    const comps = r.address_components ?? [];
+    const pick = (t: string) => comps.find((c) => (c.types ?? []).includes(t))?.long_name;
+    const name = pick('locality') ?? pick('sublocality') ?? pick('administrative_area_level_3') ?? comps[0]?.long_name ?? '';
+    out.push({ name, formattedAddress: r.formatted_address ?? '', lat, lng });
+  }
+  return out;
 }

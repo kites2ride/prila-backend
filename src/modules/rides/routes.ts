@@ -111,7 +111,10 @@ export async function rideRoutes(app: FastifyInstance) {
 
   app.post('/pilot/location', { preHandler: authenticatePilot }, async (req, reply) => {
     const body = locationSchema.parse(req.body);
-    const data = await rideService.updatePilotLocation(app, req.user.sub, body);
+    const data = await rideService.updatePilotLocation(app, req.user.sub, {
+      ...body,
+      headingDeg: body.headingDeg ?? (body.heading != null ? ((body.heading % 360) + 360) % 360 : undefined),
+    });
     return reply.send(ok(data));
   });
 

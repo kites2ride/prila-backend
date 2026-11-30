@@ -3,12 +3,12 @@
  * Per instance, reset on restart — enough to measure "Google calls per ride"
  * and spot cost spikes. Exposed at GET /admin/maps/usage.
  */
-export type MapsOp = 'autocomplete' | 'placeDetails' | 'reverseGeocode' | 'computeRoutes';
+export type MapsOp = 'autocomplete' | 'placeDetails' | 'reverseGeocode' | 'computeRoutes' | 'searchText' | 'forwardGeocode';
 
-const OPS: MapsOp[] = ['autocomplete', 'placeDetails', 'reverseGeocode', 'computeRoutes'];
+const OPS: MapsOp[] = ['autocomplete', 'placeDetails', 'reverseGeocode', 'computeRoutes', 'searchText', 'forwardGeocode'];
 
 function zero(): Record<MapsOp, number> {
-  return { autocomplete: 0, placeDetails: 0, reverseGeocode: 0, computeRoutes: 0 };
+  return { autocomplete: 0, placeDetails: 0, reverseGeocode: 0, computeRoutes: 0, searchText: 0, forwardGeocode: 0 };
 }
 
 let startedAt = new Date();

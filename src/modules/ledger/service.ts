@@ -6,14 +6,18 @@ import { Pilot } from '../auth/model.js';
 import { Ride } from '../rides/model.js';
 import { istDayBounds } from '../admin/ist.js';
 import { resolveCommission } from './commission.js';
-import { IncentiveRule, LedgerEntry, PilotWallet, PayoutRequest } from './model.js';
+import { IncentiveRule, LedgerEntry, PilotWallet, PayoutRequest, SettlementClaim } from './model.js';
 
 async function ensureWallet(pilotId: string) {
-  let w = await PilotWallet.findOne({ pilotId });
-  if (!w) {
-    w = await PilotWallet.create({ pilotId });
+  const w = await PilotWallet.findOne({ pilotId });
+  if (w) return w;
+  try {
+    return await PilotWallet.create({ pilotId });
+  } catch (e: unknown) {
+    // Two first-ever rides settling together: the other call created it.
+    if (e && typeof e === 'object' && (e as { code?: number }).code === 11000) return (await PilotWallet.findOne({ pilotId }))!;
+    throw e;
   }
-  return w;
 }
 
 async function appendLedger(input: {
@@ -41,13 +45,60 @@ async function appendLedger(input: {
   }
 }
 
-/** Post ride money: append-only ledger + wallet dues/earnings. Cash → pilot owes commission. */
+/**
+ * What the pilot will earn from a ride, BEFORE it is done: fare minus commission and platform fee, using the
+ * same maths as settlement (the rider's fare boost is outside the commission base). Shown on the offer card.
+ */
+export async function estimatePilotNetPaise(ride: {
+  cityId?: unknown;
+  serviceType?: string | null;
+  fareTotalPaise?: number | null;
+  boostPaise?: number | null;
+  fare?: { totalPaise?: number | null; platformFeePaise?: number | null } | null;
+}): Promise<number> {
+  const gross = ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0;
+  const boost = Math.min(ride.boostPaise ?? 0, gross);
+  const commission = await resolveCommission({
+    cityId: String(ride.cityId),
+    serviceType: ride.serviceType ?? 'bike',
+    grossPaise: gross - boost,
+  });
+  return Math.max(0, gross - (commission.commissionPaise + (ride.fare?.platformFeePaise ?? 0)));
+}
+
+/**
+ * Post ride money: append-only ledger + wallet dues/earnings. Cash → pilot owes commission.
+ *
+ * Safe to call any number of times, including two calls at the same instant:
+ *  1. The unique claim `settle:<rideId>` is inserted FIRST. Only its owner settles; a second caller sees the
+ *     claim and returns. (A claim left "in progress" by a crashed call is taken over after 60 s.)
+ *  2. The wallet is updated with ONE atomic `$inc`, conditioned on this ride not being in the wallet's
+ *     `settledRides`, so even a takeover can never credit the same ride twice.
+ *  3. Ledger rows carry unique idempotency keys, so a re-run only fills in what is missing.
+ */
 export async function settleRideCompletion(rideId: string) {
   const ride = await Ride.findById(rideId);
   if (!ride?.pilotId) return null;
   const key = `settle:${rideId}`;
-  const existing = await LedgerEntry.findOne({ idempotencyKey: key });
-  if (existing) return existing;
+  const summary = () => ({
+    grossPaise: ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0,
+    netPaise: ride.pilotNetPaise ?? 0,
+    commissionPaise: ride.commissionPaise ?? 0,
+  });
+
+  try {
+    await SettlementClaim.create({ key, rideId, startedAt: new Date() });
+  } catch (e: unknown) {
+    if (!(e && typeof e === 'object' && (e as { code?: number }).code === 11000)) throw e;
+    const claim = await SettlementClaim.findOne({ key }).lean();
+    if (claim?.doneAt) return summary(); // already settled
+    const stale = new Date(Date.now() - 60_000);
+    const took = await SettlementClaim.findOneAndUpdate(
+      { key, doneAt: { $exists: false }, startedAt: { $lt: stale } },
+      { $set: { startedAt: new Date() } },
+    );
+    if (!took) return summary(); // another call is settling right now
+  }
 
   const grossPaise = ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0;
   const cityId = String(ride.cityId);
@@ -62,21 +113,27 @@ export async function settleRideCompletion(rideId: string) {
   const totalPlatform = commission.commissionPaise + platformFeePaise;
   const netPaise = Math.max(0, grossPaise - totalPlatform);
 
-  const wallet = await ensureWallet(String(ride.pilotId));
-  wallet.lifetimeGrossPaise += grossPaise;
-  wallet.lifetimeNetPaise += netPaise;
-  wallet.lifetimeCommissionPaise += totalPlatform;
-  wallet.lifetimeTrips += 1;
-
+  await ensureWallet(String(ride.pilotId));
+  const inc: Record<string, number> = {
+    lifetimeGrossPaise: grossPaise,
+    lifetimeNetPaise: netPaise,
+    lifetimeCommissionPaise: totalPlatform,
+    lifetimeTrips: 1,
+  };
   if (ride.paymentMethod === 'cash') {
     // Pilot holds cash; owes platform cut. If the cash was NOT collected (e.g. parcel
     // receiver refused), the pilot holds nothing, so no dues — ops follow up with the sender.
-    if (ride.paymentStatus === 'paid') wallet.duesPaise += totalPlatform;
+    if (ride.paymentStatus === 'paid') inc.duesPaise = totalPlatform;
   } else {
     // Online: net lands in withdrawable balance
-    wallet.balancePaise += netPaise;
+    inc.balancePaise = netPaise;
   }
-  await wallet.save();
+  const credited = await PilotWallet.findOneAndUpdate(
+    { pilotId: ride.pilotId, settledRides: { $ne: rideId } },
+    { $inc: inc, $push: { settledRides: { $each: [rideId], $slice: -500 } } },
+    { returnDocument: 'after' },
+  );
+  const wallet = credited ?? (await PilotWallet.findOne({ pilotId: ride.pilotId }));
 
   await appendLedger({
     type: 'ride_gross',
@@ -104,14 +161,15 @@ export async function settleRideCompletion(rideId: string) {
     pilotId: String(ride.pilotId),
     rideId,
     idempotencyKey: key,
-    balanceAfterPaise: wallet.balancePaise,
-    duesAfterPaise: wallet.duesPaise,
+    balanceAfterPaise: wallet?.balancePaise,
+    duesAfterPaise: wallet?.duesPaise,
     meta: { cash: ride.paymentMethod === 'cash' },
     note: ride.paymentMethod === 'cash' ? 'Cash collected by pilot; commission added to dues' : 'Net credited to wallet',
   });
 
+  // Guarded on "not settled yet" so a re-run (takeover) cannot add the platform revenue a second time.
   await Ride.updateOne(
-    { _id: rideId },
+    { _id: rideId, pilotNetPaise: null },
     {
       $set: {
         platformRevenuePaise: (ride.platformRevenuePaise ?? 0) + totalPlatform,
@@ -121,6 +179,7 @@ export async function settleRideCompletion(rideId: string) {
       },
     },
   );
+  await SettlementClaim.updateOne({ key }, { $set: { doneAt: new Date() } });
 
   void checkIncentives(String(ride.pilotId), cityId);
   return { grossPaise, netPaise, commissionPaise: totalPlatform };
@@ -387,6 +446,9 @@ export async function processPayout(
   payout.processedBy = actor;
   payout.processedAt = new Date();
   await payout.save();
+  void import('../push/notificationService.js').then((m) =>
+    m.notifyEvent('PAYOUT_SETTLED', String(payout.pilotId), { amount: Math.round(payout.amountPaise / 100) }),
+  );
   return serializePayout(payout);
 }
 
@@ -531,16 +593,20 @@ export async function computeCancelRate7d(pilotId: string) {
   return { assigned, cancelledByPilot, rate };
 }
 
-export async function listPilots(status: string | undefined, page: number, limit: number) {
+export async function listPilots(status: string | undefined, page: number, limit: number, shakti = false) {
   const filter: Record<string, unknown> = {};
   if (status) filter.status = status;
+  if (shakti) {
+    filter.gender = 'female';
+    filter.shaktiOptIn = true;
+  }
   const [items, total] = await Promise.all([
     Pilot.find(filter as never)
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .select(
-        'phone name vehicleType vehicleNumber kycStatus online status suspendReason ratingAvg ratingCount createdAt',
+        'phone name gender shaktiOptIn vehicleType vehicleNumber kycStatus online status suspendReason ratingAvg ratingCount createdAt',
       )
       .lean(),
     Pilot.countDocuments(filter as never),
@@ -556,6 +622,8 @@ export async function listPilots(status: string | undefined, page: number, limit
         id: String(p._id),
         phone: p.phone,
         name: p.name,
+        gender: p.gender && p.gender !== 'unspecified' ? p.gender : null,
+        shakti: p.gender === 'female' && p.shaktiOptIn === true,
         vehicleType: p.vehicleType,
         vehicleNumber: p.vehicleNumber,
         kycStatus: p.kycStatus,

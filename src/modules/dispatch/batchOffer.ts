@@ -8,6 +8,12 @@ import { getDispatchConfig } from './config.js';
 import { locationStore } from './locationStore.js';
 import { markDirty } from './persistence.js';
 import type { DispatchLogEntry } from './types.js';
+import {
+  dataOnlyRideOffersEnabled,
+  notifyEvent,
+  pushIncomingRide,
+  pushRideRequestDismiss,
+} from '../push/notificationService.js';
 
 /**
  * Batch dispatch (H3 cells + first-accept-wins):
@@ -20,8 +26,16 @@ export async function runBatchOffer(
   rideId: string,
   opts: { shaktiStrict: boolean },
 ) {
-  const ride = await Ride.findById(rideId);
-  if (!ride || ride.status !== 'searching') return;
+  // Claim the next dispatch generation. Every write below is conditioned on it, and every timer this loop
+  // sets carries it, so an older loop's timers (after a restart, a boost, a pilot cancel) do nothing.
+  const claimed = await Ride.findOneAndUpdate(
+    { _id: rideId, status: 'searching' },
+    { $inc: { dispatchGen: 1 } },
+    { returnDocument: 'after' },
+  );
+  if (!claimed) return;
+  const gen = claimed.dispatchGen ?? 1;
+  const ride = claimed;
 
   const cfg = await getDispatchConfig();
   const searchExpired =
@@ -59,7 +73,10 @@ export async function runBatchOffer(
   if (!candidates.length) {
     emitRider(app, String(ride.riderId), 'dispatch:matching', { rideId, waiting: true });
     setTimeout(() => {
-      void runBatchOffer(app, rideId, opts);
+      void (async () => {
+        const cur = await Ride.findById(rideId).select('status dispatchGen').lean();
+        if (cur?.status === 'searching' && (cur.dispatchGen ?? 0) === gen) await runBatchOffer(app, rideId, opts);
+      })();
     }, cfg.researchDelaySec * 1000);
     return;
   }
@@ -75,23 +92,39 @@ export async function runBatchOffer(
     markDirty(c.pilotId);
   }
 
-  await Ride.updateOne(
-    { _id: rideId },
+  // Only if this loop is still the current one and the ride is still searching: otherwise a late loop would
+  // overwrite a newer deadline or re-offer a ride someone just accepted.
+  const opened = await Ride.findOneAndUpdate(
+    { _id: rideId, status: 'searching', dispatchGen: gen },
     {
       $addToSet: { offeredPilotIds: { $each: ids } },
-      $set: { acceptDeadlineAt: deadline },
+      $set: { acceptDeadlineAt: deadline, currentBatchPilotIds: ids },
       $inc: { matchingAttempt: 1 },
     },
   );
+  if (!opened) {
+    // Superseded or no longer searching: give the pilots we just marked "offered" their lock back.
+    for (const c of candidates) {
+      const live = locationStore.get(c.pilotId);
+      if (live?.status === 'offered' && live.offerRideId === rideId) {
+        locationStore.setStatus(c.pilotId, 'idle');
+        markDirty(c.pilotId);
+      }
+    }
+    return;
+  }
 
   emitRider(app, String(ride.riderId), 'dispatch:matching', { rideId });
 
+  const { estimatePilotNetPaise } = await import('../ledger/service.js');
+  const pilotNetPaise = await estimatePilotNetPaise(ride).catch(() => null);
   const payload = {
     rideId,
     serviceType: ride.serviceType,
     pickup: ride.pickup,
     drop: ride.drop,
     distanceM: ride.distanceM,
+    pilotNetPaise,
     fareTotalPaise: ride.fareTotalPaise,
     estFarePaise: ride.fareTotalPaise,
     acceptTimeoutSec: cfg.offerTimeoutSec,
@@ -102,12 +135,27 @@ export async function runBatchOffer(
   for (const c of candidates) {
     emitPilot(app, c.pilotId, 'ride:offer', payload);
   }
-  void import('../push/devices.js').then((m) =>
-    m.pushRideOffer(
-      candidates.map((c) => c.pilotId),
+  if (dataOnlyRideOffersEnabled()) {
+    // Data-only, 22 s TTL: the pilot app's background handler rings and posts the alert.
+    pushIncomingRide(candidates, {
       rideId,
-    ),
-  );
+      serviceType: String(ride.serviceType),
+      farePaise: Number(ride.fareTotalPaise ?? 0),
+      pilotNetPaise: pilotNetPaise ?? undefined,
+      paymentMethod: String(ride.paymentMethod ?? 'cash'),
+      pickupName: ride.pickup?.name ?? '',
+      dropName: ride.drop?.name ?? '',
+      tripDistM: Number(ride.distanceM ?? 0),
+      expiresAt: deadline.toISOString(),
+    });
+  } else {
+    void import('../push/devices.js').then((m) =>
+      m.pushRideOffer(
+        candidates.map((c) => c.pilotId),
+        rideId,
+      ),
+    );
+  }
 
   await appendLog(rideId, {
     at: new Date().toISOString(),
@@ -122,6 +170,7 @@ export async function runBatchOffer(
       rideId,
       opts,
       candidates.map((c) => c.pilotId),
+      gen,
     );
   }, cfg.offerTimeoutSec * 1000 + 200);
 }
@@ -131,9 +180,14 @@ async function onBatchTimeout(
   rideId: string,
   opts: { shaktiStrict: boolean },
   offeredIds: string[],
+  gen: number,
 ) {
-  const ride = await Ride.findById(rideId);
-  if (!ride || ride.status !== 'searching') return;
+  // Close this offer only if it is still the current one; a stale timer must not touch a newer batch.
+  const closed = await Ride.findOneAndUpdate(
+    { _id: rideId, status: 'searching', dispatchGen: gen },
+    { $set: { currentBatchPilotIds: [], acceptDeadlineAt: null } },
+  );
+  if (!closed) return;
 
   for (const id of offeredIds) {
     const live = locationStore.get(id);
@@ -143,6 +197,7 @@ async function onBatchTimeout(
       emitPilot(app, id, 'ride:offer_cancelled', { rideId, reason: 'timeout' });
     }
   }
+  pushRideRequestDismiss(offeredIds, rideId); // stop any phone still ringing
 
   await appendLog(rideId, {
     at: new Date().toISOString(),
@@ -168,12 +223,14 @@ export function releaseOtherOffers(
       markDirty(id);
     }
     emitPilot(app, id, 'ride:offer_taken', { rideId });
+    pushRideRequestDismiss([id], rideId);
   }
 }
 
 export async function releaseOfferOnCancel(app: FastifyInstance, rideId: string) {
   const ride = await Ride.findById(rideId);
   if (!ride) return;
+  await Ride.updateOne({ _id: rideId }, { $set: { currentBatchPilotIds: [] } });
   for (const id of ride.offeredPilotIds ?? []) {
     const pid = String(id);
     const live = locationStore.get(pid);
@@ -182,6 +239,7 @@ export async function releaseOfferOnCancel(app: FastifyInstance, rideId: string)
       markDirty(pid);
       emitPilot(app, pid, 'ride:offer_cancelled', { rideId, reason: 'cancelled' });
     }
+    pushRideRequestDismiss([pid], rideId);
   }
 }
 
@@ -203,6 +261,7 @@ async function markNoPilot(rideId: string) {
       },
     },
   );
+  void notifyEvent('NO_PILOT_FOUND', String(current.riderId), { rideId });
 }
 
 async function appendLog(rideId: string, entry: DispatchLogEntry) {

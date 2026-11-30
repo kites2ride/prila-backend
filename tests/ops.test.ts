@@ -77,9 +77,8 @@ describe('phase 6 ops', () => {
       headers: { authorization: `Bearer ${admin}` },
       payload: { title: 'Hello', body: 'World', topic: 'city_warangal' },
     });
-    expect(send.statusCode).toBe(200);
-    expect(send.json().data.ok).toBe(false);
-    expect(send.json().data.reason).toBe('fcm_disabled');
+    // City topics now go through /admin/push/topic (see push-topics.test.ts); free-text topics are refused.
+    expect(send.statusCode).toBe(400);
 
     const stats = await app.inject({
       method: 'GET',

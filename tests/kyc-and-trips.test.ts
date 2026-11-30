@@ -10,7 +10,6 @@ setupTestApp();
 let seq = 0;
 const PICKUP = { lat: 17.9689, lng: 79.5941, name: 'Hanamkonda Chowrasta' };
 const DROP = { lat: 17.97, lng: 79.6, name: 'Warangal Fort' };
-const KYC_DOCS = ['dl', 'rc', 'id', 'selfie', 'bank'];
 
 async function adminToken() {
   const res = await app.inject({
@@ -19,17 +18,13 @@ async function adminToken() {
   return res.json().data.accessToken as string;
 }
 
-function call(token: string, method: 'GET' | 'POST', url: string, payload?: object) {
+function call(token: string, method: 'GET' | 'POST' | 'DELETE', url: string, payload?: object) {
   return app.inject({ method, url: `/api/v1${url}`, headers: { authorization: `Bearer ${token}` }, payload });
 }
 
 async function newPilot(extra: Record<string, unknown> = {}) {
   const p = await Pilot.create({ phone: `96${String(10_000_000 + seq++).slice(1)}`, status: 'active', ...extra });
   return { id: String(p._id), token: app.jwt.sign({ sub: String(p._id), typ: 'pilot' }) };
-}
-
-function docsFor(pilotId: string, ids = KYC_DOCS) {
-  return Object.fromEntries(ids.map((d) => [d, `kyc/${pilotId}/${d}-${seq++}.jpg`]));
 }
 
 async function fares() {
@@ -73,82 +68,215 @@ async function bookRide(serviceType: 'bike' | 'parcel', payAt?: 'pickup' | 'drop
 
 /* ───────────────────────────────── KYC ───────────────────────────────── */
 
-describe('KYC: pilot submits, admin approves / rejects with a reason', () => {
-  it('validates documents, vehicle number and that files belong to this pilot', async () => {
+describe('KYC: sign-up profile, draft documents, submit, per-document review', () => {
+  const year = new Date().getUTCFullYear();
+  const FUTURE = `${year + 3}-06-30`;
+  const put = (token: string, url: string, payload: object) =>
+    app.inject({ method: 'PUT', url: `/api/v1${url}`, headers: { authorization: `Bearer ${token}` }, payload });
+  const patchAdmin = (token: string, url: string, payload: object) =>
+    app.inject({ method: 'POST', url: `/api/v1${url}`, headers: { authorization: `Bearer ${token}` }, payload });
+
+  const PROFILE = {
+    language: 'te', citySlug: 'warangal', vehicleType: 'bike', name: 'Ravi Kumar', dob: '1999-04-12', gender: 'male',
+  };
+  const key = (id: string, n: string) => `kyc/${id}/${n}-${seq++}.jpg`;
+  const DOC_BODY: Record<string, (id: string) => object> = {
+    selfie: (id) => ({ key: key(id, 'selfie') }),
+    dl: (id) => ({ key: key(id, 'dl-f'), backKey: key(id, 'dl-b'), meta: { number: 'TS09 20110012345', expiry: FUTURE } }),
+    rc: (id) => ({
+      key: key(id, 'rc-f'), backKey: key(id, 'rc-b'),
+      meta: { vehicleNumber: 'ts-03-ab-1234', model: 'Honda Activa', manufacturingYear: 2021 },
+    }),
+    vehicle_photo: (id) => ({ key: key(id, 'veh') }),
+    insurance: (id) => ({ key: key(id, 'ins'), meta: { expiry: FUTURE } }),
+    aadhaar: (id) => ({ key: key(id, 'aa-f'), backKey: key(id, 'aa-b'), meta: { last4: '1234' } }),
+  };
+  async function uploadAll(p: { id: string; token: string }, ids = Object.keys(DOC_BODY)) {
+    for (const d of ids) {
+      const r = await put(p.token, `/pilot/kyc/documents/${d}`, DOC_BODY[d]!(p.id));
+      expect(r.statusCode, `${d}: ${r.body}`).toBe(200);
+    }
+  }
+
+  it('validates the sign-up profile: 18+, open city, language', async () => {
     const p = await newPilot();
+    const young = new Date();
+    young.setUTCFullYear(young.getUTCFullYear() - 17);
+    const under = await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, dob: young.toISOString().slice(0, 10) });
+    expect(under.json().error.code).toBe('UNDERAGE');
+    expect((await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, citySlug: 'nowhere' })).statusCode).toBe(400);
+    expect((await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, language: 'hi' })).statusCode).toBe(400);
+
+    const ok = await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, referralCode: 'ravi2024' });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().data).toMatchObject({
+      onboarding: 'draft',
+      profile: { language: 'te', citySlug: 'warangal', gender: 'male', referralCode: 'RAVI2024', complete: true },
+    });
+    const cities = (await call(p.token, 'GET', '/pilot/onboarding/cities')).json().data.items;
+    expect(cities.map((c: { slug: string }) => c.slug)).toContain('warangal');
+    // Declared gender never touches the admin-verified one used by Shakti matching.
+    expect((await Pilot.findById(p.id).lean())?.gender).toBe('unspecified');
+  });
+
+  it('checks typed fields per document and never stores a full Aadhaar number', async () => {
+    const p = await newPilot();
+    expect((await put(p.token, '/pilot/kyc/documents/dl', DOC_BODY.dl!(p.id))).json().error.code).toBe('KYC_PROFILE_MISSING');
+    await put(p.token, '/pilot/onboarding/profile', PROFILE);
+    // Auto-only document is not in a bike checklist.
+    expect((await put(p.token, '/pilot/kyc/documents/permit', { key: key(p.id, 'pm'), meta: { expiry: FUTURE } })).statusCode).toBe(400);
+
+    const dl = DOC_BODY.dl!(p.id) as { meta: object };
+    const base = { ...(DOC_BODY.dl!(p.id) as object) };
+    expect((await put(p.token, '/pilot/kyc/documents/dl', { ...base, meta: { ...dl.meta, number: 'XX' } })).statusCode).toBe(400);
+    const expired = await put(p.token, '/pilot/kyc/documents/dl', { ...base, meta: { ...dl.meta, expiry: '2020-01-01' } });
+    expect(expired.json().error.message).toContain('expired');
+    const noBack = await put(p.token, '/pilot/kyc/documents/dl', { key: key(p.id, 'dl'), meta: dl.meta });
+    expect(noBack.statusCode).toBe(400);
     const other = await newPilot();
-    const base = { name: 'Ravi Kumar', vehicleType: 'bike', vehicleNumber: 'TS 03 AB 1234' };
+    expect((await put(p.token, '/pilot/kyc/documents/selfie', { key: key(other.id, 'selfie') })).statusCode).toBe(400);
 
-    const missing = await call(p.token, 'POST', '/pilot/kyc', { ...base, documents: docsFor(p.id, ['dl', 'rc']) });
-    expect(missing.statusCode).toBe(400);
-    expect(missing.json().error.code).toBe('KYC_DOCS_MISSING');
-    expect(missing.json().error.message).toContain('Selfie');
+    const full = await put(p.token, '/pilot/kyc/documents/aadhaar', {
+      ...(DOC_BODY.aadhaar!(p.id) as object), meta: { last4: '123456789012' },
+    });
+    expect(full.statusCode).toBe(400);
+    const ok = await put(p.token, '/pilot/kyc/documents/aadhaar', {
+      ...(DOC_BODY.aadhaar!(p.id) as object), meta: { last4: '9012', number: '123456789012' },
+    });
+    expect(ok.statusCode).toBe(200);
+    const stored = (await Pilot.findById(p.id).lean())!.kycDocs!.find((d) => d.docId === 'aadhaar')!;
+    expect(stored.meta).toEqual({ last4: '9012' });
+    expect(JSON.stringify(stored)).not.toContain('123456789012');
+    expect((await put(p.token, '/pilot/kyc/documents/rc', {
+      ...(DOC_BODY.rc!(p.id) as object), meta: { vehicleNumber: 'HELLO', model: 'Activa', manufacturingYear: 2021 },
+    })).statusCode).toBe(400);
+  });
 
-    const stolen = await call(p.token, 'POST', '/pilot/kyc', { ...base, documents: docsFor(other.id) });
-    expect(stolen.statusCode).toBe(400);
+  it('keeps drafts, submits, lets admin send back one document with a reason, then approve', async () => {
+    const admin = await adminToken();
+    const p = await newPilot();
+    await put(p.token, '/pilot/onboarding/profile', PROFILE);
 
-    const badNo = await call(p.token, 'POST', '/pilot/kyc', { ...base, vehicleNumber: 'HELLO', documents: docsFor(p.id) });
-    expect(badNo.statusCode).toBe(400);
+    // Progress is saved per document: "close the app" and everything is still there.
+    await uploadAll(p, ['selfie', 'dl', 'rc']);
+    const draft = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    expect(draft).toMatchObject({ status: 'not_started', onboarding: 'draft', canSubmit: false });
+    expect(draft.documents.find((d: { id: string }) => d.id === 'dl')).toMatchObject({ state: 'uploaded', uploaded: true });
+    expect(draft.documents.find((d: { id: string }) => d.id === 'insurance')).toMatchObject({ state: 'pending', uploaded: false });
+    expect(draft.documents.find((d: { id: string }) => d.id === 'pan')).toMatchObject({ required: false });
 
-    // KYC uploads: pilots only, photos / PDF only (checked before storage is touched).
+    const rules = { acceptedRules: true };
+    const early = await call(p.token, 'POST', '/pilot/kyc/submit', rules);
+    expect(early.json().error.code).toBe('KYC_DOCS_MISSING');
+    expect(early.json().error.message).toContain('Vehicle insurance');
+
+    await uploadAll(p, ['vehicle_photo', 'insurance', 'aadhaar']);
+    expect((await call(p.token, 'POST', '/pilot/kyc/submit', {})).statusCode).toBe(400); // rules must be accepted
+    const sent = await call(p.token, 'POST', '/pilot/kyc/submit', rules);
+    expect(sent.statusCode).toBe(200);
+    expect(sent.json().data).toMatchObject({ status: 'pending', onboarding: 'submitted', vehicleNumber: 'TS03AB1234' });
+    expect(sent.json().data.documents.every((d: { uploaded: boolean; state: string }) => !d.uploaded || d.state === 'in_review')).toBe(true);
+
+    // Locked while under review, and cannot go online yet.
+    expect((await call(p.token, 'POST', '/pilot/kyc/submit', rules)).json().error.code).toBe('KYC_PENDING');
+    expect((await put(p.token, '/pilot/kyc/documents/selfie', DOC_BODY.selfie!(p.id))).json().error.code).toBe('KYC_PENDING');
+    expect((await call(p.token, 'POST', '/pilot/online', { online: true, lat: PICKUP.lat, lng: PICKUP.lng })).statusCode).not.toBe(200);
+
+    // Admin sees both sides and the typed fields; raw storage keys are not part of the payload.
+    expect((await call(admin, 'GET', '/admin/kyc/count')).json().data).toMatchObject({ pending: 1 });
+    const detail = (await call(admin, 'GET', `/admin/kyc/${p.id}`)).json().data;
+    expect(detail).toMatchObject({ declaredGender: 'male', age: expect.any(Number), dob: '1999-04-12' });
+    const dl = detail.documents.find((d: { docId: string }) => d.docId === 'dl');
+    expect(dl.fields).toEqual(expect.arrayContaining([{ field: 'expiry', label: 'Expiry date', value: FUTURE }]));
+    expect(dl).toHaveProperty('backUrl');
+    expect(JSON.stringify(detail)).not.toMatch(/"(key|backKey)"/);
+
+    // Send back only the RC, with its own reason.
+    expect((await call(admin, 'POST', `/admin/kyc/${p.id}/reject`, { docs: [{ docId: 'rc', reason: 'RC photo is blurred' }] })).statusCode).toBe(400);
+    const rej = await patchAdmin(admin, `/admin/kyc/${p.id}/reject`, {
+      reason: 'RC needs a clearer photo', docs: [{ docId: 'rc', reason: 'Plate number is not readable' }],
+    });
+    expect(rej.statusCode).toBe(200);
+    const seen = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    expect(seen).toMatchObject({ status: 'rejected', rejectedDocs: ['rc'], canSubmit: false });
+    const byId = (id: string) => seen.documents.find((d: { id: string }) => d.id === id);
+    expect(byId('rc')).toMatchObject({ state: 'action_needed', rejectReason: 'Plate number is not readable' });
+    expect(byId('dl')).toMatchObject({ state: 'uploaded', rejectReason: null });
+    expect((await call(p.token, 'POST', '/pilot/kyc/submit', rules)).json().error.code).toBe('KYC_DOCS_MISSING');
+
+    // Re-upload just the RC; the rest are untouched.
+    const dlBefore = (await Pilot.findById(p.id).lean())!.kycDocs!.find((d) => d.docId === 'dl')!.key;
+    await uploadAll(p, ['rc']);
+    const again = await call(p.token, 'POST', '/pilot/kyc/submit', rules);
+    expect(again.json().data).toMatchObject({ status: 'pending', rejectReason: null, rejectedDocs: [] });
+    expect((await Pilot.findById(p.id).lean())!.kycDocs!.find((d) => d.docId === 'dl')!.key).toBe(dlBefore);
+
+    const approve = await patchAdmin(admin, `/admin/kyc/${p.id}/approve`, { gender: 'male' });
+    expect(approve.statusCode).toBe(200);
+    const done = await Pilot.findById(p.id).lean();
+    expect(done).toMatchObject({ kycStatus: 'approved', gender: 'male' });
+    expect(done?.photoKey).toMatch(new RegExp(`^kyc/${p.id}/selfie`));
+    expect((await call(p.token, 'GET', '/pilot/kyc')).json().data.documents.filter((d: { uploaded: boolean }) => d.uploaded).every((d: { state: string }) => d.state === 'approved')).toBe(true);
+  });
+
+  it('admin cannot approve while a required document is missing; pilots and riders cannot use admin KYC', async () => {
+    const admin = await adminToken();
+    const p = await newPilot();
+    await put(p.token, '/pilot/onboarding/profile', PROFILE);
+    await uploadAll(p, ['selfie']);
+    await Pilot.updateOne({ _id: p.id }, { $set: { kycStatus: 'pending', kycSubmittedAt: new Date() } });
+    const res = await patchAdmin(admin, `/admin/kyc/${p.id}/approve`, { gender: 'male' });
+    expect(res.json().error.code).toBe('KYC_DOCS_MISSING');
+    expect((await call(p.token, 'GET', '/admin/kyc/count')).statusCode).toBe(403);
     const r = await Rider.create({ phone: '9555500001' });
     const riderT = app.jwt.sign({ sub: String(r._id), typ: 'access' });
     expect((await call(riderT, 'POST', '/uploads/presign', { folder: 'kyc', contentType: 'image/jpeg' })).statusCode).toBe(403);
     expect((await call(p.token, 'POST', '/uploads/presign', { folder: 'kyc', contentType: 'text/html' })).statusCode).toBe(400);
   });
 
-  it('pending → admin badge → reject needs a reason → pilot sees it, re-applies → approve', async () => {
-    const admin = await adminToken();
+  it('auto pilots also need a commercial permit', async () => {
     const p = await newPilot();
-    const submit = await call(p.token, 'POST', '/pilot/kyc', {
-      name: 'Ravi Kumar', vehicleType: 'bike', vehicleNumber: 'ts-03-ab-1234', documents: docsFor(p.id),
-    });
-    expect(submit.statusCode).toBe(200);
-    expect(submit.json().data).toMatchObject({ status: 'pending', vehicleNumber: 'TS03AB1234' });
-    expect((await call(p.token, 'POST', '/pilot/kyc', { name: 'Ravi Kumar', vehicleType: 'bike', vehicleNumber: 'TS03AB1234', documents: docsFor(p.id) })).json().error.code).toBe('KYC_PENDING');
+    await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, vehicleType: 'auto' });
+    const s = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    expect(s.documents.find((d: { id: string }) => d.id === 'permit')).toMatchObject({ required: true });
+    expect((await put(p.token, '/pilot/kyc/documents/permit', { key: key(p.id, 'pm'), meta: { expiry: FUTURE } })).statusCode).toBe(200);
+  });
+});
 
-    // Not approved yet → cannot go online.
-    expect((await call(p.token, 'POST', '/pilot/online', { online: true, lat: PICKUP.lat, lng: PICKUP.lng })).statusCode).not.toBe(200);
+describe('pilot payout (optional)', () => {
+  const put = (token: string, payload: object) =>
+    app.inject({ method: 'PUT', url: '/api/v1/pilot/payout', headers: { authorization: `Bearer ${token}` }, payload });
+  const BANK = {
+    method: 'bank', holderName: 'Ravi Kumar', accountNumber: '123456789012', confirmAccountNumber: '123456789012', ifsc: 'sbin0001234',
+  };
 
-    const count = (await call(admin, 'GET', '/admin/kyc/count')).json().data;
-    expect(count).toMatchObject({ pending: 1, newest: { id: p.id, name: 'Ravi Kumar', vehicleType: 'bike' } });
-    const list = (await call(admin, 'GET', '/admin/kyc?status=pending')).json().data;
-    expect(list.items[0]).toMatchObject({ id: p.id, vehicleNumber: 'TS03AB1234' });
-    const detail = (await call(admin, 'GET', `/admin/kyc/${p.id}`)).json().data;
-    expect(detail.documents.map((d: { label: string }) => d.label)).toEqual(['Driving Licence', 'RC', 'Government ID', 'Selfie', 'Bank / UPI']);
-    expect(JSON.stringify(detail)).not.toContain(`kyc/${p.id}/`); // raw storage keys never leave the server
+  it('stores the account number encrypted and only ever returns the last 4', async () => {
+    const p = await newPilot();
+    expect((await call(p.token, 'GET', '/pilot/payout')).json().data).toEqual({ set: false });
+    expect((await put(p.token, { ...BANK, confirmAccountNumber: '123456789013' })).statusCode).toBe(400);
+    expect((await put(p.token, { ...BANK, ifsc: 'BAD' })).statusCode).toBe(400);
 
-    // Reason is mandatory.
-    expect((await call(admin, 'POST', `/admin/kyc/${p.id}/reject`, {})).statusCode).toBe(400);
-    expect((await call(admin, 'POST', `/admin/kyc/${p.id}/reject`, { reason: ' ' })).statusCode).toBe(400);
-    const rej = await call(admin, 'POST', `/admin/kyc/${p.id}/reject`, { reason: 'RC photo is blurred', docIds: ['rc', 'nope'] });
-    expect(rej.statusCode).toBe(200);
-    expect((await call(admin, 'POST', `/admin/kyc/${p.id}/approve`)).json().error.code).toBe('KYC_NOT_PENDING');
+    const res = await put(p.token, BANK);
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data).toMatchObject({ set: true, method: 'bank', accountLast4: '9012', ifsc: 'SBIN0001234' });
+    expect(res.body).not.toContain('123456789012');
+    expect((await call(p.token, 'GET', '/pilot/payout')).body).not.toContain('123456789012');
 
-    const seen = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
-    expect(seen).toMatchObject({ status: 'rejected', rejectReason: 'RC photo is blurred', rejectedDocs: ['rc'] });
+    const raw = (await Pilot.findById(p.id).lean())!.payout!;
+    expect(raw.accountEnc).toMatch(/^v1\./);
+    expect(JSON.stringify(raw)).not.toContain('123456789012');
+    const { decryptSecret } = await import('../src/lib/secretBox.js');
+    expect(decryptSecret(raw.accountEnc!)).toBe('123456789012');
+  });
 
-    // Re-apply from the app (e.g. after a reinstall): only the wrong document is uploaded again.
-    const before = (await Pilot.findById(p.id).lean())!.kycDocs!;
-    const base = { name: 'Ravi Kumar', vehicleType: 'bike', vehicleNumber: 'TS03AB1234' };
-    const none = await call(p.token, 'POST', '/pilot/kyc', { ...base, documents: {} });
-    expect(none.json().error.code).toBe('KYC_DOCS_MISSING'); // the wrong RC is not kept
-    const newRc = docsFor(p.id, ['rc']);
-    const again = await call(p.token, 'POST', '/pilot/kyc', { ...base, documents: newRc });
-    expect(again.json().data).toMatchObject({ status: 'pending', rejectReason: null, rejectedDocs: [] });
-    expect([...again.json().data.uploadedDocs].sort()).toEqual([...KYC_DOCS].sort());
-    const after = (await Pilot.findById(p.id).lean())!.kycDocs!;
-    expect(after.find((d) => d.docId === 'rc')?.key).toBe(newRc.rc);
-    expect(after.find((d) => d.docId === 'dl')?.key).toBe(before.find((d) => d.docId === 'dl')?.key);
-    expect((await call(admin, 'POST', `/admin/kyc/${p.id}/approve`)).statusCode).toBe(200);
-    const approved = await Pilot.findById(p.id).lean();
-    expect(approved).toMatchObject({ kycStatus: 'approved', kycReviewedBy: 'ops@prila.local' });
-    expect(approved?.photoKey).toMatch(new RegExp(`^kyc/${p.id}/selfie`));
-    expect((await call(admin, 'GET', '/admin/kyc/count')).json().data.pending).toBe(0);
-    expect(await AdminAuditLog.countDocuments({ action: { $in: ['kyc.approve', 'kyc.reject'] }, 'meta.pilotId': p.id })).toBe(2);
-
-    // Pilots / riders cannot use admin KYC endpoints.
-    expect((await call(p.token, 'GET', '/admin/kyc/count')).statusCode).toBe(403);
+  it('switches to UPI without leaving bank fields behind, and can be removed', async () => {
+    const p = await newPilot();
+    await put(p.token, BANK);
+    const upi = await put(p.token, { method: 'upi', upiId: 'Ravi@OKSBI' });
+    expect(upi.json().data).toMatchObject({ method: 'upi', upiId: 'ravi@oksbi', accountLast4: null, ifsc: null });
+    expect((await Pilot.findById(p.id).lean())!.payout!.accountEnc).toBeUndefined();
+    expect((await put(p.token, { method: 'upi', upiId: 'nope' })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'DELETE', url: '/api/v1/pilot/payout', headers: { authorization: `Bearer ${p.token}` } })).json().data).toEqual({ set: false });
   });
 });
 

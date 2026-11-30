@@ -3,6 +3,8 @@ import { Pilot } from '../auth/model.js';
 import { resolveCity } from '../app/service.js';
 import { serviceAreaFor } from '../zones/service.js';
 import { haversineM } from '../rides/geo.js';
+import { Ride } from '../rides/model.js';
+import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
 import { getDispatchConfig } from './config.js';
 import { toCell } from './h3.js';
 import { locationStore } from './locationStore.js';
@@ -106,7 +108,17 @@ export async function ingestPilotLocation(
   }
 
   const cell = toCell(body.lat, body.lng, cfg.h3Resolution);
-  const prevStatus = existing?.status ?? 'idle';
+  let prevStatus = existing?.status ?? 'idle';
+  let activeRideId = existing?.offerRideId;
+  // No live entry (first ping after a restart, or the pilot was swept during a GPS gap): the database knows if
+  // they are on a trip. A pilot on an active ride is NEVER put back to idle, or they would be offered a second ride.
+  if (!existing || prevStatus === 'idle') {
+    const onTrip = await Ride.findOne({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } }).select('_id').lean();
+    if (onTrip) {
+      prevStatus = 'on_ride';
+      activeRideId = String(onTrip._id);
+    }
+  }
   // Don't demote on_ride / offered just because of a ping
   const status = prevStatus === 'on_ride' || prevStatus === 'offered' ? prevStatus : 'idle';
 
@@ -120,7 +132,7 @@ export async function ingestPilotLocation(
     accuracyM: body.accuracyM,
     updatedAt: recordedAt,
     status,
-    offerRideId: existing?.offerRideId,
+    offerRideId: activeRideId,
     offerExpiresAt: existing?.offerExpiresAt,
     serviceTypes: pilot.vehicleType ? [pilot.vehicleType] : [],
     vehicleType: pilot.vehicleType ?? undefined,

@@ -11,6 +11,35 @@ export const NEARBY_MAX_RADIUS_KM = 10;
 export const NEARBY_SERVICE_TYPES = ['bike', 'auto', 'parcel', 'logistics'] as const;
 export type NearbyServiceType = (typeof NEARBY_SERVICE_TYPES)[number];
 
+/** Count of idle, fresh, KYC-approved Shakti-eligible pilots (female + opted in) - mirrors the strict candidate filter. */
+export async function countShaktiPilotsNearby(input: {
+  lat: number;
+  lng: number;
+  serviceType: NearbyServiceType;
+  radiusKm?: number;
+  now?: number;
+}): Promise<number> {
+  const cfg = await getDispatchConfig();
+  const now = input.now ?? Date.now();
+  const radiusM =
+    Math.min(Math.max(input.radiusKm ?? NEARBY_DEFAULT_RADIUS_KM, 0.1), NEARBY_MAX_RADIUS_KM) * 1000;
+  const allowed = new Set(vehicleTypesFor(input.serviceType));
+  const edgeM = cfg.h3Resolution >= 9 ? 174 : cfg.h3Resolution === 8 ? 461 : 1220;
+  const k = Math.min(15, Math.ceil(radiusM / (edgeM * 1.5)) + 1);
+  const cells = cellsInDisk(toCell(input.lat, input.lng, cfg.h3Resolution), k);
+  let n = 0;
+  for (const p of locationStore.listByCells(cells)) {
+    if (!p.online || p.status !== 'idle' || p.flaggedMocked) continue;
+    if (now - p.updatedAt > NEARBY_FRESH_MS) continue;
+    if (p.kycStatus && p.kycStatus !== 'approved') continue;
+    if (p.gender !== 'female' || !p.shaktiOptIn) continue;
+    if (!p.vehicleType || !allowed.has(p.vehicleType)) continue;
+    if (haversineM({ lat: input.lat, lng: input.lng }, { lat: p.lat, lng: p.lng }) > radiusM) continue;
+    n += 1;
+  }
+  return n;
+}
+
 export type NearbyPilot = {
   id: string;
   lat: number;

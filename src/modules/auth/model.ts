@@ -30,7 +30,22 @@ const riderSchema = new Schema(
     language: { type: String, default: 'en' },
     /** Explicit self-ID — never infer from name (Uber-style heuristics avoided). */
     gender: { type: String, enum: ['female', 'male', 'other', 'unspecified'], default: 'unspecified' },
+    /** Birth date as UTC midnight of the chosen calendar day. Server computes age from it (IST). */
+    dob: { type: Date, default: null },
+    /** Set once a valid DOB is saved; only Admin can change it afterwards. */
+    dobLocked: { type: Boolean, default: false },
     studentVerified: { type: Boolean, default: false },
+    /** Student ID verification (front + back photo). Only Admin review moves it to approved. */
+    studentStatus: { type: String, enum: ['none', 'pending', 'approved', 'rejected'], default: 'none', index: true },
+    studentCollegeName: { type: String, default: null },
+    /** Private storage keys (student/<riderId>/...). Never public URLs. */
+    studentIdFrontUrl: { type: String, default: null },
+    studentIdBackUrl: { type: String, default: null },
+    studentRejectionReason: { type: String, default: null },
+    studentSubmittedAt: { type: Date, default: null, index: true },
+    studentVerifiedAt: { type: Date, default: null },
+    /** Approval + 365 days. After this the rider must re-verify with a current ID. */
+    studentVerifiedUntil: { type: Date, default: null },
     cityId: { type: Schema.Types.ObjectId, ref: 'City' },
     citySlug: { type: String },
     locationPermission: { type: String, enum: ['denied', 'whileInUse', 'always', 'unknown'], default: 'unknown' },
@@ -48,6 +63,12 @@ const pilotSchema = new Schema(
     language: { type: String, default: 'en' },
     /** From KYC / self-ID — required for Prila Shakti matching. */
     gender: { type: String, enum: ['female', 'male', 'other', 'unspecified'], default: 'unspecified' },
+    /** What the pilot said at sign-up. Never used for matching: an admin confirms it from the ID into `gender`. */
+    declaredGender: { type: String, enum: ['female', 'male', 'other'] },
+    /** UTC midnight of the birth date; the pilot must be 18+. */
+    dob: { type: Date },
+    /** Optional referral code typed at sign-up. */
+    referredByCode: { type: String },
     cityId: { type: Schema.Types.ObjectId, ref: 'City' },
     citySlug: { type: String },
     vehicleType: { type: String, enum: ['bike', 'auto', 'parcel', 'logistics'] },
@@ -66,9 +87,27 @@ const pilotSchema = new Schema(
         _id: false,
         docId: { type: String, required: true },
         key: { type: String, required: true },
+        /** Second side (DL, RC, Aadhaar). */
+        backKey: { type: String },
+        /** Typed fields (DL number + expiry, RC details, expiry dates, last 4 digits). Validated by kyc/docs.ts. */
+        meta: { type: Map, of: String },
+        /** Admin's per-document reason when this one is sent back. */
+        rejectReason: { type: String },
         uploadedAt: { type: Date, default: Date.now },
       },
     ],
+    /** Pilot accepted the quick rules when submitting. */
+    kycRulesAcceptedAt: { type: Date },
+    /** Optional payout destination; the full account number is AES-256-GCM encrypted, never returned by the API. */
+    payout: {
+      method: { type: String, enum: ['bank', 'upi'] },
+      holderName: { type: String },
+      accountEnc: { type: String },
+      accountLast4: { type: String },
+      ifsc: { type: String },
+      upiId: { type: String },
+      updatedAt: { type: Date },
+    },
     kycSubmittedAt: { type: Date, index: true },
     kycReviewedAt: { type: Date },
     kycReviewedBy: { type: String },

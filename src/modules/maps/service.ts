@@ -3,7 +3,7 @@ import { createLogger } from '../../lib/logger.js';
 import { AppError } from '../../lib/errors.js';
 import { City } from '../app/model.js';
 import { estimateDurationSec, haversineM } from '../rides/geo.js';
-import { getMapsConfig, isMapsActive, type MapsConfig } from './config.js';
+import { getMapsConfig, googleKey, isMapsActive, type MapsConfig } from './config.js';
 import * as google from './google.js';
 import { allow } from './limiter.js';
 import { usage, type MapsOp } from './usage.js';
@@ -49,6 +49,12 @@ function rateLimit(bucket: string, userId: string, maxPerMin: number) {
     usage.skip('rateLimited');
     throw new AppError('RATE_LIMITED', 'Too many requests. Please wait a moment.', 429);
   }
+}
+
+/** Per-rider cap on fare estimates (each one can trigger paid Google calls). Limit comes from admin Maps config. */
+export async function limitEstimate(userId: string): Promise<void> {
+  const cfg = await getMapsConfig();
+  rateLimit('estimate', userId, cfg.estimateRateLimitPerMin);
 }
 
 async function requireActive(): Promise<MapsConfig> {
@@ -271,10 +277,73 @@ export async function routeForEstimate(pickup: LatLng, drop: LatLng, serviceType
   }
 }
 
+const adminSearchCache = new TtlCache(3_600_000, 500);
+
+/** Admin-facing failure: say what Google actually answered so ops can fix the key / enabled APIs. */
+function adminUpstream(err: unknown): AppError {
+  if (err instanceof google.GoogleError) {
+    log().error(
+      { op: err.op, googleStatus: err.status, httpStatus: err.httpStatus, googleMessage: err.detail },
+      'admin place search: google error',
+    );
+    const why = err.detail ? `${err.status}: ${err.detail}` : err.status;
+    return new AppError('MAPS_UPSTREAM', `Google Maps refused the search (${why}).`, 502);
+  }
+  return err instanceof AppError ? err : unavailable();
+}
+
+function requireKey() {
+  if (!googleKey()) throw new AppError('MAPS_UNAVAILABLE', 'GOOGLE_MAPS_SERVER_KEY is not set on the server.', 503);
+}
+
+/**
+ * Admin "Add city" / "Test a point" search: top towns & places in India. Places Text Search first; if that API is
+ * not enabled for the key, falls back to the Geocoding API so search still works. Real Google errors are logged.
+ */
+export async function adminPlaces(adminId: string, q: string): Promise<{ items: google.FoundPlace[] }> {
+  requireKey();
+  const query = q.trim();
+  if ([...query].length < 2) return { items: [] };
+  const cfg = await getMapsConfig();
+  const near = await biasCentre();
+  const key = `${cfg.languageCode}:${near ? `${round4(near.lat)},${round4(near.lng)}` : '-'}:${query.toLowerCase()}`;
+  const hit = adminSearchCache.get<google.FoundPlace[]>(key);
+  if (hit) return { items: hit };
+  rateLimit('adminSearch', adminId, 60);
+  let items: google.FoundPlace[];
+  try {
+    items = await google.searchText({ q: query, languageCode: cfg.languageCode, timeoutMs: cfg.timeoutMs, near });
+  } catch (err) {
+    if (err instanceof google.GoogleError) {
+      log().error({ op: err.op, googleStatus: err.status, googleMessage: err.detail }, 'places search failed; trying geocoding');
+    }
+    try {
+      items = await google.forwardGeocode({ q: query, languageCode: cfg.languageCode, timeoutMs: cfg.timeoutMs, near });
+    } catch (err2) {
+      throw adminUpstream(err2);
+    }
+  }
+  adminSearchCache.set(key, items);
+  return { items };
+}
+
+/**
+ * "Nekkonda" to { lat, lng, formattedAddress }. Same ranking as the search box (Places first, biased to the launch
+ * city; Geocoding only as a fallback), so what the operator sees in the dropdown is what Add city pins.
+ * null when Google cannot find the town.
+ */
+export async function adminGeocode(adminId: string, q: string): Promise<google.FoundPlace | null> {
+  const query = q.replace(/,\s*india\s*$/i, '').trim();
+  if (!query) return null;
+  const { items } = await adminPlaces(adminId, query);
+  return items[0] ?? null;
+}
+
 /** Test helper. */
 export function clearMapsCaches() {
   placeCache.clear();
   reverseCache.clear();
   routeCache.clear();
   cityCentreCache.clear();
+  adminSearchCache.clear();
 }

@@ -25,3 +25,5 @@ export const placeQuerySchema = z.object({
 });
 
 export const reverseQuerySchema = z.object({ lat, lng });
+
+export const adminSearchQuerySchema = z.object({ q: z.string().trim().min(1).max(120) });

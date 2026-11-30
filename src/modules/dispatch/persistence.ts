@@ -31,7 +31,8 @@ export function stopDispatchWorkers() {
 
 async function tickSweep() {
   const cfg = await getDispatchConfig();
-  locationStore.sweepStale(cfg.locationTtlSec * 1000);
+  // A pilot on a trip stays in the store through a GPS gap: dropping them would make them look free (idle) again.
+  locationStore.sweepStale(cfg.locationTtlSec * 1000, Date.now(), (p) => p.status === 'on_ride');
 }
 
 async function tickPersist() {

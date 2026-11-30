@@ -7,7 +7,7 @@ export interface LocationStore {
   setStatus(pilotId: string, status: PilotDispatchStatus, patch?: Partial<PilotLiveState>): boolean;
   listByCells(cells: string[]): PilotLiveState[];
   listAll(): PilotLiveState[];
-  sweepStale(ttlMs: number, now?: number): string[];
+  sweepStale(ttlMs: number, now?: number, keep?: (p: PilotLiveState) => boolean): string[];
 }
 
 /** v1 hot path — later swap for RedisLocationStore without changing callers. */
@@ -67,9 +67,10 @@ export class InMemoryLocationStore implements LocationStore {
     return [...this.pilots.values()];
   }
 
-  sweepStale(ttlMs: number, now = Date.now()): string[] {
+  sweepStale(ttlMs: number, now = Date.now(), keep?: (p: PilotLiveState) => boolean): string[] {
     const removed: string[] = [];
     for (const [id, p] of this.pilots) {
+      if (keep?.(p)) continue;
       if (now - p.updatedAt > ttlMs) {
         this.remove(id);
         removed.push(id);

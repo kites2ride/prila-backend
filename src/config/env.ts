@@ -1,5 +1,6 @@
 import { config as loadDotenv } from 'dotenv';
 import { z } from 'zod';
+import { isHashed } from '../lib/password.js';
 
 loadDotenv();
 
@@ -63,8 +64,26 @@ const envSchema = z.object({
   R2_BUCKET: z.string().optional().default(''),
   R2_PUBLIC_BASE_URL: z.string().optional().default(''),
   FIREBASE_SERVICE_ACCOUNT_PATH: z.string().optional().default(''),
+  /** The service-account JSON itself (raw or base64): for hosts that inject secrets as env vars, no file needed. */
+  FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional().default(''),
+  /** 'true' once the pilot app ships the background ride-alert handler: offers become data-only pushes. */
+  PUSH_DATA_ONLY_RIDE_OFFERS: z.string().optional().default('false'),
   /** Server-only Google key (Places New, Routes, Geocoding). Empty = maps disabled, haversine fallback. */
   GOOGLE_MAPS_SERVER_KEY: z.string().optional().default(''),
+  /** base64 of 32 random bytes (`openssl rand -base64 32`). Encrypts pilot bank account numbers (AES-256-GCM). */
+  PAYOUT_ENC_KEY: z.string().optional().default(''),
+}).superRefine((e, ctx) => {
+  if (e.NODE_ENV === 'production' && Buffer.from(e.PAYOUT_ENC_KEY, 'base64').length !== 32) {
+    ctx.addIssue({ code: 'custom', path: ['PAYOUT_ENC_KEY'], message: 'PAYOUT_ENC_KEY must be base64 of 32 bytes in production' });
+  }
+  // Production admin passwords must be scrypt hashes (npm run hash-password). Plaintext is dev/test only.
+  if (e.NODE_ENV === 'production' && Object.values(e.ADMIN_LOGINS).some((v) => !isHashed(v))) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['ADMIN_LOGINS'],
+      message: 'In production every ADMIN_LOGINS value must be a hash from `npm run hash-password`',
+    });
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;

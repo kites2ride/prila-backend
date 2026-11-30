@@ -67,6 +67,13 @@ export async function adminRoutes(app: FastifyInstance) {
     return reply.send(ok(data));
   });
 
+  app.delete('/admin/zones/:id', async (req, reply) => {
+    const id = (req.params as { id: string }).id;
+    const v = Number((req.query as { expectedVersion?: string }).expectedVersion);
+    const data = await adminService.deleteZone(req.user.sub, id, Number.isInteger(v) && v > 0 ? v : undefined);
+    return reply.send(ok(data));
+  });
+
   app.get('/admin/services', async (_req, reply) => {
     return reply.send(ok({ items: await adminService.listServices() }));
   });

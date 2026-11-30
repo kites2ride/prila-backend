@@ -22,6 +22,7 @@ function client(): S3Client {
 }
 
 const KYC_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+const STUDENT_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const SAFE_EXT = /^[a-z0-9]{1,8}$/;
 
 /**
@@ -40,13 +41,20 @@ export async function createPresignedUpload(
       throw new AppError('VALIDATION_ERROR', 'Upload a photo (JPG / PNG / WEBP) or a PDF', 400);
     }
   }
+  const isStudent = /^student(\/|$)/.test(input.folder);
+  if (isStudent) {
+    if (user?.typ !== 'access') throw new AppError('FORBIDDEN', 'Only riders upload Student ID photos', 403);
+    if (!STUDENT_TYPES.has(input.contentType)) {
+      throw new AppError('VALIDATION_ERROR', 'Upload a photo (JPG / PNG / WEBP)', 400);
+    }
+  }
   if (!r2Configured()) {
     throw new AppError('UPLOADS_DISABLED', 'R2 is not configured', 503);
   }
   const e = env();
   const rawExt = (input.extension ?? 'bin').replace(/^\./, '').toLowerCase();
   const ext = SAFE_EXT.test(rawExt) ? rawExt : 'bin';
-  const folder = isKyc ? `kyc/${user!.sub}` : input.folder.replace(/\/$/, '');
+  const folder = isKyc ? `kyc/${user!.sub}` : isStudent ? `student/${user!.sub}` : input.folder.replace(/\/$/, '');
   const key = `${folder}/${randomUUID()}.${ext}`;
   const command = new PutObjectCommand({
     Bucket: e.R2_BUCKET,
@@ -55,7 +63,7 @@ export async function createPresignedUpload(
   });
   const uploadUrl = await getSignedUrl(client(), command, { expiresIn: 600 });
   const publicUrl =
-    !isKyc && e.R2_PUBLIC_BASE_URL ? `${e.R2_PUBLIC_BASE_URL.replace(/\/$/, '')}/${key}` : isKyc ? null : key;
+    !isKyc && !isStudent && e.R2_PUBLIC_BASE_URL ? `${e.R2_PUBLIC_BASE_URL.replace(/\/$/, '')}/${key}` : isKyc || isStudent ? null : key;
   return { uploadUrl, publicUrl, key, expiresInSec: 600 };
 }
 

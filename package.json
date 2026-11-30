@@ -14,7 +14,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "seed": "tsx src/seeds/seed.ts"
+    "seed": "tsx src/seeds/seed.ts",
+    "hash-password": "tsx src/scripts/hash-password.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1166.0",

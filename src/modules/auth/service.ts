@@ -1,4 +1,11 @@
-import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+import { dummyHash, isHashed, verifyPassword } from '../../lib/password.js';
+
+function safeEqual(a: string, b: string): boolean {
+  const ha = createHash('sha256').update(a).digest();
+  const hb = createHash('sha256').update(b).digest();
+  return timingSafeEqual(ha, hb);
+}
 import type { FastifyInstance } from 'fastify';
 import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
@@ -65,9 +72,16 @@ export async function verifyOtp(
 
   if (input.app === 'customer') {
     let rider = await Rider.findOne({ phone });
-    if (!rider) rider = await Rider.create({ phone });
+    let created = false;
+    if (!rider) {
+      rider = await Rider.create({ phone });
+      created = true;
+    }
     if (rider.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
-    return issueUserTokens(app, { userId: rider._id.toString(), typ: 'access' });
+    const tokens = await issueUserTokens(app, { userId: rider._id.toString(), typ: 'access' });
+    // New, or abandoned profile setup half-way. Pre-update riders who already have a name are not forced back in.
+    const isNewUser = created || (!rider.name && !rider.dob);
+    return { ...tokens, isNewUser };
   }
 
   let pilot = await Pilot.findOne({ phone });
@@ -138,7 +152,13 @@ export async function refreshTokens(app: FastifyInstance, refreshToken: string) 
 export async function adminLogin(app: FastifyInstance, email: string, password: string) {
   const logins = env().ADMIN_LOGINS;
   const expected = logins[email.toLowerCase()] ?? logins[email];
-  if (!expected || expected !== password) {
+  // Always run one full hash check (a dummy for unknown emails) so timing does not reveal valid emails.
+  const stored = expected ?? (await dummyHash());
+  const valid = isHashed(stored)
+    ? await verifyPassword(password, stored)
+    : // Plaintext values are accepted outside production only (env validation rejects them there).
+      expected !== undefined && safeEqual(password, expected);
+  if (!expected || !valid) {
     throw new AppError('UNAUTHORIZED', 'Invalid credentials', 401);
   }
 

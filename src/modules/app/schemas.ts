@@ -43,6 +43,8 @@ export const configKeySchema = z.enum([
 
 export const patchConfigSchema = z.object({
   value: z.unknown(),
+  /** Compare-and-swap: the version the editor loaded. A different live version means someone else saved first (409). */
+  expectedVersion: z.number().int().nonnegative().optional(),
 });
 
 const flagsSchema = z.record(z.string().regex(FLAG_KEY_RE, 'Invalid flag key'), z.boolean()).optional();
@@ -52,7 +54,20 @@ const languagesSchema = z
   .max(L.languages.max)
   .refine((a) => new Set(a).size === a.length, 'Duplicate language');
 
+export const ageConfigSchema = z
+  .object({
+    minSignupAge: z.number().int().min(L.age.min).max(L.age.max).default(17),
+    studentMinAge: z.number().int().min(L.age.min).max(L.age.max).default(17),
+    studentMaxAge: z.number().int().min(L.age.min).max(L.age.max).default(21),
+  })
+  .refine((a) => a.studentMinAge <= a.studentMaxAge, {
+    message: 'Student min age must not exceed student max age',
+    path: ['studentMaxAge'],
+  });
+
 export const appConfigCustomerValueSchema = z.object({
+  /** MIN_SIGNUP_AGE / STUDENT_MIN_AGE / STUDENT_MAX_AGE - live-editable, synced to the app via bootstrap. */
+  age: ageConfigSchema.default({ minSignupAge: 17, studentMinAge: 17, studentMaxAge: 21 }),
   flags: flagsSchema.default({
     wallet: false,
     parcel: true,
@@ -158,6 +173,8 @@ export const mapsValueSchema = z.object({
   autocompleteRateLimitPerMin: z.number().int().min(1).max(600).default(30),
   placeRateLimitPerMin: z.number().int().min(1).max(600).default(20),
   reverseRateLimitPerMin: z.number().int().min(1).max(600).default(20),
+  /** Fare estimates per rider per minute (each can cost a Google route + geocode). */
+  estimateRateLimitPerMin: z.number().int().min(1).max(600).default(20),
   /** Client debounce hint (ms) — apps read it from bootstrap. */
   autocompleteDebounceMs: z.number().int().min(150).max(2000).default(400),
   /** Ops landmarks are searched first (free). This many local hits → Google is not called at all. */

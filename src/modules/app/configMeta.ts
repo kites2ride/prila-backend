@@ -47,6 +47,7 @@ export const PILOT_FLAGS: FlagMeta[] = [
 export const APP_CONFIG_LIMITS = {
   tilesOrder: { min: 1, max: SERVICE_TYPES.length },
   languages: { min: 1, max: LANGUAGES.length },
+  age: { min: 10, max: 99 },
   locationUpdateIntervalSec: { min: 1, max: 60 },
   locationDistanceFilterM: { min: 0, max: 500 },
   kyc: { maxDocsPerVehicle: 12, idPattern: '^[a-z][a-z0-9_]{0,29}$', labelMax: 40 },

@@ -6,6 +6,7 @@ import {
   NEARBY_DEFAULT_RADIUS_KM,
   NEARBY_MAX_RADIUS_KM,
   NEARBY_SERVICE_TYPES,
+  countShaktiPilotsNearby,
   findNearbyPilots,
 } from './nearby.js';
 import { Ride } from '../rides/model.js';
@@ -32,8 +33,11 @@ export async function dispatchRoutes(app: FastifyInstance) {
   /** Rider map: up to 12 idle pilots near a point for one service type. */
   app.get('/pilots/nearby', { preHandler: authenticateRider }, async (req, reply) => {
     const q = nearbyQuery.parse(req.query);
-    const pilots = await findNearbyPilots(q);
-    return reply.send(ok({ pilots }));
+    const [pilots, shaktiPilotsNearbyCount] = await Promise.all([
+      findNearbyPilots(q),
+      countShaktiPilotsNearby(q),
+    ]);
+    return reply.send(ok({ pilots, shaktiPilotsNearbyCount }));
   });
 
   /** City live map (admin, polled every 5 s): pilots, live rides, counts. */
