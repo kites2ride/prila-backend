@@ -54,6 +54,9 @@ pipeline {
             sleep 2
           }
           if (!ok) {
+            // Show why the container isn't answering (startup errors) before rollback replaces it.
+            sh 'docker ps -a --filter name=prila-backend --format "{{.Names}} {{.Status}}" || true'
+            sh 'docker logs --tail 80 prila-backend-1 2>&1 || true'
             error('Backend health check failed')
           }
         }
