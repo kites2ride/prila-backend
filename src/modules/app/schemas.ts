@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CATALOG, PILOT_VEHICLES } from '../kyc/docs.js';
 import {
   APP_CONFIG_LIMITS as L,
   FLAG_KEY_RE,
@@ -107,11 +108,14 @@ export const appConfigPilotValueSchema = z.object({
   locationDistanceFilterM: z.number().int().min(L.locationDistanceFilterM.min).max(L.locationDistanceFilterM.max).default(20),
   kycDocumentsByVehicle: z
     .partialRecord(
-      z.enum(SERVICE_TYPES),
+      z.enum(PILOT_VEHICLES),
       z
         .array(
           z.object({
-            id: z.string().regex(KYC_DOC_ID_RE, 'Lowercase id, letters/digits/_'),
+            id: z
+              .string()
+              .regex(KYC_DOC_ID_RE, 'Lowercase id, letters/digits/_')
+              .refine((id) => id in CATALOG, 'Unknown document. Pick one from the list'),
             label: z.string().trim().min(1).max(L.kyc.labelMax),
             required: z.boolean(),
           }),

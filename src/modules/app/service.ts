@@ -1,4 +1,5 @@
 import { configCache } from '../../lib/cache.js';
+import { effectiveDocsByVehicle } from '../kyc/docs.js';
 import { buildCityTopic } from '../push/topics.js';
 import { AppError } from '../../lib/errors.js';
 import {
@@ -57,6 +58,11 @@ export async function getConfigValue(key: ConfigKey): Promise<unknown> {
 export async function getConfig(key: ConfigKey) {
   const doc = await getSingleton(key);
   if (!doc) throw new AppError('NOT_FOUND', `Config ${key} not found`, 404);
+  if (key === 'app_config_pilot') {
+    // Show the admin what pilots actually get, not a stale stored list.
+    const v = (doc.value ?? {}) as { kycDocumentsByVehicle?: Parameters<typeof effectiveDocsByVehicle>[0] };
+    return { key: doc.key, version: doc.version, value: { ...v, kycDocumentsByVehicle: effectiveDocsByVehicle(v.kycDocumentsByVehicle) } };
+  }
   return { key: doc.key, version: doc.version, value: doc.value };
 }
 
@@ -262,7 +268,7 @@ export async function bootstrap(query: BootstrapQuery) {
     },
     kycDocuments:
       query.app === 'pilot'
-        ? ((appValue.kycDocumentsByVehicle as Record<string, unknown>) ?? {})
+        ? effectiveDocsByVehicle(appValue.kycDocumentsByVehicle as Parameters<typeof effectiveDocsByVehicle>[0])
         : undefined,
     promo: activePromo(promoValue[query.app], city ? String(city._id) : undefined),
     location:

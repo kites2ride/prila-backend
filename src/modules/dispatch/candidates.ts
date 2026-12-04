@@ -75,7 +75,8 @@ export async function findCandidates(input: {
 
 function vehicleMatches(vehicleType: string | undefined, serviceType: string): boolean {
   if (!vehicleType) return false;
-  if (serviceType === 'parcel' || serviceType === 'logistics') {
+  if (serviceType === 'parcel') return vehicleType === 'bike' || vehicleType === 'parcel';
+  if (serviceType === 'logistics') {
     return vehicleType === serviceType || vehicleType === 'bike' || vehicleType === 'auto';
   }
   return vehicleType === serviceType;

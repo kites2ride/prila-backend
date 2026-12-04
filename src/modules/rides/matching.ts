@@ -35,9 +35,13 @@ export async function findCandidatePilots(input: {
     idle: true,
     status: 'active',
     kycStatus: 'approved',
-    vehicleType: input.serviceType === 'parcel' || input.serviceType === 'logistics'
-      ? { $in: [input.serviceType, 'bike', 'auto'] }
-      : input.serviceType,
+    // Parcel is a customer service run by approved bike pilots (legacy `parcel` pilots still match).
+    vehicleType:
+      input.serviceType === 'parcel'
+        ? { $in: ['bike', 'parcel'] }
+        : input.serviceType === 'logistics'
+          ? { $in: ['logistics', 'bike', 'auto'] }
+          : input.serviceType,
     location: { $exists: true },
   };
   if (input.excludeIds.length) {

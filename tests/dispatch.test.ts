@@ -123,6 +123,15 @@ describe('dispatch candidates + surge', () => {
     expect((log.ms ?? 99) < 50).toBe(true);
   });
 
+  it('parcel offers go to approved online bike pilots (no opt-in), not autos', async () => {
+    const cell = toCell(17.9689, 79.5941, 8);
+    const base = { lat: 17.969, lng: 79.5942, cell, updatedAt: Date.now(), status: 'idle' as const, online: true, kycStatus: 'approved' as const };
+    locationStore.upsert({ ...base, pilotId: 'bikeP', serviceTypes: ['bike'], vehicleType: 'bike' });
+    locationStore.upsert({ ...base, pilotId: 'autoP', serviceTypes: ['auto'], vehicleType: 'auto' });
+    const { candidates } = await findCandidates({ pickupLat: 17.9689, pickupLng: 79.5941, serviceType: 'parcel', excludePilotIds: [] });
+    expect(candidates.map((c) => c.pilotId)).toEqual(['bikeP']);
+  });
+
   it('caps surge multiplier and returns 1 when disabled', async () => {
     await ConfigSingleton.updateOne({ key: 'surge' }, { $set: { 'value.enabled': true } });
     const cityId = 'city1';

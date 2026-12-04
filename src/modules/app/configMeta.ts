@@ -1,3 +1,4 @@
+import { CATALOG, PILOT_VEHICLES } from '../kyc/docs.js';
 /**
  * Single source of truth for what the admin may edit inside app configs.
  * Used by the Zod schemas (validation) AND served to the admin panel via
@@ -60,6 +61,9 @@ export function appConfigMeta(key: 'app_config_customer' | 'app_config_pilot') {
     flags: key === 'app_config_customer' ? CUSTOMER_FLAGS : PILOT_FLAGS,
     languages: LANGUAGES,
     serviceTypes: SERVICE_TYPES,
+    /** KYC is per physical vehicle (no `parcel`), and ids must come from this catalog. */
+    pilotVehicleTypes: PILOT_VEHICLES,
+    kycDocCatalog: Object.values(CATALOG).map((d) => ({ id: d.id, label: d.label, sides: d.sides })),
     limits: APP_CONFIG_LIMITS,
   };
 }

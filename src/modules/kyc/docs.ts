@@ -112,9 +112,11 @@ const entry = (id: string, required = true): DocDef => ({ ...CATALOG[id]!, requi
 const BIKE = [entry('selfie'), entry('dl'), entry('rc'), entry('vehicle_photo'), entry('insurance'), entry('aadhaar'), entry('pan', false)];
 const COMMERCIAL = [...BIKE, entry('permit')];
 
+/** Physical vehicles a pilot can sign up with. `parcel` is a customer service served by bike pilots, not a vehicle. */
+export const PILOT_VEHICLES = ['bike', 'auto', 'logistics'] as const;
+
 export const DEFAULT_DOCS: Record<string, DocDef[]> = {
   bike: BIKE,
-  parcel: BIKE,
   auto: COMMERCIAL,
   logistics: COMMERCIAL,
 };
@@ -127,9 +129,25 @@ export function resolveDocs(
   vehicleType: string,
   configured: Array<{ id: string; label?: string; required?: boolean }> | undefined,
 ): DocDef[] {
-  const fallback = DEFAULT_DOCS[vehicleType] ?? [];
+  const fallback = DEFAULT_DOCS[vehicleType === 'parcel' ? 'bike' : vehicleType] ?? []; // legacy parcel pilots = bike docs
   if (!configured?.length || configured.some((c) => !CATALOG[c.id])) return fallback;
   return configured.map((c) => ({ ...CATALOG[c.id]!, label: c.label?.trim() || CATALOG[c.id]!.label, required: c.required !== false }));
+}
+
+/**
+ * What each vehicle REALLY requires (exactly what the pilot app shows): the admin list when it only uses
+ * catalog ids, otherwise the defaults. Used for the admin screen and bootstrap, so a stale stored list
+ * (old ids like `id` / `bank`) can never make admin and pilot app disagree.
+ */
+export function effectiveDocsByVehicle(
+  configured: Record<string, Array<{ id: string; label?: string; required?: boolean }>> | undefined,
+): Record<string, Array<{ id: string; label: string; required: boolean; sides: 1 | 2 }>> {
+  return Object.fromEntries(
+    PILOT_VEHICLES.map((v) => [
+      v,
+      resolveDocs(v, configured?.[v]).map((d) => ({ id: d.id, label: d.label, required: d.required, sides: d.sides })),
+    ]),
+  );
 }
 
 /* ───────────────────────── typed-field validation ───────────────────────── */
