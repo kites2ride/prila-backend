@@ -72,21 +72,20 @@ const envSchema = z.object({
   GOOGLE_MAPS_SERVER_KEY: z.string().optional().default(''),
   /** base64 of 32 random bytes (`openssl rand -base64 32`). Encrypts pilot bank account numbers (AES-256-GCM). */
   PAYOUT_ENC_KEY: z.string().optional().default(''),
-}).superRefine((_e, _ctx) => {
-  // TEMPORARY: production checks disabled so the server can start before the server .env is updated.
-  // TODO: re-enable once /opt/prila/.env has PAYOUT_ENC_KEY and hashed ADMIN_LOGINS.
-  // if (_e.NODE_ENV === 'production' && Buffer.from(_e.PAYOUT_ENC_KEY, 'base64').length !== 32) {
-  //   _ctx.addIssue({ code: 'custom', path: ['PAYOUT_ENC_KEY'], message: 'PAYOUT_ENC_KEY must be base64 of 32 bytes in production' });
-  // }
-  // // Production admin passwords must be scrypt hashes (npm run hash-password). Plaintext is dev/test only.
-  // if (_e.NODE_ENV === 'production' && Object.values(_e.ADMIN_LOGINS).some((v) => !isHashed(v))) {
-  //   _ctx.addIssue({
-  //     code: 'custom',
-  //     path: ['ADMIN_LOGINS'],
-  //     message: 'In production every ADMIN_LOGINS value must be a hash from `npm run hash-password`',
-  //   });
-  // }
-  void isHashed;
+}).superRefine((e, ctx) => {
+  if (e.NODE_ENV !== 'production') return;
+  // No fallback secret: production must not boot without a real 32-byte bank-encryption key.
+  if (Buffer.from(e.PAYOUT_ENC_KEY, 'base64').length !== 32) {
+    ctx.addIssue({ code: 'custom', path: ['PAYOUT_ENC_KEY'], message: 'PAYOUT_ENC_KEY must be base64 of 32 bytes in production' });
+  }
+  // Production admin passwords must be scrypt hashes (npm run hash-password). Plaintext is dev/test only.
+  if (Object.values(e.ADMIN_LOGINS).some((v) => !isHashed(v))) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['ADMIN_LOGINS'],
+      message: 'In production every ADMIN_LOGINS value must be a hash from `npm run hash-password`',
+    });
+  }
 });
 
 export type Env = z.infer<typeof envSchema>;
