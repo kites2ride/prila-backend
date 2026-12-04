@@ -5,6 +5,7 @@ import { authenticateAdmin, authenticatePilot, authenticateRider } from '../../p
 import * as kyc from './service.js';
 import * as payout from './payout.js';
 import * as student from './student.js';
+import { PILOT_VEHICLES } from './docs.js';
 
 const dobString = z
   .string()
@@ -17,7 +18,7 @@ const dobString = z
 const profileSchema = z.object({
   language: z.enum(['en', 'te']).optional(),
   citySlug: z.string().trim().min(2).max(60),
-  vehicleType: z.enum(['bike', 'auto', 'parcel', 'logistics']),
+  vehicleType: z.enum(PILOT_VEHICLES),
   /** As on Aadhaar / Driving Licence. */
   name: z.string().trim().min(2, 'Enter your full name').max(80),
   dob: dobString,
@@ -85,6 +86,12 @@ const studentReviewSchema = z
     message: 'rejectionReason is required to reject',
     path: ['rejectionReason'],
   });
+
+const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid id');
+const studentBulkSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('selected'), ids: z.array(objectId).min(1).max(100) }),
+  z.object({ mode: z.literal('all_pending'), before: z.coerce.date().optional() }),
+]);
 
 export async function kycRoutes(app: FastifyInstance) {
   app.get('/pilot/onboarding/cities', { preHandler: authenticatePilot }, async (_req, reply) => {
@@ -184,6 +191,11 @@ export async function kycRoutes(app: FastifyInstance) {
   app.get('/admin/kyc/students', { preHandler: authenticateAdmin }, async (req, reply) => {
     const q = studentListSchema.parse(req.query);
     return reply.send(ok(await student.listStudentIds(q.status, q.page, q.limit)));
+  });
+
+  app.post('/admin/kyc/students/bulk-approve', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const body = studentBulkSchema.parse(req.body);
+    return reply.send(ok(await student.bulkApproveStudentIds(req.user.sub, body)));
   });
 
   app.patch('/admin/kyc/students/:riderId/review', { preHandler: authenticateAdmin }, async (req, reply) => {

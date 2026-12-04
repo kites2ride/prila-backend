@@ -138,6 +138,67 @@ export async function listStudentIds(status: StudentListStatus, page: number, li
   return { items: await Promise.all(rows.map(toAdminRow)), page, limit, total, pending, linksExpireInSec: 300 };
 }
 
+export type BulkApproveInput =
+  | { mode: 'selected'; ids: string[] }
+  | { mode: 'all_pending'; before?: Date };
+
+const NOTIFY_CHUNK = 25;
+
+/** Same approved fields as a single approve; only rows still `pending` are touched. Pushes run in the background. */
+export async function bulkApproveStudentIds(actor: string, input: BulkApproveInput, now: Date = new Date()) {
+  const filter: Record<string, unknown> = { studentStatus: 'pending' };
+  if (input.mode === 'selected') filter._id = { $in: input.ids };
+  else if (input.before) filter.studentSubmittedAt = { $lte: input.before };
+
+  const matched = await Rider.find(filter as never).select('_id').lean();
+  const requested = input.mode === 'selected' ? input.ids.length : matched.length;
+  const until = new Date(now.getTime() + VALID_DAYS * DAY_MS);
+  const res = matched.length
+    ? await Rider.updateMany(
+        { _id: { $in: matched.map((m) => m._id) }, studentStatus: 'pending' },
+        {
+          $set: {
+            studentStatus: 'approved',
+            studentVerifiedAt: now,
+            studentVerifiedUntil: until,
+            studentRejectionReason: null,
+            studentVerified: true,
+          },
+        },
+      )
+    : { modifiedCount: 0 };
+  const approvedCount = res.modifiedCount;
+  const skippedCount = Math.max(0, requested - approvedCount);
+
+  await AdminAuditLog.create({
+    actor,
+    action: 'student_id.bulk_approve',
+    key: 'rider',
+    before: null,
+    after: { adminId: actor, mode: input.mode, approvedCount, ...(input.mode === 'selected' ? { ids: input.ids } : { before: input.before ?? null }) },
+    meta: { mode: input.mode },
+  });
+
+  if (approvedCount > 0) {
+    // Only riders this call actually flipped (a concurrent single approve has a different timestamp).
+    void (async () => {
+      const flipped = await Rider.find({
+        _id: { $in: matched.map((m) => m._id) },
+        studentStatus: 'approved',
+        studentVerifiedAt: now,
+      })
+        .select('_id')
+        .lean();
+      for (let i = 0; i < flipped.length; i += NOTIFY_CHUNK) {
+        await Promise.all(
+          flipped.slice(i, i + NOTIFY_CHUNK).map((r) => notifyRider(String(r._id), 'STUDENT_ID_APPROVED').catch(() => undefined)),
+        );
+      }
+    })().catch(() => undefined);
+  }
+  return { approvedCount, skippedCount };
+}
+
 export async function reviewStudentId(
   actor: string,
   riderId: string,

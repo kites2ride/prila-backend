@@ -89,3 +89,60 @@ describe('student verification flow', () => {
     expect((await submit(token, { collegeName: 'Kakatiya Govt College', frontKey: front, backKey: back })).statusCode).toBe(200);
   });
 });
+
+describe('bulk approve', () => {
+  const bulk = (admin: Record<string, string>, payload: unknown) =>
+    app.inject({ method: 'POST', url: '/api/v1/admin/kyc/students/bulk-approve', headers: admin, payload: payload as never });
+
+  async function seed(n: number) {
+    const base = new Date('2026-01-01T00:00:00Z');
+    const docs = await Rider.insertMany(
+      Array.from({ length: n }, (_, i) => ({
+        phone: `98000000${String(i).padStart(2, '0')}`,
+        studentStatus: 'pending',
+        studentSubmittedAt: new Date(base.getTime() + i * 1000),
+      })),
+    );
+    return docs.map((d) => String(d._id));
+  }
+
+  it('selected: approves pending, skips already approved/rejected', async () => {
+    const admin = { authorization: `Bearer ${await adminToken()}` };
+    const ids = await seed(3);
+    await Rider.updateOne({ _id: ids[1] }, { $set: { studentStatus: 'approved' } });
+    await Rider.updateOne({ _id: ids[2] }, { $set: { studentStatus: 'rejected' } });
+    const r = await bulk(admin, { mode: 'selected', ids });
+    expect(r.statusCode).toBe(200);
+    expect(r.json().data).toEqual({ approvedCount: 1, skippedCount: 2 });
+    const a = await Rider.findById(ids[0]).lean();
+    expect(a).toMatchObject({ studentStatus: 'approved', studentVerified: true });
+    expect(Math.round((a!.studentVerifiedUntil!.getTime() - Date.now()) / 86_400_000)).toBe(365);
+    expect((await Rider.findById(ids[2]).lean())!.studentStatus).toBe('rejected');
+  });
+
+  it('all_pending: honours before and ignores non-pending', async () => {
+    const admin = { authorization: `Bearer ${await adminToken()}` };
+    const ids = await seed(4); // submitted at +0s..+3s
+    await Rider.updateOne({ _id: ids[0] }, { $set: { studentStatus: 'rejected' } });
+    const r = await bulk(admin, { mode: 'all_pending', before: new Date('2026-01-01T00:00:01Z').toISOString() });
+    expect(r.json().data).toEqual({ approvedCount: 1, skippedCount: 0 }); // only ids[1]
+    expect((await Rider.findById(ids[1]).lean())!.studentStatus).toBe('approved');
+    expect((await Rider.findById(ids[2]).lean())!.studentStatus).toBe('pending');
+    const all = await bulk(admin, { mode: 'all_pending' });
+    expect(all.json().data.approvedCount).toBe(2);
+    expect((await Rider.findById(ids[0]).lean())!.studentStatus).toBe('rejected');
+  });
+
+  it('invalid payloads return 400, never 500', async () => {
+    const admin = { authorization: `Bearer ${await adminToken()}` };
+    for (const p of [
+      {}, { mode: 'nope' }, { mode: 'selected' }, { mode: 'selected', ids: [] },
+      { mode: 'selected', ids: ['xyz'] },
+      { mode: 'selected', ids: Array.from({ length: 101 }, () => 'a'.repeat(24)) },
+      { mode: 'all_pending', before: 'not-a-date' },
+    ]) {
+      expect((await bulk(admin, p)).statusCode).toBe(400);
+    }
+    expect((await app.inject({ method: 'POST', url: '/api/v1/admin/kyc/students/bulk-approve', payload: { mode: 'all_pending' } })).statusCode).toBe(401);
+  });
+});
