@@ -13,6 +13,22 @@ npm run seed
 npm run dev
 ```
 
+## Production env checklist (`/opt/prila/.env`)
+
+Jenkins never edits this file. Before deploying a commit that changes `src/config/env.ts`, compare it with `.env.example`.
+The pipeline's **Config check** stage validates it against the new image before the running container is replaced
+(it logs only variable names). Required in production:
+
+| Variable | Format |
+|----------|--------|
+| `NODE_ENV` | `production` (set by the Dockerfile) |
+| `MONGODB_URI` | non-empty |
+| `JWT_SECRET` | at least 16 chars |
+| `ADMIN_LOGINS` | JSON map `{"email":"scrypt$N$r$p$salt$key"}`; every value a hash from `npm run hash-password -- "<password>"`. Docker Compose: write each `$` as `$$`. Verify with `docker compose config \| grep ADMIN_LOGINS` |
+| `PAYOUT_ENC_KEY` | base64 of 32 random bytes (`openssl rand -base64 32`). Do not rotate without re-encrypting stored bank data |
+
+Run the same check locally: `npm run build && NODE_ENV=production node dist/scripts/check-env.js`.
+
 ## Scripts
 
 | Script | Purpose |

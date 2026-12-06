@@ -124,6 +124,16 @@ export function loadEnv(overrides?: Record<string, string | undefined>): Env {
   return cached;
 }
 
+/** Pre-deploy check: names the failing variables without ever echoing their values (built-in zod messages can). */
+export function validateEnvSafe(source: Record<string, string | undefined> = process.env): string[] {
+  const parsed = envSchema.safeParse(source);
+  if (parsed.success) return [];
+  return parsed.error.issues.map((i) => {
+    const name = i.path.join('.') || '(env)';
+    return i.code === 'custom' ? `${name}: ${i.message}` : `${name}: missing or wrong format (${i.code})`;
+  });
+}
+
 export function env(): Env {
   if (!cached) return loadEnv();
   return cached;

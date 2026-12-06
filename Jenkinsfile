@@ -30,8 +30,19 @@ pipeline {
       }
     }
 
+    stage('Config check') {
+      steps {
+        // Validates /opt/prila/.env (as compose resolves it, incl. $$ escaping) against the NEW image.
+        // One-off container: the running backend is untouched. Prints variable names only, never values.
+        dir("${COMPOSE_DIR}") {
+          sh "docker compose run --rm -T --no-deps --entrypoint node ${SERVICE} dist/scripts/check-env.js"
+        }
+      }
+    }
+
     stage('Deploy') {
       steps {
+        script { env.DEPLOYED = 'true' }
         dir("${COMPOSE_DIR}") {
           sh "docker compose up -d --no-deps --force-recreate ${SERVICE}"
         }
@@ -67,6 +78,12 @@ pipeline {
   post {
     failure {
       script {
+        if (env.DEPLOYED != 'true') {
+          // Failed before the swap (e.g. config check): old container is still running; just undo the :latest tag.
+          echo 'Failed before deploy — running container untouched'
+          sh "docker image inspect ${IMAGE}:previous >/dev/null 2>&1 && docker tag ${IMAGE}:previous ${IMAGE}:latest || true"
+          return
+        }
         echo 'Health failed — rolling back to previous image'
         sh """
           if docker image inspect ${IMAGE}:previous >/dev/null 2>&1; then
