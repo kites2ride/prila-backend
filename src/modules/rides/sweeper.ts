@@ -2,13 +2,17 @@ import type { FastifyInstance } from 'fastify';
 import { createLogger } from '../../lib/logger.js';
 import { releaseOfferOnCancel } from '../dispatch/batchOffer.js';
 import { notifyEvent } from '../push/notificationService.js';
-import { Ride } from './model.js';
+import { locationStore } from '../dispatch/locationStore.js';
+import { Ride, type RideStatus } from './model.js';
+import { cancel } from './service.js';
 
 /**
  * Orphan recovery. A server restart or a crash mid-booking can leave a ride in `requested` / `searching`
  * with nothing running for it, and the rider would be stuck on ACTIVE_RIDE_EXISTS forever. This sweeper:
  *  - ends `searching` rides whose search window ended (plus a grace period) as "no pilot found";
  *  - cancels `requested` rides that never made it to searching (the booking died half-way).
+ *  - cancels zombie rides after a pilot was assigned (pilot app died / walked away), see STALE_* below,
+ *    through the same `cancel()` an admin uses (zero fee, pilot freed, both apps told).
  * It runs once at startup and then every 45 s. Every change is a guarded update, so it is safe to run
  * next to the normal dispatch loop and from several processes.
  */
@@ -16,12 +20,54 @@ const EVERY_MS = 45_000;
 const SEARCH_GRACE_MS = 15_000;
 const REQUESTED_MAX_MS = 2 * 60_000;
 const NO_WINDOW_MAX_MS = 15 * 60_000;
+/** Pilot assigned / on the way / at pickup with no ride update and no pilot GPS ping for this long. */
+export const STALE_PRE_PICKUP_MS = 60 * 60_000;
+/** Conservative: a real long trip must never be cut short, so a started trip gets 6 h of total silence. */
+export const STALE_IN_PROGRESS_MS = 6 * 60 * 60_000;
+
+const PRE_PICKUP: RideStatus[] = ['pilot_assigned', 'pilot_arriving', 'pilot_arrived'];
 
 let timer: NodeJS.Timeout | undefined;
 let logger: ReturnType<typeof createLogger> | null = null;
 const log = () => (logger ??= createLogger());
 
-export async function sweepStaleRides(app?: FastifyInstance, now: Date = new Date()): Promise<{ noPilot: number; cancelled: number }> {
+/**
+ * Cancels assigned / started rides that went silent: no status change since `cutoff` AND the assigned
+ * pilot has not pinged since `cutoff` (a pilot still sending GPS means the trip is alive).
+ */
+async function cancelSilentRides(
+  app: FastifyInstance,
+  statuses: RideStatus[],
+  cutoff: Date,
+  reasonCode: string,
+  reasonText: string,
+): Promise<number> {
+  const rows = await Ride.find({ status: { $in: statuses }, updatedAt: { $lt: cutoff } })
+    .select('_id riderId pilotId')
+    .limit(200)
+    .lean();
+  let n = 0;
+  for (const r of rows) {
+    const live = r.pilotId ? locationStore.get(String(r.pilotId)) : undefined;
+    if (live && live.updatedAt >= cutoff.getTime()) continue;
+    try {
+      await cancel(app, { id: 'system', role: 'system' }, String(r._id), reasonCode, reasonText, { feePaise: 0 });
+    } catch {
+      continue; // moved on meanwhile (completed / cancelled by someone else): leave it
+    }
+    n += 1;
+    void notifyEvent('RIDE_CANCELLED_BY_PILOT', String(r.riderId), {
+      rideId: String(r._id),
+      note: 'Your ride was ended by Prila because it was inactive. You were not charged.',
+    });
+  }
+  return n;
+}
+
+export async function sweepStaleRides(
+  app?: FastifyInstance,
+  now: Date = new Date(),
+): Promise<{ noPilot: number; cancelled: number; staleActive: number }> {
   const t = now.getTime();
   let noPilot = 0;
   let cancelled = 0;
@@ -67,8 +113,18 @@ export async function sweepStaleRides(app?: FastifyInstance, now: Date = new Dat
     if (done) cancelled += 1;
   }
 
-  if (noPilot || cancelled) log().info({ noPilot, cancelled }, 'ride sweeper cleaned up stale rides');
-  return { noPilot, cancelled };
+  let staleActive = 0;
+  if (app) {
+    staleActive += await cancelSilentRides(
+      app, PRE_PICKUP, new Date(t - STALE_PRE_PICKUP_MS), 'stale_pre_pickup', 'Auto-cancelled: no activity before pickup',
+    );
+    staleActive += await cancelSilentRides(
+      app, ['in_progress'], new Date(t - STALE_IN_PROGRESS_MS), 'stale_in_progress', 'Auto-cancelled: no activity during trip',
+    );
+  }
+
+  if (noPilot || cancelled || staleActive) log().info({ noPilot, cancelled, staleActive }, 'ride sweeper cleaned up stale rides');
+  return { noPilot, cancelled, staleActive };
 }
 
 export function startRideSweeper(app: FastifyInstance) {

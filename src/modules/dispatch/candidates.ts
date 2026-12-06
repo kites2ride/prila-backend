@@ -2,6 +2,7 @@ import { haversineM } from '../rides/geo.js';
 import { getDispatchConfig } from './config.js';
 import { cellsAtRing, toCell } from './h3.js';
 import { locationStore } from './locationStore.js';
+import { shakthiPilotAllowed } from './shakthi.js';
 import type { Candidate, DispatchLogEntry } from './types.js';
 
 export async function findCandidates(input: {
@@ -9,7 +10,8 @@ export async function findCandidates(input: {
   pickupLng: number;
   serviceType: string;
   excludePilotIds: string[];
-  shaktiStrict?: boolean;
+  shakthiRequested?: boolean;
+  riderIsFemale?: boolean;
   now?: number;
 }): Promise<{ candidates: Candidate[]; log: DispatchLogEntry }> {
   const started = Date.now();
@@ -33,8 +35,15 @@ export async function findCandidates(input: {
       if (p.flaggedMocked) continue;
       if (now - p.updatedAt > ttlMs) continue;
       if (p.kycStatus && p.kycStatus !== 'approved') continue;
-      if (input.shaktiStrict) {
-        if (p.gender !== 'female' || !p.shaktiOptIn) continue;
+      if (
+        !shakthiPilotAllowed(p, {
+          shakthiRequested: input.shakthiRequested === true,
+          riderIsFemale: input.riderIsFemale === true,
+          serviceType: input.serviceType,
+          now,
+        })
+      ) {
+        continue;
       }
       if (!vehicleMatches(p.vehicleType, input.serviceType)) continue;
 

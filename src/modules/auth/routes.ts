@@ -2,8 +2,9 @@ import type { FastifyInstance } from 'fastify';
 import { ok } from '../../lib/envelope.js';
 import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
 import { z } from 'zod';
-import { listRidersForAdmin, adminCorrectRiderDob, adminDobSchema, getRiderProfile, riderProfileSchema, updateRiderProfile } from './riderProfile.js';
+import { adminGenderSchema, adminSetRiderGender, listRidersForAdmin, adminCorrectRiderDob, adminDobSchema, getRiderProfile, riderProfileSchema, updateRiderProfile } from './riderProfile.js';
 import { adminLoginSchema, otpRequestSchema, otpVerifySchema, refreshSchema } from './schemas.js';
+import { adminResetRideCode } from './ridePin.js';
 import * as authService from './service.js';
 
 const adminRidersQuery = z.object({
@@ -51,11 +52,25 @@ export async function authRoutes(app: FastifyInstance) {
     return reply.send(ok(await listRidersForAdmin(q.search, q.page, q.limit)));
   });
 
+  /** Ops override: a new fixed ride PIN for a rider (support only). Audited. An active ride keeps its own code. */
+  app.post('/admin/riders/:id/reset-ride-pin', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    await adminResetRideCode(req.user.sub, id);
+    return reply.send(ok({ reset: true }));
+  });
+
   /** Admin-only DOB correction for genuine sign-up typos (audited). */
   app.patch('/admin/riders/:id/dob', { preHandler: authenticateAdmin }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = adminDobSchema.parse(req.body);
     return reply.send(ok(await adminCorrectRiderDob(req.user.sub, id, body.dob, body.reason)));
+  });
+
+  /** Admin/Support-only gender change (locked for the rider once set; drives Prila Shakthi). Audited. */
+  app.patch('/admin/riders/:id/gender', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = adminGenderSchema.parse(req.body);
+    return reply.send(ok(await adminSetRiderGender(req.user.sub, id, body.gender, body.reason)));
   });
 
   app.post('/auth/refresh', {

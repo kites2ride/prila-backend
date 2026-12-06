@@ -66,6 +66,53 @@ export const ageConfigSchema = z
     path: ['studentMaxAge'],
   });
 
+export const STUDENT_PERK_KEYS = ['free_ride', 'commute', 'quick_verify'] as const;
+export type StudentPerkSlide = { key: (typeof STUDENT_PERK_KEYS)[number]; title: string; subtitle: string; imageUrl?: string };
+
+export const DEFAULT_STUDENT_PERK_SLIDES: StudentPerkSlide[] = [
+  {
+    key: 'free_ride',
+    title: 'Take 5 rides, get 1 FREE',
+    subtitle: 'Complete 5 rides on Prila and unlock a free ride (up to ₹40 off) automatically.',
+  },
+  {
+    key: 'commute',
+    title: 'Built for daily college rides',
+    subtitle: 'Unlock student-only coupons and lower fares on everyday campus trips.',
+  },
+  {
+    key: 'quick_verify',
+    title: 'Verify once in 30 seconds',
+    subtitle: 'Snap a clear photo of your College ID. Once approved, perks apply automatically.',
+  },
+];
+
+/** Optional custom banner. HTTPS only, so the app never loads cleartext or javascript:/data: URLs. */
+const perkImageUrlSchema = z
+  .string()
+  .trim()
+  .max(L.perkSlide.imageUrlMax)
+  .refine((u) => {
+    try {
+      return new URL(u).protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'Image URL must be a valid https:// link');
+
+export const studentPerkSlideSchema = z.object({
+  key: z.enum(STUDENT_PERK_KEYS),
+  title: z.string().trim().min(1).max(L.perkSlide.titleMax),
+  subtitle: z.string().trim().min(1).max(L.perkSlide.subtitleMax),
+  // '' (cleared in admin) is treated as "use the default card"
+  imageUrl: z.preprocess((v) => (v === '' || v === null ? undefined : v), perkImageUrlSchema.optional()),
+});
+
+export const studentPerkSlidesSchema = z
+  .array(studentPerkSlideSchema)
+  .max(L.perkSlide.maxSlides)
+  .refine((a) => new Set(a.map((s) => s.key)).size === a.length, 'Duplicate slide');
+
 export const appConfigCustomerValueSchema = z.object({
   /** MIN_SIGNUP_AGE / STUDENT_MIN_AGE / STUDENT_MAX_AGE - live-editable, synced to the app via bootstrap. */
   age: ageConfigSchema.default({ minSignupAge: 17, studentMinAge: 17, studentMaxAge: 21 }),
@@ -84,6 +131,14 @@ export const appConfigCustomerValueSchema = z.object({
     chat: false,
   }),
   languages: languagesSchema.default(['en', 'te']),
+  /** false = student discounts + College ID prompt off. Existing verified students are kept untouched. */
+  studentOffersEnabled: z.boolean().default(true),
+  /** The College ID prompt shows to riders younger than this (years). */
+  studentPromptMaxAge: z.number().int().min(L.studentPromptMaxAge.min).max(L.studentPromptMaxAge.max).default(24),
+  /** Student Perks showcase shown after Basic Details. imageUrl is optional; the app draws a default card per key. */
+  studentPerkSlides: studentPerkSlidesSchema.default(DEFAULT_STUDENT_PERK_SLIDES),
+  /** false = one fixed 4-digit ride PIN per rider; true = fresh random OTP per booking. Ride start only, never login. */
+  differentRideOtpPerRide: z.boolean().default(false),
   home: z
     .object({
       tilesOrder: z

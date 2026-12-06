@@ -5,7 +5,12 @@ import { AppError } from '../../lib/errors.js';
 import { CouponRedemption, CouponRule } from '../coupons/model.js';
 import { Rider } from '../auth/model.js';
 import { isRiderEligibleForStudentCoupon } from '../auth/age.js';
+import { getCustomerOfferConfig } from '../app/service.js';
 import { Ride } from './model.js';
+import { createLogger } from '../../lib/logger.js';
+
+let logger: ReturnType<typeof createLogger> | null = null;
+const getLog = () => (logger ??= createLogger());
 
 export type FareInput = {
   cityId: string;
@@ -105,13 +110,34 @@ export function priceTrip(
   };
 }
 
+const UNAVAILABLE_LABEL: Record<string, (city: string) => string> = {
+  bike: (c) => `Bike rides aren't available in ${c} yet`,
+  auto: (c) => `Auto rides aren't available in ${c} yet`,
+  parcel: (c) => `Parcel delivery isn't available in ${c} yet`,
+  logistics: (c) => `Logistics isn't available in ${c} yet`,
+};
+function unavailableMessage(serviceType: string, city: string) {
+  return (UNAVAILABLE_LABEL[serviceType] ?? ((c: string) => `This service isn't available in ${c} yet`))(city);
+}
+
 export async function calculateFare(input: FareInput) {
   const serviceType = input.serviceType as 'bike' | 'auto' | 'parcel' | 'logistics';
   const [rule, city] = await Promise.all([
     FareRule.findOne({ cityId: new Types.ObjectId(input.cityId), serviceType }).lean() as Promise<FareRuleLean | null>,
-    City.findById(input.cityId).select('timezone pricing').lean(),
+    City.findById(input.cityId).select('name timezone pricing').lean(),
   ]);
-  if (!rule) throw new AppError('NOT_FOUND', 'Fare rule not found', 404);
+  if (!rule) {
+    const cityName = city?.name ?? input.cityId;
+    const detail = `No ${serviceType} fare rule for ${cityName}`;
+    getLog().error({ cityId: input.cityId, serviceType }, detail);
+    const message = unavailableMessage(serviceType, cityName);
+    throw new AppError('FARE_RULE_NOT_FOUND', message, 404, {
+      cityId: input.cityId,
+      city: cityName,
+      serviceType,
+      detail,
+    });
+  }
 
   const pricing = readCityPricing(city?.pricing);
   const { isNight, rushMultiplier } = timeCharges(pricing, input.at ?? new Date(), city?.timezone ?? 'Asia/Kolkata');
@@ -216,7 +242,7 @@ async function applyCoupon(input: {
     }
   }
   if (rule.kind === 'student_first') {
-    if (!input.flags.student_coupon) {
+    if (!input.flags.student_coupon || !(await getCustomerOfferConfig()).studentOffersEnabled) {
       throw new AppError('COUPON_INVALID', 'Student coupons disabled', 400);
     }
     // Strictly server-side: needs an approved, unexpired Student ID.

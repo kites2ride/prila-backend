@@ -24,7 +24,6 @@ import {
 export async function runBatchOffer(
   app: FastifyInstance,
   rideId: string,
-  opts: { shaktiStrict: boolean },
 ) {
   // Claim the next dispatch generation. Every write below is conditioned on it, and every timer this loop
   // sets carries it, so an older loop's timers (after a restart, a boost, a pilot cancel) do nothing.
@@ -66,7 +65,8 @@ export async function runBatchOffer(
     pickupLng: lng,
     serviceType: ride.serviceType ?? 'bike',
     excludePilotIds: exclude,
-    shaktiStrict: opts.shaktiStrict,
+    shakthiRequested: ride.shakthiRequested === true,
+    riderIsFemale: ride.riderGender === 'female',
   });
   await appendLog(rideId, log);
 
@@ -75,7 +75,7 @@ export async function runBatchOffer(
     setTimeout(() => {
       void (async () => {
         const cur = await Ride.findById(rideId).select('status dispatchGen').lean();
-        if (cur?.status === 'searching' && (cur.dispatchGen ?? 0) === gen) await runBatchOffer(app, rideId, opts);
+        if (cur?.status === 'searching' && (cur.dispatchGen ?? 0) === gen) await runBatchOffer(app, rideId);
       })();
     }, cfg.researchDelaySec * 1000);
     return;
@@ -168,7 +168,6 @@ export async function runBatchOffer(
     void onBatchTimeout(
       app,
       rideId,
-      opts,
       candidates.map((c) => c.pilotId),
       gen,
     );
@@ -178,7 +177,6 @@ export async function runBatchOffer(
 async function onBatchTimeout(
   app: FastifyInstance,
   rideId: string,
-  opts: { shaktiStrict: boolean },
   offeredIds: string[],
   gen: number,
 ) {
@@ -205,7 +203,7 @@ async function onBatchTimeout(
     pilotIds: offeredIds,
   });
 
-  await runBatchOffer(app, rideId, opts);
+  await runBatchOffer(app, rideId);
 }
 
 /** After first accept: release other offered pilots and notify taken. */

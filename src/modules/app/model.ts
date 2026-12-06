@@ -38,6 +38,8 @@ const citySchema = new Schema(
       coordinates: { type: [Number], required: true }, // [lng, lat]
     },
     services: [{ type: String }],
+    /** Prila Shakthi (women-only rides) is offered in this city. Off until enough verified female pilots are onboarded. */
+    shakthiEnabled: { type: Boolean, default: false },
     /** Bumped on every save: the admin sends the version it loaded, and a stale save gets a 409. */
     version: { type: Number, default: 1 },
     /** Night / rush-hour times and the overall price cap (rides/pricing.ts → cityPricingSchema). */

@@ -7,7 +7,7 @@ import { OutOfAreaDemand } from '../src/modules/zones/model.js';
 import { locationStore } from '../src/modules/dispatch/locationStore.js';
 import { invalidateZoneCaches } from '../src/modules/zones/service.js';
 import { configCache } from '../src/lib/cache.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -96,7 +96,7 @@ async function setZonesConfig(value: Record<string, unknown>) {
 }
 
 async function riderToken() {
-  const r = await Rider.create({ phone: `92${String(10_000_000 + seq++).slice(1)}` });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: `92${String(10_000_000 + seq++).slice(1)}` });
   return app.jwt.sign({ sub: String(r._id), typ: 'access' });
 }
 

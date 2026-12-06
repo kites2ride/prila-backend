@@ -2,6 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import { Server } from 'socket.io';
 import { env } from '../../config/env.js';
 import * as rideService from '../rides/service.js';
+import { Ride } from '../rides/model.js';
+import { assertAccountActive, isRefreshToken } from '../../plugins/auth.js';
 
 export type PrilaSocketServer = Server;
 
@@ -14,7 +16,9 @@ export function attachSocket(app: FastifyInstance): Server {
   const authenticate = async (token: string | undefined) => {
     if (!token) throw new Error('missing token');
     const bare = token.startsWith('Bearer ') ? token.slice(7) : token;
-    return app.jwt.verify<{ sub: string; typ: string }>(bare);
+    const user = app.jwt.verify<{ sub: string; typ: string; jti?: string }>(bare);
+    if (isRefreshToken(user)) throw new Error('refresh token not accepted');
+    return user;
   };
 
   for (const nspName of ['/rider', '/pilot'] as const) {
@@ -26,9 +30,11 @@ export function attachSocket(app: FastifyInstance): Server {
           (socket.handshake.headers.authorization as string | undefined);
         const user = await authenticate(token);
         const expected = nspName === '/rider' ? 'access' : 'pilot';
-        if (user.typ !== expected && user.typ !== 'admin') {
+        // Strictly the namespace's own role: an admin token must not impersonate a rider or a pilot.
+        if (user.typ !== expected) {
           return next(new Error('forbidden'));
         }
+        await assertAccountActive(expected, user.sub);
         socket.data.user = user;
         next();
       } catch {
@@ -44,9 +50,16 @@ export function attachSocket(app: FastifyInstance): Server {
         void socket.join(`rider:${user.sub}`);
       }
 
-      socket.on('join_ride', (rideId: string) => {
-        if (typeof rideId === 'string' && rideId.length > 0) {
-          void socket.join(`ride:${rideId}`);
+      // Only the ride's own rider (on /rider) or its assigned pilot (on /pilot) may listen to the ride room,
+      // which carries the live pilot location.
+      socket.on('join_ride', async (rideId: string) => {
+        if (typeof rideId !== 'string' || !/^[a-f\d]{24}$/i.test(rideId)) return;
+        try {
+          const owner = nspName === '/rider' ? { riderId: user.sub } : { pilotId: user.sub };
+          const mine = await Ride.exists({ _id: rideId, ...owner });
+          if (mine) void socket.join(`ride:${rideId}`);
+        } catch {
+          /* ignore: no join on any error */
         }
       });
 

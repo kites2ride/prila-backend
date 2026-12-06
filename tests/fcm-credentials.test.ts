@@ -27,10 +27,15 @@ describe('Firebase service account resolution', () => {
     expect(r?.from).toContain('sa.json');
   });
 
-  it('falls back to a local *firebase-adminsdk*.json in dev, so a Docker-style path still works on a laptop', () => {
+  it('falls back to a local *firebase-adminsdk*.json only with the explicit dev opt-in', () => {
     const dir = dirWith('prila-demo-firebase-adminsdk-abc.json');
-    const r = resolveServiceAccount({ path: '/run/secrets/does-not-exist.json', cwd: dir, production: false });
+    const r = resolveServiceAccount({ path: '/run/secrets/does-not-exist.json', cwd: dir, production: false, allowLocalDiscovery: true });
     expect(r?.from).toContain('(local dev)');
+  });
+
+  it('never auto-loads a key lying in the working directory without the opt-in', () => {
+    const dir = dirWith('prila-demo-firebase-adminsdk-abc.json');
+    expect(resolveServiceAccount({ path: '/missing.json', cwd: dir, production: false })).toBeNull();
   });
 
   it('never scans the working directory in production', () => {

@@ -77,7 +77,7 @@ export async function ingestPilotLocation(
 
   const pilot = await Pilot.findById(pilotId).lean();
   if (!pilot) return { ok: false, reason: 'pilot_not_found' };
-  if (pilot.status !== 'active' || pilot.kycStatus !== 'approved') {
+  if (pilot.status !== 'active' || pilot.kycStatus !== 'approved' || pilot.safetyPaused === true) {
     return { ok: false, reason: 'pilot_not_eligible' };
   }
   const online = opts?.forceOnline ?? pilot.online === true;
@@ -139,7 +139,8 @@ export async function ingestPilotLocation(
     cityId,
     outsideAreaMessage,
     gender: pilot.gender ?? undefined,
-    shaktiOptIn: pilot.shaktiOptIn === true,
+    shakthiOnlyMode: pilot.shakthiOnlyMode === true,
+    shakthiAllowDaytimeParcels: pilot.shakthiAllowDaytimeParcels === true,
     kycStatus: pilot.kycStatus,
     online: true,
     flaggedMocked: false,

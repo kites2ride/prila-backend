@@ -11,6 +11,11 @@ import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
 import { OtpChallenge, Pilot, RefreshToken, Rider } from './model.js';
 import { sendOtpSms } from './sms.js';
+import { isCustomerProfileComplete } from './riderProfile.js';
+
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_REQUESTS_PER_HOUR = 5;
+const OTP_WINDOW_MS = 60 * 60_000;
 
 function hashOtp(code: string): string {
   return createHash('sha256').update(code).digest('hex');
@@ -29,15 +34,30 @@ export async function requestOtp(
 ) {
   const phone = normalizePhone(input.phone);
   const code = String(randomInt(1000, 9999));
-  const expiresAt = new Date(Date.now() + 5 * 60_000);
+  const now = Date.now();
+  const expiresAt = new Date(now + 5 * 60_000);
 
-  await OtpChallenge.deleteMany({ phone, app: input.app });
-  await OtpChallenge.create({
-    phone,
-    app: input.app,
-    codeHash: hashOtp(code),
-    expiresAt,
-  });
+  // Per-phone throttle: at most OTP_MAX_REQUESTS_PER_HOUR codes per phone+app per hour. Re-requesting a code
+  // resets the 5-guess budget, so without this cap an attacker could request/guess in a loop forever.
+  const existing = await OtpChallenge.findOne({ phone, app: input.app });
+  if (existing?.windowStartedAt && now - existing.windowStartedAt.getTime() < OTP_WINDOW_MS) {
+    const updated = await OtpChallenge.findOneAndUpdate(
+      { _id: existing._id, requestCount: { $lt: OTP_MAX_REQUESTS_PER_HOUR } },
+      { $set: { codeHash: hashOtp(code), expiresAt, attempts: 0 }, $inc: { requestCount: 1 } },
+      { returnDocument: 'after' },
+    );
+    if (!updated) throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429);
+  } else {
+    await OtpChallenge.deleteMany({ phone, app: input.app });
+    await OtpChallenge.create({
+      phone,
+      app: input.app,
+      codeHash: hashOtp(code),
+      expiresAt,
+      requestCount: 1,
+      windowStartedAt: new Date(now),
+    });
+  }
 
   await sendOtpSms(phone, code, app.log);
 
@@ -57,17 +77,22 @@ export async function verifyOtp(
   if (!challenge || challenge.expiresAt.getTime() < Date.now()) {
     throw new AppError('OTP_EXPIRED', 'OTP expired or not found', 400);
   }
-  if (challenge.attempts >= 5) {
-    throw new AppError('OTP_LOCKED', 'Too many attempts', 429);
-  }
+  // Atomic attempt budget: every guess claims one attempt with a conditional $inc BEFORE the code is compared,
+  // so parallel requests cannot all read attempts=0 and slip past the limit.
+  const claimed = await OtpChallenge.findOneAndUpdate(
+    { _id: challenge._id, attempts: { $lt: OTP_MAX_ATTEMPTS } },
+    { $inc: { attempts: 1 } },
+    { returnDocument: 'after' },
+  );
+  if (!claimed) throw new AppError('OTP_LOCKED', 'Too many attempts', 429);
 
-  const ok = challenge.codeHash === hashOtp(input.code);
-  if (!ok) {
-    challenge.attempts += 1;
-    await challenge.save();
+  if (!safeEqual(claimed.codeHash, hashOtp(input.code))) {
     throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
   }
 
+  // Single use: only the request that actually deletes the challenge may log in.
+  const consumed = await OtpChallenge.deleteOne({ _id: challenge._id });
+  if (consumed.deletedCount !== 1) throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
   await OtpChallenge.deleteMany({ phone, app: input.app });
 
   if (input.app === 'customer') {
@@ -79,9 +104,10 @@ export async function verifyOtp(
     }
     if (rider.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
     const tokens = await issueUserTokens(app, { userId: rider._id.toString(), typ: 'access' });
-    // New, or abandoned profile setup half-way. Pre-update riders who already have a name are not forced back in.
-    const isNewUser = created || (!rider.name && !rider.dob);
-    return { ...tokens, isNewUser };
+    const profileCompleted = isCustomerProfileComplete(rider);
+    // New, or profile setup abandoned half-way: the app must show Basic Details.
+    const isNewUser = created || !profileCompleted;
+    return { ...tokens, isNewUser, profileCompleted };
   }
 
   let pilot = await Pilot.findOne({ phone });
@@ -140,8 +166,17 @@ export async function refreshTokens(app: FastifyInstance, refreshToken: string) 
     throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
   }
 
-  stored.revokedAt = new Date();
-  await stored.save();
+  // A suspended / deleted account cannot keep minting tokens.
+  const account =
+    decoded.typ === 'pilot'
+      ? await Pilot.findById(decoded.sub).select('status').lean()
+      : await Rider.findById(decoded.sub).select('status').lean();
+  if (!account) throw new AppError('UNAUTHORIZED', 'Account not found', 401);
+  if (account.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
+
+  // Atomic rotation: of two parallel refreshes with the same token only one wins.
+  const rotated = await RefreshToken.updateOne({ jti: decoded.jti, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date() } });
+  if (rotated.modifiedCount !== 1) throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
 
   return issueUserTokens(app, {
     userId: decoded.sub,
@@ -194,4 +229,10 @@ export function parseDurationMs(ttl: string): number {
     default:
       return 15 * 60_000;
   }
+}
+
+/** Revoke every refresh token of a rider / pilot (call when suspending or deleting the account). */
+export async function revokeAllRefreshTokens(userId: string): Promise<number> {
+  const res = await RefreshToken.updateMany({ userId, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date() } });
+  return res.modifiedCount;
 }

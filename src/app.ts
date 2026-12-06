@@ -18,6 +18,7 @@ import { analyticsRoutes } from './modules/analytics/routes.js';
 import { pushRoutes } from './modules/push/routes.js';
 import { reportRoutes } from './modules/reports/routes.js';
 import { sosRoutes } from './modules/sos/routes.js';
+import { shakthiRoutes } from './modules/shakthi/routes.js';
 import { shareRoutes } from './modules/share/routes.js';
 import { nudgeRoutes } from './modules/nudges/routes.js';
 import { mapsRoutes } from './modules/maps/routes.js';
@@ -56,7 +57,8 @@ export async function buildApp(opts?: { logger?: boolean }) {
               censor: '[REDACTED]',
             },
           },
-    trustProxy: true,
+    // Only the configured proxies may set the client IP (X-Forwarded-For); see TRUST_PROXY_IPS.
+    trustProxy: e.TRUST_PROXY_IPS,
   });
 
   await app.register(helmet, { global: true });
@@ -86,6 +88,15 @@ export async function buildApp(opts?: { logger?: boolean }) {
     if (isAppError(err)) {
       return reply.status(err.statusCode).send(fail(err.code, err.message, err.details));
     }
+    // Framework-level client errors (invalid JSON 400, unsupported media type 415, body too large 413,
+    // rate limit 429, ...) keep their own 4xx status instead of being reported as a server error.
+    const status = (err as { statusCode?: number }).statusCode;
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      const code = status === 429 ? 'RATE_LIMITED' : status === 413 ? 'PAYLOAD_TOO_LARGE' : 'BAD_REQUEST';
+      const msg =
+        status === 429 ? 'Too many requests. Please slow down.' : status === 413 ? 'Request body is too large' : 'Invalid request';
+      return reply.status(status).send(fail(code, msg));
+    }
     req.log.error({ err }, 'unhandled error');
     const message =
       e.NODE_ENV === 'production'
@@ -114,6 +125,7 @@ export async function buildApp(opts?: { logger?: boolean }) {
       await api.register(pushRoutes);
       await api.register(reportRoutes);
       await api.register(sosRoutes);
+      await api.register(shakthiRoutes);
       await api.register(shareRoutes);
       await api.register(nudgeRoutes);
       await api.register(mapsRoutes);

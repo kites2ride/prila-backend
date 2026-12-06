@@ -23,7 +23,17 @@ function client(): S3Client {
 
 const KYC_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
 const STUDENT_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const SAFE_EXT = /^[a-z0-9]{1,8}$/;
+/** The extension is derived from the (allow-listed) content type, never taken from the client. */
+const EXT_BY_TYPE: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'application/pdf': 'pdf',
+};
+/** Plain lowercase path segments only: no '..', backslashes, empty segments, uppercase tricks or odd characters. */
+const SAFE_FOLDER = /^[a-z0-9_-]+(\/[a-z0-9_-]+)*$/;
+/** Folders only an admin may presign into (public, e.g. banners). Riders / pilots get only their private folder. */
+const ADMIN_FOLDERS = new Set(['uploads', 'branding', 'banners']);
 
 /**
  * Presigned PUT. KYC uploads are forced into `kyc/<pilotId>/` (private: no public URL is
@@ -34,14 +44,24 @@ export async function createPresignedUpload(
   input: { folder: string; contentType: string; extension?: string },
   user?: { sub: string; typ: string },
 ) {
-  const isKyc = /^kyc(\/|$)/.test(input.folder);
+  if (!SAFE_FOLDER.test(input.folder)) {
+    throw new AppError('VALIDATION_ERROR', 'Invalid upload folder', 400);
+  }
+  const root = input.folder.split('/')[0]!;
+  const isKyc = root === 'kyc';
+  const isStudent = root === 'student';
+  if (!isKyc && !isStudent && !(user?.typ === 'admin' && ADMIN_FOLDERS.has(root))) {
+    throw new AppError('FORBIDDEN', 'Uploads to this folder are not allowed', 403);
+  }
+  if (!EXT_BY_TYPE[input.contentType]) {
+    throw new AppError('VALIDATION_ERROR', 'Unsupported file type (JPG, PNG, WEBP or PDF only)', 400);
+  }
   if (isKyc) {
     if (user?.typ !== 'pilot') throw new AppError('FORBIDDEN', 'Only pilots upload KYC documents', 403);
     if (!KYC_TYPES.has(input.contentType)) {
       throw new AppError('VALIDATION_ERROR', 'Upload a photo (JPG / PNG / WEBP) or a PDF', 400);
     }
   }
-  const isStudent = /^student(\/|$)/.test(input.folder);
   if (isStudent) {
     if (user?.typ !== 'access') throw new AppError('FORBIDDEN', 'Only riders upload Student ID photos', 403);
     if (!STUDENT_TYPES.has(input.contentType)) {
@@ -52,8 +72,7 @@ export async function createPresignedUpload(
     throw new AppError('UPLOADS_DISABLED', 'R2 is not configured', 503);
   }
   const e = env();
-  const rawExt = (input.extension ?? 'bin').replace(/^\./, '').toLowerCase();
-  const ext = SAFE_EXT.test(rawExt) ? rawExt : 'bin';
+  const ext = EXT_BY_TYPE[input.contentType]!;
   const folder = isKyc ? `kyc/${user!.sub}` : isStudent ? `student/${user!.sub}` : input.folder.replace(/\/$/, '');
   const key = `${folder}/${randomUUID()}.${ext}`;
   const command = new PutObjectCommand({

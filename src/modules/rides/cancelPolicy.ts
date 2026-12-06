@@ -17,7 +17,10 @@ export const PILOT_FAULT_REASONS = [
 
 export const RIDER_SIDE_REASONS = ['WRONG_LOCATION', 'PLAN_CHANGED', 'BOOKED_BY_MISTAKE', 'OTHER'] as const;
 
-export const RIDER_CANCEL_REASONS = [...PILOT_FAULT_REASONS, ...RIDER_SIDE_REASONS] as const;
+/** Prila Shakthi only: "Pilot does not match photo / gender". Free, ends the ride, pauses the pilot for ops review. */
+export const SHAKTHI_MISMATCH_REASON = 'PILOT_IDENTITY_MISMATCH';
+
+export const RIDER_CANCEL_REASONS = [...PILOT_FAULT_REASONS, ...RIDER_SIDE_REASONS, SHAKTHI_MISMATCH_REASON] as const;
 export type RiderCancelReason = (typeof RIDER_CANCEL_REASONS)[number];
 
 export const isPilotFaultReason = (code: string): boolean =>
@@ -44,7 +47,7 @@ export function assignedAt(ride: FeeRide): Date | null {
 /** @returns cancellation fee in paise (0 = free). */
 export function calculateCancellationFee(ride: FeeRide, reasonCode: string, now = new Date()): number {
   if (ride.status === 'requested' || ride.status === 'searching') return 0; // no pilot yet
-  if (isPilotFaultReason(reasonCode)) return 0;
+  if (isPilotFaultReason(reasonCode) || reasonCode === SHAKTHI_MISMATCH_REASON) return 0;
   const at = assignedAt(ride);
   if (at && now.getTime() - at.getTime() <= CANCEL_GRACE_SEC * 1000) return 0;
   return Math.max(0, ride.fare?.cancellationFeePaise ?? 0);

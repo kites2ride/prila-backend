@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { AdminAuditLog, City, FareRule } from '../src/modules/app/model.js';
+import { AdminAuditLog, City, FareRule, Zone } from '../src/modules/app/model.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
 import { PilotWallet } from '../src/modules/ledger/model.js';
 import { Ride } from '../src/modules/rides/model.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -55,7 +55,7 @@ async function onlinePilot(name: string, vehicleNumber: string) {
 
 async function bookRide(serviceType: 'bike' | 'parcel', payAt?: 'pickup' | 'drop') {
   const city = await fares();
-  const r = await Rider.create({ phone: `97${String(10_000_000 + seq++).slice(1)}`, name: 'Sita Sender' });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: `97${String(10_000_000 + seq++).slice(1)}`, name: 'Sita Sender' });
   const t = app.jwt.sign({ sub: String(r._id), typ: 'access' });
   const est = await call(t, 'POST', '/rides/estimate', { serviceType, pickup: PICKUP, drop: DROP, cityId: String(city._id) });
   expect(est.statusCode).toBe(200);
@@ -112,6 +112,12 @@ describe('KYC: sign-up profile, draft documents, submit, per-document review', (
     expect(ok.json().data).toMatchObject({
       onboarding: 'draft',
       profile: { language: 'te', citySlug: 'warangal', gender: 'male', referralCode: 'RAVI2024', complete: true },
+    });
+    // Pilot sign-up only offers cities that have an active service zone.
+    const wc = (await City.findOne({ slug: 'warangal' }))!;
+    await Zone.create({
+      cityId: wc._id, name: 'Core', enabled: true, type: 'service', version: 1,
+      polygon: { type: 'Polygon', coordinates: [[[79.5, 17.9], [79.7, 17.9], [79.7, 18.1], [79.5, 18.1], [79.5, 17.9]]] },
     });
     const cities = (await call(p.token, 'GET', '/pilot/onboarding/cities')).json().data.items;
     expect(cities.map((c: { slug: string }) => c.slug)).toContain('warangal');
@@ -228,7 +234,7 @@ describe('KYC: sign-up profile, draft documents, submit, per-document review', (
     const res = await patchAdmin(admin, `/admin/kyc/${p.id}/approve`, { gender: 'male' });
     expect(res.json().error.code).toBe('KYC_DOCS_MISSING');
     expect((await call(p.token, 'GET', '/admin/kyc/count')).statusCode).toBe(403);
-    const r = await Rider.create({ phone: '9555500001' });
+    const r = await Rider.create({ ...DONE_PROFILE, phone: '9555500001' });
     const riderT = app.jwt.sign({ sub: String(r._id), typ: 'access' });
     expect((await call(riderT, 'POST', '/uploads/presign', { folder: 'kyc', contentType: 'image/jpeg' })).statusCode).toBe(403);
     expect((await call(p.token, 'POST', '/uploads/presign', { folder: 'kyc', contentType: 'text/html' })).statusCode).toBe(400);

@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { env } from '../src/config/env.js';
 import { City, FareRule } from '../src/modules/app/model.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 /**
  * Step 7 — "how many Google calls does one ride cost?"
@@ -79,7 +79,7 @@ async function fareRules() {
 describe('Google calls per ride (Step 7)', () => {
   it('one full ride = 1 reverse geocode + typing + 1 place details + 1 route per vehicle type; trip itself = 0', async () => {
     const city = await fareRules();
-    const rider = await Rider.create({ phone: '9876500001' });
+    const rider = await Rider.create({ ...DONE_PROFILE, phone: '9876500001' });
     const riderT = app.jwt.sign({ sub: String(rider._id), typ: 'access' });
     const pilot = await Pilot.create({
       phone: '9876500002', name: 'Cost Pilot', vehicleType: 'bike', vehicleNumber: 'TS03CO0001',
@@ -170,7 +170,7 @@ describe('Google calls per ride (Step 7)', () => {
 
   it('a repeat rider who picks a recent / saved place and books a bike = 1 Google call', async () => {
     const city = await fareRules();
-    const rider = await Rider.create({ phone: '9876500003' });
+    const rider = await Rider.create({ ...DONE_PROFILE, phone: '9876500003' });
     const t = app.jwt.sign({ sub: String(rider._id), typ: 'access' });
     // Recents / saved places / landmarks carry coordinates → no search or details calls.
     const res = await app.inject({

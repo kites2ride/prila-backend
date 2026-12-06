@@ -12,7 +12,10 @@ import {
 } from './model.js';
 import {
   configKeySchema,
+  DEFAULT_STUDENT_PERK_SLIDES,
+  studentPerkSlidesSchema,
   validateConfigValue,
+  type StudentPerkSlide,
   type bootstrapQuerySchema,
 } from './schemas.js';
 import type { z } from 'zod';
@@ -49,6 +52,35 @@ export async function getAgeConfig(): Promise<AgeConfig> {
   return ageConfigFrom((doc?.value as { age?: unknown } | undefined)?.age);
 }
 
+export type CustomerOfferConfig = {
+  studentOffersEnabled: boolean;
+  studentPromptMaxAge: number;
+  differentRideOtpPerRide: boolean;
+  studentPerkSlides: StudentPerkSlide[];
+};
+
+/** Stored slides if they still validate, else the defaults (configs saved before this field existed, or bad data). */
+function perkSlidesFrom(raw: unknown): StudentPerkSlide[] {
+  const parsed = studentPerkSlidesSchema.safeParse(raw);
+  return parsed.success && parsed.data.length > 0 ? parsed.data : DEFAULT_STUDENT_PERK_SLIDES;
+}
+
+function offerConfigFrom(v: Record<string, unknown> | undefined): CustomerOfferConfig {
+  const age = v?.studentPromptMaxAge;
+  return {
+    studentOffersEnabled: v?.studentOffersEnabled !== false,
+    studentPromptMaxAge: typeof age === 'number' && Number.isFinite(age) ? age : 24,
+    differentRideOtpPerRide: v?.differentRideOtpPerRide === true,
+    studentPerkSlides: perkSlidesFrom(v?.studentPerkSlides),
+  };
+}
+
+/** Student-offers switch + ride OTP mode, with defaults for configs saved before these fields existed. */
+export async function getCustomerOfferConfig(): Promise<CustomerOfferConfig> {
+  const doc = await getSingleton('app_config_customer');
+  return offerConfigFrom(doc?.value as Record<string, unknown> | undefined);
+}
+
 /** Raw stored value for a config key (cached, invalidated on patch). undefined when never set. */
 export async function getConfigValue(key: ConfigKey): Promise<unknown> {
   const doc = await getSingleton(key);
@@ -62,6 +94,11 @@ export async function getConfig(key: ConfigKey) {
     // Show the admin what pilots actually get, not a stale stored list.
     const v = (doc.value ?? {}) as { kycDocumentsByVehicle?: Parameters<typeof effectiveDocsByVehicle>[0] };
     return { key: doc.key, version: doc.version, value: { ...v, kycDocumentsByVehicle: effectiveDocsByVehicle(v.kycDocumentsByVehicle) } };
+  }
+  if (key === 'app_config_customer') {
+    // Older saved configs have no slides yet: show the admin the defaults the app is actually using.
+    const v = (doc.value ?? {}) as Record<string, unknown>;
+    return { key: doc.key, version: doc.version, value: { ...v, studentPerkSlides: perkSlidesFrom(v.studentPerkSlides) } };
   }
   return { key: doc.key, version: doc.version, value: doc.value };
 }
@@ -229,6 +266,7 @@ export async function bootstrap(query: BootstrapQuery) {
           id: String(city._id),
           slug: city.slug,
           name: city.name,
+          shakthiEnabled: city.shakthiEnabled === true,
           services: services.map((s) => ({
             type: s.type,
             name: s.name,
@@ -248,6 +286,7 @@ export async function bootstrap(query: BootstrapQuery) {
     home: query.app === 'customer' ? appValue.home : undefined,
     /** Customer only: age cutoffs so the app stays in sync without a release. Server re-checks everything. */
     age: query.app === 'customer' ? ageConfigFrom(appValue.age) : undefined,
+    customerOffers: query.app === 'customer' ? offerConfigFrom(appValue) : undefined,
     /** Client hints for the search screen (server still enforces min chars). */
     maps: {
       autocompleteMinChars: mapsCfg.autocompleteMinChars,

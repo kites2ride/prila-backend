@@ -6,7 +6,7 @@ import { locationStore } from '../src/modules/dispatch/locationStore.js';
 import { Ride, type RideStatus } from '../src/modules/rides/model.js';
 import { OutOfAreaDemand } from '../src/modules/zones/model.js';
 import { latLngToCell } from 'h3-js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -45,7 +45,7 @@ async function onlinePilot(cityId: string, at: { lat: number; lng: number }, ext
 }
 
 async function ride(cityId: Types.ObjectId | string, status: RideStatus, pilotId?: string) {
-  const r = await Rider.create({ phone: `95${String(10_000_000 + seq++).slice(1)}`, name: 'Secret Rider' });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: `95${String(10_000_000 + seq++).slice(1)}`, name: 'Secret Rider' });
   return Ride.create({
     status, riderId: r._id, pilotId, cityId, serviceType: 'bike', quoteId: `q${seq}`,
     pickup: { name: 'Kazipet Junction', location: { type: 'Point', coordinates: [79.5133, 17.9757] } },

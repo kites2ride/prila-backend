@@ -152,7 +152,9 @@ const rideSchema = new Schema(
     pickupEtaSec: { type: Number },
     /** Set once when the rider has been told the Captain is almost there (RIDE_NEARBY). */
     nearbyNotifiedAt: { type: Date },
-    shakti: { type: Boolean, default: false },
+    shakthiRequested: { type: Boolean, default: false },
+    /** Rider gender at booking time; dispatch reads it without a rider lookup. */
+    riderGender: { type: String },
     idempotencyKey: { type: String, index: true },
     cancelReasonCode: { type: String },
     cancelReasonText: { type: String },
@@ -215,7 +217,7 @@ const quoteSchema = new Schema(
     expiresAt: { type: Date, required: true, index: true },
     usedAt: { type: Date },
     couponCode: String,
-    shakti: { type: Boolean, default: false },
+    shakthiRequested: { type: Boolean, default: false },
     signature: { type: String, required: true },
   },
   { timestamps: true },

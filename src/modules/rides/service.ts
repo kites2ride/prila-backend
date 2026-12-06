@@ -6,6 +6,10 @@ import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
 import { City } from '../app/model.js';
 import { Pilot, Rider } from '../auth/model.js';
+import { isCustomerProfileComplete } from '../auth/riderProfile.js';
+import { generateRideCode, getOrCreateUserRidePin } from '../auth/ridePin.js';
+import { getCustomerOfferConfig } from '../app/service.js';
+import { CouponRule } from '../coupons/model.js';
 import { CouponRedemption } from '../coupons/model.js';
 import { calculateFare } from './fare.js';
 import { reverse as reverseGeocode, routeForEstimate } from '../maps/service.js';
@@ -29,7 +33,8 @@ import {
   runBatchOffer,
 } from '../dispatch/index.js';
 import { locationStore } from '../dispatch/locationStore.js';
-import { blockPilotForRider, blockedPilotIds, calculateCancellationFee, isPilotFaultReason } from './cancelPolicy.js';
+import { SHAKTHI_MISMATCH_REASON, blockPilotForRider, blockedPilotIds, calculateCancellationFee, isPilotFaultReason } from './cancelPolicy.js';
+import { assertShakthiEligible, pauseAfterIdentityMismatch, recordMaleRiderStrike, shakthiAvailability as shakthiAvailabilityFor, shakthiVisibleTo } from '../shakthi/service.js';
 import { findCandidatePilots, getCustomerFlags, getMatchingConfig } from './matching.js';
 import { Ride, RideQuote, type RideStatus } from './model.js';
 import {
@@ -136,6 +141,7 @@ export async function estimate(riderId: string, body: {
   drop: { lat: number; lng: number; name?: string; address?: string };
   cityId?: string;
   couponCode?: string;
+  shakthiRequested?: boolean;
   shakti?: boolean;
 }) {
   // Per-rider limit first, then hidden / Coming Soon / disabled services (cheap checks, before any Google call).
@@ -173,13 +179,11 @@ export async function estimate(riderId: string, body: {
   );
   const { distanceM, durationSec, normalDurationSec } = route;
 
-  const shaktiRequested = Boolean(body.shakti && flags.prila_shakti);
-  if (shaktiRequested) {
-    const rider = await Rider.findById(riderId).lean();
-    if (rider?.gender !== 'female') {
-      throw new AppError('SHAKTI_INELIGIBLE', 'Prila Shakti requires female rider profile', 403);
-    }
-  }
+  // Prila Shakthi: same fare as the regular ride (no pink tax), gated strictly on the server.
+  const shakthiRequested = Boolean(body.shakthiRequested ?? body.shakti);
+  if (shakthiRequested) await assertShakthiEligible(riderId, cityId, body.serviceType);
+  const shakthiAvailability =
+    (await shakthiVisibleTo(riderId, cityId)) ? await shakthiAvailabilityFor(cityId) : undefined;
 
   // Live "few pilots nearby" surge is read once here and snapshotted into the quote
   // (never re-read at book/complete). It is applied before the coupon and inside the
@@ -224,7 +228,7 @@ export async function estimate(riderId: string, body: {
     fare,
     expiresAt,
     couponCode: fare.couponCode,
-    shakti: shaktiRequested,
+    shakthiRequested,
     signature,
   } as never);
 
@@ -251,7 +255,9 @@ export async function estimate(riderId: string, body: {
     durationSec,
     route: { polyline: route.polyline, source: route.source },
     fare,
-    shakti: shaktiRequested,
+    shakthiRequested,
+    shakti: shakthiRequested, // old app name
+    ...(shakthiAvailability ? { shakthiAvailability } : {}),
     currency: 'INR',
   };
 }
@@ -263,6 +269,12 @@ export async function book(
 ) {
   const existing = await Ride.findOne({ riderId, idempotencyKey: body.idempotencyKey });
   if (existing) return serializeRide(existing, { includeOtp: true });
+
+  // Hard guard: nobody books before finishing Basic Details, whatever the app does.
+  const profile = await Rider.findById(riderId).select('name gender dob').lean();
+  if (!profile || !isCustomerProfileComplete(profile)) {
+    throw new AppError('PROFILE_INCOMPLETE', 'Please complete your profile details before booking a ride.', 403);
+  }
 
   const active = await Ride.findOne({ riderId, status: { $in: ACTIVE_RIDER_STATUSES } });
   if (active) throw new AppError('ACTIVE_RIDE_EXISTS', 'You already have an active ride', 409);
@@ -290,11 +302,24 @@ export async function book(
     await assertTripInServiceArea({ lat: pLat, lng: pLng }, { lat: dLat, lng: dLng }, quote.serviceType);
   }
 
-  const otp = String(randomInt(1000, 9999));
+  // Shakthi is re-checked at Book: ops may have switched the city off or blocked the rider since the estimate.
+  if (quote.shakthiRequested) await assertShakthiEligible(riderId, String(quote.cityId), quote.serviceType);
+  const riderGender = (await Rider.findById(riderId).select('gender').lean())?.gender;
+
+  const offers = await getCustomerOfferConfig();
+  // Student offers turned off after the quote was issued (even for older apps): never book at a student price.
+  if (!offers.studentOffersEnabled && quote.couponCode) {
+    const rule = await CouponRule.findOne({ code: quote.couponCode }).select('kind').lean();
+    if (rule?.kind === 'student_first') throw new AppError('QUOTE_INVALID', 'Student offers are paused. Get a new fare estimate.', 400);
+  }
+  let otp: string;
+  if (offers.differentRideOtpPerRide) {
+    otp = generateRideCode();
+  } else {
+    otp = await getOrCreateUserRidePin((await Rider.findById(riderId).select('phone ridePin').lean()) ?? { _id: riderId });
+  }
   const matching = await getMatchingConfig();
   const dispatchCfg = await getDispatchConfig();
-  const flags = await getCustomerFlags();
-  const shaktiStrict = Boolean(quote.shakti && flags.prila_shakti && flags.prila_shakti_strict !== false);
   const searchSec = dispatchCfg.enabled ? dispatchCfg.maxSearchSec : matching.maxSearchTimeSec;
 
   // Claim the quote atomically: of two parallel Book taps only ONE wins. The loser gets the winner's ride
@@ -338,7 +363,8 @@ export async function book(
     startOtpHash: hashOtp(otp),
     startOtpHint: otp,
     searchExpiresAt: new Date(Date.now() + searchSec * 1000),
-    shakti: quote.shakti,
+    shakthiRequested: quote.shakthiRequested === true,
+    riderGender: riderGender ?? undefined,
     idempotencyKey: body.idempotencyKey,
     timeline: [
       {
@@ -374,9 +400,9 @@ export async function book(
     await transition(String(ride._id), 'requested', 'searching', {}, 'system');
 
     if (dispatchCfg.enabled) {
-      await runBatchOffer(app, String(ride._id), { shaktiStrict });
+      await runBatchOffer(app, String(ride._id));
     } else {
-      await offerBatchLegacy(app, String(ride._id), shaktiStrict);
+      await offerBatchLegacy(app, String(ride._id));
     }
   } catch (err) {
     await abandonBooking(app, ride._id, quote.quoteId).catch(() => undefined);
@@ -464,12 +490,10 @@ export async function boostRide(app: FastifyInstance, riderId: string, rideId: s
       'rider',
       riderId,
     );
-    const flags = await getCustomerFlags();
-    const shaktiStrict = Boolean(ride.shakti && flags.prila_shakti && flags.prila_shakti_strict !== false);
     if (cfg.enabled) {
-      await runBatchOffer(app, rideId, { shaktiStrict });
+      await runBatchOffer(app, rideId);
     } else {
-      await offerBatchLegacy(app, rideId, shaktiStrict);
+      await offerBatchLegacy(app, rideId);
     }
   }
   // A search already running picks the new fare up with its next batch of offers.
@@ -480,7 +504,7 @@ export async function boostRide(app: FastifyInstance, riderId: string, rideId: s
 }
 
 /** Rollback path when dispatch.enabled=false — Mongo $geoNear batch offer. */
-async function offerBatchLegacy(app: FastifyInstance, rideId: string, shaktiStrict: boolean) {
+async function offerBatchLegacy(app: FastifyInstance, rideId: string) {
   const ride = await Ride.findById(rideId);
   if (!ride || ride.status !== 'searching') return;
   if (ride.searchExpiresAt && ride.searchExpiresAt.getTime() < Date.now()) {
@@ -500,7 +524,8 @@ async function offerBatchLegacy(app: FastifyInstance, rideId: string, shaktiStri
     lat,
     serviceType: ride.serviceType ?? 'bike',
     excludeIds: exclude,
-    shaktiStrict,
+    shakthiRequested: ride.shakthiRequested === true,
+    riderIsFemale: ride.riderGender === 'female',
     limit: matching.batchSize,
     radiusM: matching.searchRadiusM,
   });
@@ -514,7 +539,7 @@ async function offerBatchLegacy(app: FastifyInstance, rideId: string, shaktiStri
     }
     await Ride.updateOne({ _id: rideId }, { $set: { matchingAttempt: attempt } });
     setTimeout(() => {
-      void offerBatchLegacy(app, rideId, shaktiStrict);
+      void offerBatchLegacy(app, rideId);
     }, 3000);
     return;
   }
@@ -553,14 +578,14 @@ async function offerBatchLegacy(app: FastifyInstance, rideId: string, shaktiStri
   );
 
   setTimeout(() => {
-    void onOfferTimeoutLegacy(app, rideId, shaktiStrict);
+    void onOfferTimeoutLegacy(app, rideId);
   }, matching.acceptTimeoutSec * 1000 + 200);
 }
 
-async function onOfferTimeoutLegacy(app: FastifyInstance, rideId: string, shaktiStrict: boolean) {
+async function onOfferTimeoutLegacy(app: FastifyInstance, rideId: string) {
   const ride = await Ride.findById(rideId);
   if (!ride || ride.status !== 'searching') return;
-  await offerBatchLegacy(app, rideId, shaktiStrict);
+  await offerBatchLegacy(app, rideId);
 }
 
 export async function accept(
@@ -817,7 +842,7 @@ async function finishCompletion(rideId: string, pilotId: string) {
 
 export async function cancel(
   app: FastifyInstance,
-  actor: { id: string; role: 'rider' | 'pilot' | 'admin' },
+  actor: { id: string; role: 'rider' | 'pilot' | 'admin' | 'system' },
   rideId: string,
   reasonCode: string,
   reasonText?: string,
@@ -851,7 +876,7 @@ export async function cancel(
       cancellationFeePaise: fee,
       platformRevenuePaise: (ride.platformRevenuePaise ?? 0) + fee,
     },
-    actor.role === 'admin' ? 'admin' : actor.role,
+    actor.role,
     actor.id,
   );
 
@@ -895,6 +920,11 @@ export async function riderCancel(
   if (body.rematch && !(faultReason && pilotId)) {
     throw new AppError('VALIDATION_ERROR', 'Find another Captain needs a Captain-related reason', 400);
   }
+  const identityMismatch = body.reasonCode === SHAKTHI_MISMATCH_REASON;
+  if (identityMismatch) {
+    if (!ride.shakthiRequested) throw new AppError('VALIDATION_ERROR', 'Only for Prila Shakthi rides', 400);
+    if (!pilotId) throw new AppError('RIDE_STATE_INVALID', 'No Captain assigned yet', 409);
+  }
   const fee = calculateCancellationFee(ride, body.reasonCode);
 
   if (pilotId && faultReason) {
@@ -904,6 +934,11 @@ export async function riderCancel(
 
   if (!body.rematch) {
     const ended = await cancel(app, { id: riderId, role: 'rider' }, rideId, body.reasonCode, body.reasonText, { feePaise: fee });
+    if (identityMismatch && pilotId) {
+      // The ride is already cancelled (guarded on status): pause the Captain and alert ops, once.
+      await pauseAfterIdentityMismatch(app, { rideId, pilotId, riderId });
+      return ended;
+    }
     if (pilotId) {
       void notifyEvent('RIDE_CANCELLED_BY_RIDER', pilotId, { rideId });
     }
@@ -952,10 +987,8 @@ export async function riderCancel(
   emitToRider(app, riderId, 'ride:updated', { rideId });
   void notifyEvent('RIDE_CANCELLED_BY_RIDER', pilotId!, { rideId });
 
-  const flags = await getCustomerFlags();
-  const shaktiStrict = Boolean(updated.shakti && flags.prila_shakti && flags.prila_shakti_strict !== false);
-  if (dispatchCfg.enabled) await runBatchOffer(app, rideId, { shaktiStrict });
-  else await offerBatchLegacy(app, rideId, shaktiStrict);
+  if (dispatchCfg.enabled) await runBatchOffer(app, rideId);
+  else await offerBatchLegacy(app, rideId);
   const fresh = await Ride.findById(rideId);
   return serializeRide(fresh ?? updated);
 }
@@ -1183,7 +1216,8 @@ export function serializeRide(
     reassigned: (o.pilotCancellations?.length ?? 0) > 0,
     pilotCancelCount: o.pilotCancellations?.length ?? 0,
     pickupEtaSec: o.pickupEtaSec,
-    shakti: o.shakti,
+    shakti: o.shakthiRequested === true, // old app name
+    shakthiRequested: o.shakthiRequested === true,
     acceptDeadlineAt: o.acceptDeadlineAt,
     searchExpiresAt: o.searchExpiresAt,
     timeline: o.timeline,
@@ -1260,6 +1294,13 @@ export async function pilotCancel(
     throw new AppError('RIDE_STATE_INVALID', 'This ride can no longer be cancelled', 409);
   }
 
+  const maleReport = reasonCode === 'MALE_PASSENGER_ON_SHAKTHI';
+  if (maleReport) {
+    if (!ride.shakthiRequested) throw new AppError('VALIDATION_ERROR', 'Only for Prila Shakthi rides', 400);
+    const pilot = await Pilot.findById(pilotId).select('gender').lean();
+    if (pilot?.gender !== 'female') throw new AppError('FORBIDDEN', 'Only for women pilots', 403);
+  }
+
   if (reasonCode === 'sender_refused_payment') {
     if (ride.payAt !== 'pickup') throw new AppError('VALIDATION_ERROR', 'Only for parcels paid at pickup', 400);
     // Cancel first (it is guarded on the current status), count the pilot's cancellation only if it went through:
@@ -1300,7 +1341,9 @@ export async function pilotCancel(
   );
   if (!updated) throw new AppError('RIDE_STATE_INVALID', 'Ride changed. Refresh and try again.', 409);
 
-  await Pilot.updateOne({ _id: pilotId }, { $set: { idle: true }, $inc: { cancelCount: 1 } });
+  // A Shakthi male-passenger report is never held against the pilot (no cancel count / penalty).
+  await Pilot.updateOne({ _id: pilotId }, { $set: { idle: true }, ...(maleReport ? {} : { $inc: { cancelCount: 1 } }) });
+  if (maleReport) await recordMaleRiderStrike({ rideId, pilotId, riderId: String(updated.riderId) });
   markPilotIdle(pilotId);
   markDirty(pilotId);
 
@@ -1309,12 +1352,10 @@ export async function pilotCancel(
   emitToRider(app, String(updated.riderId), 'ride:updated', { rideId });
   void notifyEvent('RIDE_REMATCHING', String(updated.riderId), { rideId });
 
-  const flags = await getCustomerFlags();
-  const shaktiStrict = Boolean(updated.shakti && flags.prila_shakti && flags.prila_shakti_strict !== false);
   if (dispatchCfg.enabled) {
-    await runBatchOffer(app, rideId, { shaktiStrict });
+    await runBatchOffer(app, rideId);
   } else {
-    await offerBatchLegacy(app, rideId, shaktiStrict);
+    await offerBatchLegacy(app, rideId);
   }
   return { ok: true, rideId, status: 'searching' };
 }

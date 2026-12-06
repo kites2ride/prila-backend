@@ -11,7 +11,7 @@ import {
   renderEvent,
   sendToTokens,
 } from '../src/modules/push/notificationService.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -19,7 +19,7 @@ let seq = 0;
 const phone = () => `9${String(1_000_000_000 + seq++).slice(1)}`;
 
 async function rider() {
-  const r = await Rider.create({ phone: phone(), name: 'Rider' });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: phone(), name: 'Rider' });
   return { id: String(r._id), phone: r.phone, token: app.jwt.sign({ sub: String(r._id), typ: 'access' }) };
 }
 async function adminToken() {

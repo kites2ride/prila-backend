@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 import { configCache } from '../src/lib/cache.js';
 import { ServiceConfig } from '../src/modules/services/model.js';
 import { assertServiceBookable } from '../src/modules/services/service.js';
@@ -120,7 +120,7 @@ describe('service visibility config', () => {
       payload: { isVisible: false },
     });
     const { Rider } = await import('../src/modules/auth/model.js');
-    const rider = await Rider.create({ phone: '9999900011' });
+    const rider = await Rider.create({ ...DONE_PROFILE, phone: '9999900011' });
     const access = app.jwt.sign({ sub: String(rider._id), typ: 'access' });
     const res = await app.inject({
       method: 'POST',

@@ -29,6 +29,11 @@ import { AdminAuditLog } from '../src/modules/app/model.js';
 let mongo: MongoMemoryServer;
 export let app: AppInstance;
 
+/** A rider who finished Basic Details (booking needs it). Spread into `Rider.create({ ...DONE_PROFILE, phone })`. */
+export const DONE_PROFILE = { name: 'Test Rider', gender: 'male' as const, dob: new Date('2000-01-01T00:00:00Z') };
+/** Customer OTP logins in tests get a finished profile unless a test turns this off to exercise the onboarding gate. */
+export const profileFill = { on: true };
+
 export async function seedMinimal() {
   await City.create({
     name: 'Warangal',
@@ -89,6 +94,16 @@ export function setupTestApp() {
     await connectDb();
     app = await buildApp({ logger: false });
     await app.ready();
+    const rawInject = app.inject.bind(app) as (...a: unknown[]) => Promise<{ statusCode: number; json: () => { data?: { accessToken?: string } } }>;
+    (app as unknown as { inject: unknown }).inject = async (opts: unknown, ...rest: unknown[]) => {
+      const res = await rawInject(opts, ...rest);
+      const o = opts as { url?: string; payload?: { app?: string } } | undefined;
+      if (profileFill.on && o?.url?.endsWith('/auth/otp/verify') && o.payload?.app === 'customer' && res.statusCode === 200) {
+        const sub = (app.jwt.decode(res.json().data!.accessToken!) as { sub: string }).sub;
+        await Rider.updateOne({ _id: sub, $or: [{ name: { $exists: false } }, { name: null }, { name: '' }] } as never, { $set: DONE_PROFILE });
+      }
+      return res;
+    };
     // The in-memory DB builds 2dsphere indexes lazily; city / zone / pilot geo queries ($near, $geoNear) fail without them.
     const [{ City, Zone }, { Pilot }, { Ride }] = await Promise.all([
       import('../src/modules/app/model.js'),

@@ -3,7 +3,7 @@ import { env } from '../src/config/env.js';
 import { City, ConfigSingleton, FareRule } from '../src/modules/app/model.js';
 import { Ride } from '../src/modules/rides/model.js';
 import { Rider } from '../src/modules/auth/model.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -43,7 +43,7 @@ afterEach(() => {
 /** Real Rider doc + signed access token (skips OTP, which is IP rate-limited to 10/min). */
 let phoneSeq = 0;
 async function riderToken() {
-  const rider = await Rider.create({ phone: `9100${String(100000 + phoneSeq++).slice(1)}0` });
+  const rider = await Rider.create({ ...DONE_PROFILE, phone: `9100${String(100000 + phoneSeq++).slice(1)}0` });
   return app.jwt.sign({ sub: String(rider._id), typ: 'access' });
 }
 

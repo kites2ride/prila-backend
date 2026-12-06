@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { City, ServiceType } from '../src/modules/app/model.js';
+import { AdminAuditLog, City, ServiceType, Zone } from '../src/modules/app/model.js';
+import { Types } from 'mongoose';
+import { Ride } from '../src/modules/rides/model.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -94,7 +96,7 @@ describe('estimates are protected', () => {
   const PICKUP = { lat: 17.9689, lng: 79.5941 };
   const DROP = { lat: 17.97, lng: 79.6 };
   async function rider() {
-    const r = await Rider.create({ phone: `97${String(Date.now()).slice(-8)}`, name: 'Est' });
+    const r = await Rider.create({ ...DONE_PROFILE, phone: `97${String(Date.now()).slice(-8)}`, name: 'Est' });
     return app.jwt.sign({ sub: String(r._id), typ: 'access' });
   }
   const estimate = (token: string, serviceType = 'bike') =>
@@ -193,5 +195,80 @@ describe('zones: delete', () => {
     expect((await admin('DELETE', `/admin/zones/${b.id}?expectedVersion=${b.version + 5}`)).statusCode).toBe(409);
     expect((await admin('DELETE', `/admin/zones/${b.id}?expectedVersion=${b.version}`)).statusCode).toBe(200);
     expect((await admin('DELETE', `/admin/zones/${b.id}`)).statusCode).toBe(404);
+  });
+});
+
+describe('cities: delete', () => {
+  const ring = [[79.55, 17.93], [79.65, 17.93], [79.65, 18.03], [79.55, 18.03]];
+  const newCity = async (slug: string) => {
+    const r = await admin('POST', '/admin/cities', { name: slug, slug, enabled: true, center: { lat: 17.9, lng: 79.5 }, services: ['bike'] });
+    return r.json().data.id as string;
+  };
+
+  it('0 rides and 0 pilots: removes the city, its zones and rules; audit-logged', async () => {
+    const id = await newCity('emptytown');
+    await admin('POST', '/admin/zones', { cityId: id, name: 'Z', type: 'service', enabled: true, services: [], district: '', coordinates: [ring] });
+    const res = await admin('DELETE', `/admin/cities/${id}`);
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data.deleted).toBe(true);
+    expect(await City.exists({ _id: id })).toBeNull();
+    expect(await Zone.countDocuments({ cityId: id })).toBe(0);
+    expect(await AdminAuditLog.exists({ action: 'city.delete' })).toBeTruthy();
+    expect((await admin('DELETE', `/admin/cities/${id}`)).statusCode).toBe(404);
+  });
+
+  it('a city with a pilot or ride is a 409 and stays', async () => {
+    const id = await newCity('busytown');
+    await Pilot.create({ phone: '+919000000077', cityId: id });
+    const res = await admin('DELETE', `/admin/cities/${id}`);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.message).toContain('Disable it instead');
+    expect(await City.exists({ _id: id })).toBeTruthy();
+    const id2 = await newCity('ridetown');
+    await Ride.collection.insertOne({ cityId: new Types.ObjectId(id2), status: 'completed' });
+    expect((await admin('DELETE', `/admin/cities/${id2}`)).statusCode).toBe(409);
+  });
+
+  it('pilot sign-up lists only enabled cities that have an active service zone', async () => {
+    const id = await newCity('zonelesstown');
+    const pilot = await Pilot.create({ phone: '+919000000078' });
+    const token = app.jwt.sign({ sub: String(pilot._id), typ: 'pilot' });
+    const slugs = async () =>
+      ((await app.inject({ method: 'GET', url: '/api/v1/pilot/onboarding/cities', headers: { authorization: `Bearer ${token}` } })).json().data.items as Array<{ slug: string }>).map((c) => c.slug);
+    expect(await slugs()).not.toContain('zonelesstown');
+    await admin('POST', '/admin/zones', { cityId: id, name: 'Z', type: 'service', enabled: true, services: [], district: '', coordinates: [ring] });
+    expect(await slugs()).toContain('zonelesstown');
+  });
+});
+
+describe('ops: reset a rider ride PIN', () => {
+  it('admin route resets and audits; the old customer route is gone', async () => {
+    const rider = await Rider.create({ ...DONE_PROFILE, phone: '+919000000055', ridePin: '4821' });
+    const res = await admin('POST', `/admin/riders/${rider._id}/reset-ride-pin`);
+    expect(res.statusCode).toBe(200);
+    const after = (await Rider.findById(rider._id).lean())!;
+    expect(after.ridePin).toMatch(/^\d{4}$/);
+    expect(after.ridePin).not.toBe('4821');
+    expect(await AdminAuditLog.exists({ action: 'rider.ride_pin_reset' })).toBeTruthy();
+    expect((await admin('POST', '/admin/riders/000000000000000000000000/reset-ride-pin')).statusCode).toBe(404);
+    const token = app.jwt.sign({ sub: String(rider._id), typ: 'access' });
+    const old = await app.inject({ method: 'POST', url: '/api/v1/rider/ride-pin/reset', headers: { authorization: `Bearer ${token}` } });
+    expect(old.statusCode).toBe(404);
+  });
+});
+
+describe('zones: cross-city overlap warning', () => {
+  it('lists the other city and zone when service zones overlap; none when apart', async () => {
+    const mk = async (slug: string) => (await admin('POST', '/admin/cities', { name: slug, slug, enabled: true, center: { lat: 17.9, lng: 79.5 }, services: ['bike'] })).json().data.id as string;
+    const sq = (x: number) => [[x, 17.93], [x + 0.1, 17.93], [x + 0.1, 18.03], [x, 18.03]];
+    const a = await mk('overlap-a');
+    const b = await mk('overlap-b');
+    await admin('POST', '/admin/zones', { cityId: a, name: 'A zone', type: 'service', enabled: true, services: [], district: '', coordinates: [sq(80.1)] });
+    await admin('POST', '/admin/zones', { cityId: b, name: 'B zone', type: 'service', enabled: true, services: [], district: '', coordinates: [sq(80.15)] });
+    const items = (await admin('GET', `/admin/zones?cityId=${a}`)).json().data.items as Array<{ overlaps: Array<{ cityName: string; zoneName: string }> }>;
+    expect(items[0]!.overlaps).toEqual([expect.objectContaining({ cityName: 'overlap-b', zoneName: 'B zone' })]);
+    const c = await mk('overlap-c');
+    await admin('POST', '/admin/zones', { cityId: c, name: 'C zone', type: 'service', enabled: true, services: [], district: '', coordinates: [sq(81.5)] });
+    expect(((await admin('GET', `/admin/zones?cityId=${c}`)).json().data.items as Array<{ overlaps: unknown[] }>)[0]!.overlaps).toEqual([]);
   });
 });

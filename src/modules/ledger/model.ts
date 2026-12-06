@@ -86,8 +86,19 @@ const payoutRequestSchema = new Schema(
     adminNote: { type: String },
     processedAt: { type: Date },
     processedBy: { type: String },
+    /**
+     * true while the payout is requested/approved. Backs a partial UNIQUE index so a pilot can never have two
+     * open payouts, even when requests arrive in parallel. Cleared (false) when paid or rejected.
+     */
+    isOpen: { type: Boolean },
   },
   { timestamps: true },
+);
+
+// Explicit name: the auto-generated one (pilotId_1) already belongs to the plain `index: true` on pilotId.
+payoutRequestSchema.index(
+  { pilotId: 1 },
+  { name: 'one_open_payout_per_pilot', unique: true, partialFilterExpression: { isOpen: true } },
 );
 
 const incentiveRuleSchema = new Schema(

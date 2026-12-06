@@ -52,6 +52,12 @@ function studentFields(rider: RiderLean) {
   };
 }
 
+/** The one definition of "finished Basic Details": a real name, a gender and a date of birth. */
+export function isCustomerProfileComplete(rider: { name?: string | null; gender?: string | null; dob?: Date | null }) {
+  const gender = rider.gender && rider.gender !== 'unspecified' ? rider.gender : null;
+  return Boolean(rider.name?.trim() && gender && rider.dob);
+}
+
 export function publicRiderProfile(rider: RiderLean, cfg: AgeConfig) {
   const gender = rider.gender && rider.gender !== 'unspecified' ? rider.gender : null;
   return {
@@ -61,7 +67,8 @@ export function publicRiderProfile(rider: RiderLean, cfg: AgeConfig) {
     gender,
     dob: dobYmd(rider.dob),
     dobLocked: rider.dobLocked === true,
-    profileComplete: Boolean(rider.name && gender && rider.dob),
+    profileComplete: isCustomerProfileComplete(rider),
+    profileCompleted: isCustomerProfileComplete(rider),
     isStudentEligible: isRiderEligibleForStudentCoupon(rider),
     ...studentFields(rider),
   };
@@ -79,7 +86,16 @@ export async function updateRiderProfile(riderId: string, body: z.infer<typeof r
 
   const set: Record<string, unknown> = {};
   if (body.name !== undefined) set.name = body.name;
-  if (body.gender !== undefined) set.gender = body.gender;
+  if (body.gender !== undefined) {
+    // Gender drives Prila Shakthi (women-only). Once set it can only be changed by Admin/Support, exactly like
+    // a pilot's gender: otherwise anyone could declare "female" to book Shakthi rides. Re-sending the same
+    // value is fine (the app re-submits Basic Details).
+    const current = rider.gender && rider.gender !== 'unspecified' ? rider.gender : null;
+    if (current && current !== body.gender) {
+      throw new AppError('GENDER_LOCKED', 'Gender can only be updated via Support.', 403);
+    }
+    if (!current) set.gender = body.gender;
+  }
 
   if (body.dob !== undefined) {
     const next = new Date(`${body.dob}T00:00:00.000Z`);
@@ -134,6 +150,29 @@ export async function adminCorrectRiderDob(actor: string, riderId: string, dobVa
     key: 'rider',
     before: { dob: dobYmd(before.dob) },
     after: { dob: dobValue },
+    meta: { riderId, reason },
+  });
+  return publicRiderProfile(updated!, cfg);
+}
+
+export const adminGenderSchema = z.object({
+  gender: z.enum(['female', 'male', 'other']),
+  reason: z.string().trim().min(3).max(200),
+});
+
+/** Admin/Support-only gender correction (gender is locked for riders once set). Audited. */
+export async function adminSetRiderGender(actor: string, riderId: string, gender: 'female' | 'male' | 'other', reason: string) {
+  const cfg = await getAgeConfig();
+  if (!/^[a-f\d]{24}$/i.test(riderId)) throw new AppError('NOT_FOUND', 'Rider not found', 404);
+  const before = await Rider.findById(riderId).lean();
+  if (!before) throw new AppError('NOT_FOUND', 'Rider not found', 404);
+  const updated = await Rider.findByIdAndUpdate(riderId, { $set: { gender } }, { returnDocument: 'after' }).lean();
+  await AdminAuditLog.create({
+    actor,
+    action: 'rider.gender_set',
+    key: 'rider',
+    before: { gender: before.gender ?? null },
+    after: { gender },
     meta: { riderId, reason },
   });
   return publicRiderProfile(updated!, cfg);

@@ -1,6 +1,7 @@
 import { Pilot } from '../auth/model.js';
 import { ConfigSingleton } from '../app/model.js';
 import type { Types } from 'mongoose';
+import { shakthiMongoFilter } from '../dispatch/shakthi.js';
 
 export async function getMatchingConfig() {
   const doc = await ConfigSingleton.findOne({ key: 'matching' }).lean();
@@ -20,13 +21,14 @@ export async function getCustomerFlags(): Promise<Record<string, boolean>> {
   return ((doc?.value as { flags?: Record<string, boolean> })?.flags ?? {}) as Record<string, boolean>;
 }
 
-/** Find online approved idle pilots near pickup; optional Prila Shakti filter. */
+/** Find online approved idle pilots near pickup, with the Prila Shakthi rules applied. */
 export async function findCandidatePilots(input: {
   lng: number;
   lat: number;
   serviceType: string;
   excludeIds: Types.ObjectId[];
-  shaktiStrict: boolean;
+  shakthiRequested: boolean;
+  riderIsFemale: boolean;
   limit: number;
   radiusM: number;
 }) {
@@ -47,10 +49,14 @@ export async function findCandidatePilots(input: {
   if (input.excludeIds.length) {
     filter._id = { $nin: input.excludeIds };
   }
-  if (input.shaktiStrict) {
-    filter.gender = 'female';
-    filter.shaktiOptIn = true;
-  }
+  Object.assign(
+    filter,
+    shakthiMongoFilter({
+      shakthiRequested: input.shakthiRequested,
+      riderIsFemale: input.riderIsFemale,
+      serviceType: input.serviceType,
+    }),
+  );
 
   const pilots = await Pilot.aggregate([
     {

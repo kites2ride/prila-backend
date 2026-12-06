@@ -47,13 +47,34 @@ const envSchema = z.object({
     .transform((v) => v === 'true' || v === '1'),
   /**
    * TEMPORARY demo switch (business review, SMS not configured yet).
-   * ON unless set to 'false'/'0'. Returns the OTP in the request response so the
-   * app autofills it. REMOVE / set DEMO_OTP_AUTOFILL=false once SMS is live.
+   * OFF unless explicitly set to 'true'/'1' (secure by default). When on, the OTP is returned in the
+   * request response so the app autofills it: anyone can then log in as any phone number. Never enable in
+   * production once SMS is live.
    */
   DEMO_OTP_AUTOFILL: z
     .string()
     .optional()
-    .transform((v) => !(v === 'false' || v === '0')),
+    .transform((v) => v === 'true' || v === '1'),
+  /**
+   * Reverse proxies whose X-Forwarded-For header is believed: comma-separated IPs / CIDRs / keywords
+   * (loopback, linklocal, uniquelocal). Anything else connecting directly cannot spoof its IP, which the
+   * rate limiter relies on. Default covers a proxy on the same host or on a private (Docker/VPC) network.
+   * Set it to your proxy's exact IP/CIDR in production.
+   */
+  TRUST_PROXY_IPS: z
+    .string()
+    .default('loopback,uniquelocal')
+    .transform((s) =>
+      s
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean),
+    ),
+  /** Local dev only: also pick up a *firebase-adminsdk*.json lying in the working directory. Off by default. */
+  FCM_LOCAL_DISCOVERY: z
+    .string()
+    .optional()
+    .transform((v) => v === 'true' || v === '1'),
   SMS_PROVIDER: z.string().optional().default(''),
   SMS_API_KEY: z.string().optional().default(''),
   SMS_SENDER_ID: z.string().optional().default(''),

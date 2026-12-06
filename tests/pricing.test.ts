@@ -5,7 +5,7 @@ import { CouponRule } from '../src/modules/coupons/model.js';
 import { getSurgeMultiplier, recordDemand } from '../src/modules/dispatch/surge.js';
 import { calculateFare, priceTrip } from '../src/modules/rides/fare.js';
 import { inWindow, localMinutes, readCityPricing, timeCharges } from '../src/modules/rides/pricing.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -68,7 +68,7 @@ describe('fare at quote time', () => {
 
   it('applies surge BEFORE the coupon, so the coupon is never eaten by surge (bug fix)', async () => {
     const cityId = await setup();
-    const rider = await Rider.create({ phone: '9000000001', name: 'Asha' });
+    const rider = await Rider.create({ ...DONE_PROFILE, phone: '9000000001', name: 'Asha' });
     await CouponRule.create({ code: 'FLAT20', title: '₹20 off', kind: 'manual', enabled: true, discountMode: 'fixed', discountValue: 2000 });
     const fare = await calculateFare({
       cityId, serviceType: 'bike', ...TRIP, at: ist('14:00'), liveSurge: 1.2,

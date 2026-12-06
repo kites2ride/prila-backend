@@ -4,11 +4,12 @@ import { ok } from '../../lib/envelope.js';
 import { AppError } from '../../lib/errors.js';
 import { authenticateAdmin, authenticateAppUser } from '../../plugins/auth.js';
 import { Report } from './model.js';
+import { Ride } from '../rides/model.js';
 
 const createSchema = z.object({
   category: z.string().min(2).max(64),
   message: z.string().min(3).max(1000),
-  rideId: z.string().optional(),
+  rideId: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid ride id').optional(),
 });
 
 const pageSchema = z.object({
@@ -20,6 +21,11 @@ const pageSchema = z.object({
 export async function reportRoutes(app: FastifyInstance) {
   app.post('/reports', { preHandler: authenticateAppUser }, async (req, reply) => {
     const body = createSchema.parse(req.body);
+    // A report may only reference a ride the reporter took part in (rider of it, or its assigned pilot).
+    if (body.rideId) {
+      const own = req.user.typ === 'pilot' ? { pilotId: req.user.sub } : { riderId: req.user.sub };
+      if (!(await Ride.exists({ _id: body.rideId, ...own }))) throw new AppError('NOT_FOUND', 'Ride not found', 404);
+    }
     const doc = await Report.create({
       reporterId: req.user.sub,
       reporterTyp: req.user.typ === 'pilot' ? 'pilot' : 'rider',

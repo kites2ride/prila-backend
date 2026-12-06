@@ -1,6 +1,7 @@
 import type { z } from 'zod';
 import { DEFAULT_DOCS } from '../modules/kyc/docs.js';
 import {
+  DEFAULT_STUDENT_PERK_SLIDES,
   appConfigCustomerValueSchema,
   appConfigPilotValueSchema,
   appUpdateValueSchema,
@@ -33,6 +34,10 @@ export const defaultCustomerConfig: z.infer<typeof appConfigCustomerValueSchema>
       chat: false,
     },
     languages: ['en', 'te'],
+    studentOffersEnabled: true,
+    studentPromptMaxAge: 24,
+    studentPerkSlides: DEFAULT_STUDENT_PERK_SLIDES,
+    differentRideOtpPerRide: false,
     home: {
       tilesOrder: ['bike', 'auto', 'parcel', 'logistics'],
       recentPlacesEnabled: true,

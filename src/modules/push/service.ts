@@ -37,13 +37,16 @@ export type ServiceAccountSource = { json: Record<string, unknown>; from: string
  *  1. FIREBASE_SERVICE_ACCOUNT_JSON (raw or base64 JSON in an env var / CI secret)
  *  2. FIREBASE_SERVICE_ACCOUNT_PATH, if that file exists
  *  3. /run/secrets/firebase-adminsdk.json (Docker / Swarm secret)
- *  4. a `*firebase-adminsdk*.json` file in the working directory (local dev only, never in production)
+ *  4. a `*firebase-adminsdk*.json` file in the working directory: ONLY when FCM_LOCAL_DISCOVERY=true (local dev),
+ *     never in production and never implicitly (so tests / a stray run can't pick up a real key)
  */
 export function resolveServiceAccount(opts: {
   inlineJson?: string;
   path?: string;
   cwd?: string;
   production?: boolean;
+  /** Explicit opt-in for step 4. */
+  allowLocalDiscovery?: boolean;
 }): ServiceAccountSource | null {
   const parse = (text: string) => {
     const t = text.trim();
@@ -55,7 +58,7 @@ export function resolveServiceAccount(opts: {
   for (const p of candidates) {
     if (existsSync(p)) return { json: parse(readFileSync(p, 'utf8')), from: p };
   }
-  if (!opts.production) {
+  if (!opts.production && opts.allowLocalDiscovery) {
     const dir = opts.cwd ?? process.cwd();
     const local = readdirSync(dir).find((f) => /firebase-adminsdk.*\.json$/i.test(f));
     if (local) return { json: parse(readFileSync(join(dir, local), 'utf8')), from: `./${local} (local dev)` };
@@ -73,6 +76,7 @@ export function initFcm(log: FastifyBaseLogger): void {
       inlineJson: env().FIREBASE_SERVICE_ACCOUNT_JSON,
       path: env().FIREBASE_SERVICE_ACCOUNT_PATH,
       production: env().NODE_ENV === 'production',
+      allowLocalDiscovery: env().FCM_LOCAL_DISCOVERY && env().NODE_ENV === 'development',
     });
   } catch (err) {
     log.warn({ err }, 'FCM disabled — service account found but could not be read');

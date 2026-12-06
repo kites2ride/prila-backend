@@ -6,7 +6,7 @@ import { AdminAuditLog, City, ConfigSingleton } from '../src/modules/app/model.j
 import { Rider } from '../src/modules/auth/model.js';
 import { Landmark } from '../src/modules/places/model.js';
 import { Ride } from '../src/modules/rides/model.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -37,7 +37,7 @@ afterEach(() => fetchSpy.mockRestore());
 
 let seq = 0;
 async function rider() {
-  const r = await Rider.create({ phone: `94${String(10_000_000 + seq++).slice(1)}` });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: `94${String(10_000_000 + seq++).slice(1)}` });
   return { id: String(r._id), token: app.jwt.sign({ sub: String(r._id), typ: 'access' }) };
 }
 async function adminToken() {

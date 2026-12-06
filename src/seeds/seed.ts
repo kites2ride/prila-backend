@@ -1,10 +1,10 @@
+import { ensureDefaultFareRules } from '../modules/rides/fareDefaults.js';
 import { loadEnv } from '../config/env.js';
 import { connectDb, disconnectDb } from '../lib/db.js';
 import {
   City,
   CommissionRule,
   ConfigSingleton,
-  FareRule,
   ServiceType,
   Zone,
 } from '../modules/app/model.js';
@@ -84,36 +84,7 @@ async function seed() {
     await ServiceType.findOneAndUpdate({ type: s.type }, { $setOnInsert: { ...s, enabled: true, iconUrl: '' } }, { upsert: true });
   }
 
-  const fareDefaults: Record<string, { base: number; perKm: number; perMin: number; min: number }> = {
-    bike: { base: 2000, perKm: 800, perMin: 100, min: 3000 },
-    auto: { base: 3000, perKm: 1200, perMin: 150, min: 5000 },
-    parcel: { base: 2500, perKm: 900, perMin: 100, min: 4000 },
-    logistics: { base: 5000, perKm: 1500, perMin: 200, min: 8000 },
-  };
-
-  for (const type of ['bike', 'auto', 'parcel', 'logistics'] as const) {
-    const f = fareDefaults[type]!;
-    await FareRule.findOneAndUpdate(
-      { cityId: city._id, serviceType: type },
-      {
-        $setOnInsert: {
-          cityId: city._id,
-          serviceType: type,
-          version: 1,
-          baseFarePaise: f.base,
-          perKmPaise: f.perKm,
-          perMinutePaise: f.perMin,
-          minimumFarePaise: f.min,
-          nightMultiplier: 1.2,
-          surgeMultiplier: 1,
-          waitingPerMinutePaise: 100,
-          cancellationFeePaise: 2000,
-          platformFeePaise: 500,
-        },
-      },
-      { upsert: true },
-    );
-  }
+  await ensureDefaultFareRules(city._id);
 
   await CommissionRule.findOneAndUpdate(
     { cityId: city._id, serviceType: 'all', mode: 'percentage' },

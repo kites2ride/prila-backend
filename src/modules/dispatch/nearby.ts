@@ -11,7 +11,7 @@ export const NEARBY_MAX_RADIUS_KM = 10;
 export const NEARBY_SERVICE_TYPES = ['bike', 'auto', 'parcel', 'logistics'] as const;
 export type NearbyServiceType = (typeof NEARBY_SERVICE_TYPES)[number];
 
-/** Count of idle, fresh, KYC-approved Shakti-eligible pilots (female + opted in) - mirrors the strict candidate filter. */
+/** Count of idle, fresh, KYC-approved, unpaused female pilots - mirrors the Shakthi candidate filter. */
 export async function countShaktiPilotsNearby(input: {
   lat: number;
   lng: number;
@@ -32,7 +32,7 @@ export async function countShaktiPilotsNearby(input: {
     if (!p.online || p.status !== 'idle' || p.flaggedMocked) continue;
     if (now - p.updatedAt > NEARBY_FRESH_MS) continue;
     if (p.kycStatus && p.kycStatus !== 'approved') continue;
-    if (p.gender !== 'female' || !p.shaktiOptIn) continue;
+    if (p.gender !== 'female' || p.safetyPaused) continue;
     if (!p.vehicleType || !allowed.has(p.vehicleType)) continue;
     if (haversineM({ lat: input.lat, lng: input.lng }, { lat: p.lat, lng: p.lng }) > radiusM) continue;
     n += 1;

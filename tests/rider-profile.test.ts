@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, profileFill } from './helpers.js';
+import { beforeAll, afterAll } from 'vitest';
 import { ageFromDob, isStudentAge, DEFAULT_AGE_CONFIG } from '../src/modules/auth/age.js';
 
 setupTestApp();
+
+// This file exercises the onboarding gate itself, so logins must NOT get an auto-filled profile.
+beforeAll(() => { profileFill.on = false; });
+afterAll(() => { profileFill.on = true; });
 
 async function login(phone = '9876500001') {
   const r = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { phone, app: 'customer' } });
@@ -60,5 +65,45 @@ describe('rider profile', () => {
     const { accessToken } = await login('9876500003');
     const res = await patch(accessToken, { name: 'Ravi K', gender: 'male', dob: dobYearsAgo(30) });
     expect(res.json().data.isStudentEligible).toBe(false);
+  });
+});
+
+describe('onboarding gate', () => {
+  const book = (token: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/v1/rides',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { quoteId: 'quote-not-real', idempotencyKey: 'idem-key-0001', paymentMethod: 'cash' },
+    });
+  const me = (token: string) =>
+    app.inject({ method: 'GET', url: '/api/v1/rider/me', headers: { authorization: `Bearer ${token}` } });
+
+  it('a fresh OTP user is profileCompleted:false and cannot book until Basic Details are saved', async () => {
+    const r = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { phone: '9876500077', app: 'customer' } });
+    const v = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/otp/verify',
+      payload: { phone: '9876500077', app: 'customer', code: r.json().data.debugCode },
+    });
+    const data = v.json().data as { accessToken: string; isNewUser: boolean; profileCompleted: boolean };
+    expect(data).toMatchObject({ isNewUser: true, profileCompleted: false });
+    expect((await me(data.accessToken)).json().data.profileCompleted).toBe(false);
+
+    const blocked = await book(data.accessToken);
+    expect(blocked.statusCode).toBe(403);
+    expect(blocked.json().error.code).toBe('PROFILE_INCOMPLETE');
+
+    // A name alone is not enough.
+    await patch(data.accessToken, { name: 'Asha Rao' });
+    expect((await book(data.accessToken)).json().error.code).toBe('PROFILE_INCOMPLETE');
+
+    const saved = await patch(data.accessToken, { name: 'Asha Rao', gender: 'female', dob: dobYearsAgo(20) });
+    expect(saved.json().data.profileCompleted).toBe(true);
+    expect((await me(data.accessToken)).json().data.profileCompleted).toBe(true);
+
+    // Past the gate now: the (fake) quote is what gets rejected.
+    const after = await book(data.accessToken);
+    expect(after.json().error.code).toBe('QUOTE_INVALID');
   });
 });

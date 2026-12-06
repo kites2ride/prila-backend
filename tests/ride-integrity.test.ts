@@ -5,7 +5,7 @@ import { ingestPilotLocation, locationStore } from '../src/modules/dispatch/inde
 import { LedgerEntry, PilotWallet } from '../src/modules/ledger/model.js';
 import { Ride, RideQuote } from '../src/modules/rides/model.js';
 import { sweepStaleRides } from '../src/modules/rides/sweeper.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -46,7 +46,7 @@ async function onlinePilot(name: string, vehicleNumber: string) {
 }
 
 async function newRider() {
-  const r = await Rider.create({ phone: `97${String(10_000_000 + seq++).slice(1)}`, name: 'Sita Sender' });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: `97${String(10_000_000 + seq++).slice(1)}`, name: 'Sita Sender' });
   return { id: String(r._id), token: app.jwt.sign({ sub: String(r._id), typ: 'access' }) };
 }
 
@@ -165,10 +165,68 @@ describe('booking is atomic', () => {
     const fresh = await Ride.create(mk('searching', { searchExpiresAt: new Date(Date.now() + 60_000) }) as never);
 
     const out = await sweepStaleRides(undefined);
-    expect(out).toEqual({ noPilot: 1, cancelled: 1 });
+    expect(out).toEqual({ noPilot: 1, cancelled: 1, staleActive: 0 });
     expect((await Ride.findById(searching._id))?.status).toBe('no_pilot_found');
     expect((await Ride.findById(requested._id))?.status).toBe('cancelled_by_system');
     expect((await Ride.findById(fresh._id))?.status).toBe('searching'); // a live search is left alone
+  });
+});
+
+/* ───────────────────────── zombie rides after a pilot was assigned ───────────────────────── */
+
+describe('sweeper cleans up silent assigned / started rides', () => {
+  const ago = (min: number) => new Date(Date.now() - min * 60_000);
+  async function rideAt(status: 'pilot_assigned' | 'in_progress', pilotId: string, minutesAgo: number) {
+    const rider = await newRider();
+    const ride = await Ride.create({
+      status, riderId: rider.id, pilotId, serviceType: 'bike', quoteId: `q-${seq++}`, distanceM: 1, durationSec: 1,
+      cityId: (await City.findOne())!._id, startOtpHash: 'x',
+      pickup: { location: { type: 'Point', coordinates: [79.5941, 17.9689] } }, drop: { location: { type: 'Point', coordinates: [79.6, 17.97] } },
+    } as never);
+    await Ride.collection.updateOne({ _id: ride._id }, { $set: { updatedAt: ago(minutesAgo) } }); // bypass timestamps
+    return ride._id;
+  }
+
+  it('cancels a 65-minute-old pilot_assigned ride at no fee and frees the pilot; leaves a 2-hour in_progress ride alone', async () => {
+    const stalePilot = await onlinePilot('Gone', 'TS03AB2001');
+    const tripPilot = await onlinePilot('Long', 'TS03AB2002');
+    // Neither pilot is pinging: both live entries are old (the app is dead / GPS off).
+    for (const id of [stalePilot.id, tripPilot.id]) {
+      locationStore.upsert({ ...locationStore.get(id)!, updatedAt: Date.now() - 3 * 3_600_000 });
+    }
+    const zombie = await rideAt('pilot_assigned', stalePilot.id, 65);
+    const longTrip = await rideAt('in_progress', tripPilot.id, 120);
+
+    const out = await sweepStaleRides(app);
+    expect(out.staleActive).toBe(1);
+
+    const cancelled = await Ride.findById(zombie).lean();
+    expect(cancelled?.status).toBe('cancelled_by_system');
+    expect(cancelled?.cancelReasonCode).toBe('stale_pre_pickup');
+    expect(cancelled?.cancellationFeePaise ?? 0).toBe(0);
+    expect(cancelled?.timeline?.at(-1)?.actor).toBe('system');
+    expect((await Pilot.findById(stalePilot.id).lean())?.idle).toBe(true);
+    expect(locationStore.get(stalePilot.id)?.status).toBe('idle');
+
+    expect((await Ride.findById(longTrip).lean())?.status).toBe('in_progress');
+  });
+
+  it('cancels an in_progress ride only after 6 hours of silence', async () => {
+    const pilot = await onlinePilot('Ghost', 'TS03AB2003');
+    locationStore.upsert({ ...locationStore.get(pilot.id)!, updatedAt: Date.now() - 8 * 3_600_000 });
+    const old = await rideAt('in_progress', pilot.id, 7 * 60);
+    const out = await sweepStaleRides(app);
+    expect(out.staleActive).toBe(1);
+    const r = await Ride.findById(old).lean();
+    expect(r?.status).toBe('cancelled_by_system');
+    expect(r?.cancelReasonCode).toBe('stale_in_progress');
+  });
+
+  it('keeps a quiet ride whose pilot is still sending GPS', async () => {
+    const pilot = await onlinePilot('Alive', 'TS03AB2004'); // fresh live entry from going online
+    const id = await rideAt('pilot_assigned', pilot.id, 90);
+    expect((await sweepStaleRides(app)).staleActive).toBe(0);
+    expect((await Ride.findById(id).lean())?.status).toBe('pilot_assigned');
   });
 });
 

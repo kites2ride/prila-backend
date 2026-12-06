@@ -1,6 +1,6 @@
 import { Types } from 'mongoose';
 import { AppError } from '../../lib/errors.js';
-import { AdminAuditLog, City } from '../app/model.js';
+import { AdminAuditLog, City, Zone } from '../app/model.js';
 import { getConfigValue } from '../app/service.js';
 import { Pilot } from '../auth/model.js';
 import { ageFromDob } from '../auth/age.js';
@@ -59,6 +59,13 @@ export type OnboardingProfile = {
 export async function saveProfile(pilotId: string, body: OnboardingProfile) {
   const pilot = await Pilot.findById(pilotId).lean();
   if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
+  // Gender drives Prila Shakthi matching: once documents are submitted or approved only Admin can change it.
+  if (
+    (pilot.kycStatus === 'pending' || pilot.kycStatus === 'approved') &&
+    body.gender !== (pilot.declaredGender ?? pilot.gender)
+  ) {
+    throw new AppError('GENDER_LOCKED', 'Gender is locked after you submit your documents. Contact Prila support to change it.', 403);
+  }
   assertEditable(pilot.kycStatus);
 
   const city = await City.findOne({ slug: body.citySlug, enabled: true }).select('_id slug services').lean();
@@ -103,7 +110,11 @@ export async function saveProfile(pilotId: string, body: OnboardingProfile) {
 /** Enabled cities the pilot can pick at sign-up. */
 export async function openCities() {
   const rows = await City.find({ enabled: true }).sort({ name: 1 }).select('name slug services').lean();
-  return rows.map((c) => ({ slug: c.slug, name: c.name, services: c.services ?? [] }));
+  // A city with no enabled service zone can't serve anyone: don't offer it to new pilots.
+  const withZones = new Set(
+    (await Zone.distinct('cityId', { enabled: true, type: { $ne: 'blocked' } })).map(String),
+  );
+  return rows.filter((c) => withZones.has(String(c._id))).map((c) => ({ slug: c.slug, name: c.name, services: c.services ?? [] }));
 }
 
 /**
@@ -258,6 +269,15 @@ export async function status(pilotId: string) {
       referralCode: p.referredByCode ?? null,
       complete: profileDone,
     },
+    /** Prila Shakthi settings for the pilot app (card shown only when `eligible`). */
+    shakthi: {
+      eligible: kyc === 'approved' && p.gender === 'female',
+      onlyMode: p.shakthiOnlyMode === true,
+      allowDaytimeParcels: p.shakthiAllowDaytimeParcels === true,
+      safetyPaused: p.safetyPaused === true,
+    },
+    /** Gender cannot be edited once documents are submitted. */
+    genderLocked: kyc === 'pending' || kyc === 'approved',
     name: p.name ?? null,
     vehicleType: p.vehicleType ?? null,
     vehicleNumber: p.vehicleNumber ?? null,
@@ -379,18 +399,24 @@ export async function detail(pilotId: string) {
 }
 
 /**
- * Pilot.gender is read by the strict Shakti filter. Only Admin writes it (KYC review).
- * A verified female pilot is opted into Shakti by that same verification; anyone else is opted out.
+ * Pilot.gender is read by the Prila Shakthi filter. Only Admin writes it (KYC review).
+ * Verifying a pilot as female opts them in (Shakthi-Only Mode ON the first time; later edits keep their choice);
+ * anyone else is opted out.
  */
-function genderFields(gender: 'female' | 'male' | 'other') {
-  return { gender, shaktiOptIn: gender === 'female' };
+function genderFields(gender: 'female' | 'male' | 'other', previous?: string | null) {
+  const female = gender === 'female';
+  return {
+    gender,
+    shaktiOptIn: female,
+    ...(female ? (previous === 'female' ? {} : { shakthiOnlyMode: true }) : { shakthiOnlyMode: false, shakthiAllowDaytimeParcels: false }),
+  };
 }
 
 export async function setGender(actor: string, pilotId: string, gender: 'female' | 'male' | 'other') {
   assertObjectId(pilotId);
   const before = await Pilot.findById(pilotId).select('gender shaktiOptIn').lean();
   if (!before) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
-  await Pilot.updateOne({ _id: pilotId }, { $set: genderFields(gender) });
+  await Pilot.updateOne({ _id: pilotId }, { $set: genderFields(gender, before.gender) });
   await AdminAuditLog.create({
     actor,
     action: 'pilot.gender_verify',
@@ -410,6 +436,8 @@ export async function approve(actor: string, pilotId: string, gender?: 'female' 
   const defs = await requiredDocs(before.vehicleType ?? 'bike');
   const missing = defs.filter((d) => d.required && !(before.kycDocs ?? []).some((k) => k.docId === d.id)).map((d) => d.label);
   if (missing.length) throw new AppError('KYC_DOCS_MISSING', `Missing: ${missing.join(', ')}`, 400);
+  // Ops confirm gender from the ID before approving; if they did not touch it, the pilot's declared gender is stored.
+  const verifiedGender = gender ?? (before.gender === 'unspecified' || !before.gender ? before.declaredGender : undefined);
   const updated = await Pilot.findOneAndUpdate(
     { _id: pilotId, kycStatus: 'pending' },
     {
@@ -421,7 +449,7 @@ export async function approve(actor: string, pilotId: string, gender?: 'female' 
         kycRejectedDocs: [],
         kycDocs: (before.kycDocs ?? []).map((d) => ({ ...d, meta: metaObj(d.meta), rejectReason: undefined })),
         ...(selfie ? { photoKey: selfie.key } : {}),
-        ...(gender ? genderFields(gender) : {}),
+        ...(verifiedGender ? genderFields(verifiedGender, before.gender) : {}),
       },
     },
     { returnDocument: 'after' },

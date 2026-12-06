@@ -1,6 +1,7 @@
 import { Types } from 'mongoose';
 import { readCityPricing } from '../rides/pricing.js';
 import { priceTrip } from '../rides/fare.js';
+import { ensureDefaultFareRules } from '../rides/fareDefaults.js';
 import { AppError } from '../../lib/errors.js';
 import { configCache } from '../../lib/cache.js';
 import {
@@ -141,6 +142,11 @@ export async function listAudit(page: number, limit: number) {
 
 export async function listCities() {
   const cities = await City.find().sort({ name: 1 }).lean();
+  const zoneCounts = await Zone.aggregate<{ _id: unknown; n: number }>([
+    { $match: { enabled: true, type: { $ne: 'blocked' } } },
+    { $group: { _id: '$cityId', n: { $sum: 1 } } },
+  ]);
+  const activeZones = new Map(zoneCounts.map((z) => [String(z._id), z.n]));
   return cities.map((c) => {
     const coords = c.center?.coordinates ?? [0, 0];
     return {
@@ -151,6 +157,8 @@ export async function listCities() {
       timezone: c.timezone,
       center: { lng: coords[0] ?? 0, lat: coords[1] ?? 0 },
       services: c.services,
+      shakthiEnabled: c.shakthiEnabled !== false,
+      activeZoneCount: activeZones.get(String(c._id)) ?? 0,
       version: c.version ?? 1,
       pricing: readCityPricing(c.pricing),
     };
@@ -182,6 +190,7 @@ export async function upsertCity(actor: string, body: z.infer<typeof cityUpsertS
     timezone: body.timezone,
     center: { type: 'Point' as const, coordinates: [center.lng, center.lat] },
     services: body.services,
+    ...(body.shakthiEnabled !== undefined ? { shakthiEnabled: body.shakthiEnabled } : {}),
     ...(body.pricing ? { pricing: body.pricing } : {}),
   };
   const cityConflict = () => new AppError('VERSION_CONFLICT', 'Someone else changed this city. Reload and try again.', 409);
@@ -203,6 +212,8 @@ export async function upsertCity(actor: string, body: z.infer<typeof cityUpsertS
     throw e;
   }
   if (!doc) throw cityConflict();
+  // New city: give it starter fare rules for every service so estimates work before ops tune the rates.
+  if (!id) await ensureDefaultFareRules(doc._id);
   configCache.invalidatePrefix('bootstrap:');
   invalidateZoneCaches();
   await AdminAuditLog.create({
@@ -215,10 +226,73 @@ export async function upsertCity(actor: string, body: z.infer<typeof cityUpsertS
   return { id: String(doc._id), slug: doc.slug, center: { lat: center.lat, lng: center.lng } };
 }
 
+/**
+ * Delete a city and its zones/fare/commission rules, only if it never had rides or pilots (history stays intact).
+ * Otherwise 409: disable it instead.
+ */
+export async function deleteCity(actor: string, id: string) {
+  if (!Types.ObjectId.isValid(id)) throw new AppError('NOT_FOUND', 'City not found', 404);
+  const before = await City.findById(id).lean();
+  if (!before) throw new AppError('NOT_FOUND', 'City not found', 404);
+  const [rides, pilots] = await Promise.all([Ride.exists({ cityId: id }), Pilot.exists({ cityId: id })]);
+  if (rides || pilots) {
+    throw new AppError(
+      'CITY_HAS_HISTORY',
+      'This city has existing rides or pilots and cannot be deleted. Disable it instead.',
+      409,
+    );
+  }
+  const [zones, fares, commissions] = await Promise.all([
+    Zone.deleteMany({ cityId: id }),
+    FareRule.deleteMany({ cityId: id }),
+    CommissionRule.deleteMany({ cityId: id }),
+  ]);
+  await City.deleteOne({ _id: id });
+  configCache.invalidatePrefix('bootstrap:');
+  invalidateZoneCaches();
+  await AdminAuditLog.create({
+    actor,
+    action: 'city.delete',
+    key: 'city',
+    before,
+    after: null,
+    meta: { zones: zones.deletedCount, fareRules: fares.deletedCount, commissionRules: commissions.deletedCount },
+  });
+  return { deleted: true, id };
+}
+
+/** For one city's service zones: service zones of OTHER cities that overlap them (a pickup there resolves to the wrong city). */
+async function crossCityOverlaps(zones: Array<{ _id: unknown; cityId: unknown; enabled: boolean; type?: string | null; polygon?: unknown }>) {
+  const out = new Map<string, Array<{ cityId: string; cityName: string; zoneId: string; zoneName: string }>>();
+  const mine = zones.filter((z) => z.enabled && (z.type ?? 'service') === 'service' && z.polygon);
+  const cityNames = new Map<string, string>();
+  for (const z of mine) {
+    const query: Record<string, unknown> = {
+      cityId: { $ne: z.cityId },
+      enabled: true,
+      type: { $ne: 'blocked' },
+      polygon: { $geoIntersects: { $geometry: z.polygon } },
+    };
+    const others = await Zone.find(query).select('cityId name').lean();
+    if (!others.length) continue;
+    const missing = others.map((o) => String(o.cityId)).filter((id) => !cityNames.has(id));
+    if (missing.length) {
+      for (const c of await City.find({ _id: { $in: missing } }).select('name').lean()) cityNames.set(String(c._id), c.name);
+    }
+    out.set(
+      String(z._id),
+      others.map((o) => ({ cityId: String(o.cityId), cityName: cityNames.get(String(o.cityId)) ?? 'another city', zoneId: String(o._id), zoneName: o.name })),
+    );
+  }
+  return out;
+}
+
 export async function listZones(cityId?: string) {
   const filter = cityId ? { cityId } : {};
   const zones = await Zone.find(filter).sort({ name: 1 }).lean();
+  const overlaps = cityId ? await crossCityOverlaps(zones) : new Map();
   return zones.map((z) => ({
+    overlaps: overlaps.get(String(z._id)) ?? [],
     id: String(z._id),
     cityId: String(z.cityId),
     name: z.name,

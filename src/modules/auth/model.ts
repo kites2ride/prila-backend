@@ -34,6 +34,8 @@ const riderSchema = new Schema(
     dob: { type: Date, default: null },
     /** Set once a valid DOB is saved; only Admin can change it afterwards. */
     dobLocked: { type: Boolean, default: false },
+    /** Fixed 4-digit ride-start PIN (lazily created, see auth/ridePin.ts). Never the login OTP. */
+    ridePin: { type: String },
     studentVerified: { type: Boolean, default: false },
     /** Student ID verification (front + back photo). Only Admin review moves it to approved. */
     studentStatus: { type: String, enum: ['none', 'pending', 'approved', 'rejected'], default: 'none', index: true },
@@ -52,6 +54,11 @@ const riderSchema = new Schema(
     notificationPermission: { type: String, enum: ['granted', 'denied', 'unknown'], default: 'unknown' },
     devices: [deviceSchema],
     status: { type: String, enum: ['active', 'suspended', 'deleted'], default: 'active' },
+    /** Prila Shakthi: pilots cancelled a Shakthi ride because a man boarded. 2 strikes flag the account for ops review. */
+    shakthiMismatchStrikes: { type: Number, default: 0 },
+    shakthiFlagged: { type: Boolean, default: false },
+    /** Set by ops only: this rider can no longer request Shakthi rides. */
+    shakthiBlocked: { type: Boolean, default: false },
   },
   { timestamps: true },
 );
@@ -120,6 +127,13 @@ const pilotSchema = new Schema(
     online: { type: Boolean, default: false },
     idle: { type: Boolean, default: true },
     shaktiOptIn: { type: Boolean, default: false },
+    /** Prila Shakthi-Only Mode: only women riders (default ON once a female pilot is verified at KYC). */
+    shakthiOnlyMode: { type: Boolean, default: false },
+    /** While Shakthi-Only Mode is ON, still take parcels between 06:00 and 19:00 IST. */
+    shakthiAllowDaytimeParcels: { type: Boolean, default: false },
+    /** A rider reported a Shakthi identity mismatch: offline and cannot go online until ops review. */
+    safetyPaused: { type: Boolean, default: false },
+    safetyPausedAt: { type: Date },
     location: {
       type: { type: String, enum: ['Point'] },
       coordinates: { type: [Number] },
@@ -149,6 +163,9 @@ const otpChallengeSchema = new Schema(
     codeHash: { type: String, required: true },
     expiresAt: { type: Date, required: true, index: true },
     attempts: { type: Number, default: 0 },
+    /** OTP requests for this phone in the current hour window (throttle: re-requesting must not reset guesses forever). */
+    requestCount: { type: Number, default: 1 },
+    windowStartedAt: { type: Date, default: () => new Date() },
   },
   { timestamps: true },
 );

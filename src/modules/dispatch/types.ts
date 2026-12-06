@@ -18,7 +18,9 @@ export type PilotLiveState = {
   /** Set while the pilot is outside every service zone (shown to them in the app). */
   outsideAreaMessage?: string;
   gender?: string;
-  shaktiOptIn?: boolean;
+  shakthiOnlyMode?: boolean;
+  shakthiAllowDaytimeParcels?: boolean;
+  safetyPaused?: boolean;
   kycStatus?: string;
   online: boolean;
   flaggedMocked?: boolean;

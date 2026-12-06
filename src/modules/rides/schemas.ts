@@ -14,6 +14,8 @@ export const estimateSchema = z.object({
   drop: latLng,
   cityId: z.string().optional(),
   couponCode: z.string().optional(),
+  /** Prila Shakthi (women-only) request. `shakti` is the old app name for the same flag. */
+  shakthiRequested: z.boolean().optional(),
   shakti: z.boolean().optional(),
   paymentMethod: z.enum(['cash', 'upi']).default('cash'),
 });
@@ -32,6 +34,7 @@ export const PILOT_CANCEL_REASONS = [
   'rider_not_reachable',
   'personal_emergency',
   'sender_refused_payment', // parcel, pay at pickup: ends the request instead of re-searching
+  'MALE_PASSENGER_ON_SHAKTHI', // Shakthi ride only (women pilots): no penalty, counts a strike on the rider
   'other',
 ] as const;
 

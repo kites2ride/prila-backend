@@ -45,6 +45,11 @@ export async function adminRoutes(app: FastifyInstance) {
     return reply.send(ok(data));
   });
 
+  app.delete('/admin/cities/:id', async (req, reply) => {
+    const id = (req.params as { id: string }).id;
+    return reply.send(ok(await adminService.deleteCity(req.user.sub, id)));
+  });
+
   app.get('/admin/zones', async (req, reply) => {
     const cityId = (req.query as { cityId?: string }).cityId;
     const [items, enforcement] = await Promise.all([

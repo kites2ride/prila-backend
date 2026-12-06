@@ -356,13 +356,23 @@ export async function requestPayout(
   });
   if (pending) throw new AppError('PAYOUT_PENDING', 'You already have a pending payout', 409);
 
-  const payout = await PayoutRequest.create({
-    pilotId,
-    amountPaise,
-    method,
-    upiId,
-    status: 'requested',
-  });
+  let payout;
+  try {
+    payout = await PayoutRequest.create({
+      pilotId,
+      amountPaise,
+      method,
+      upiId,
+      status: 'requested',
+      isOpen: true,
+    });
+  } catch (e: unknown) {
+    // Parallel request: the partial unique index (one open payout per pilot) rejected the second one.
+    if (e && typeof e === 'object' && (e as { code?: number }).code === 11000) {
+      throw new AppError('PAYOUT_PENDING', 'You already have a pending payout', 409);
+    }
+    throw e;
+  }
   return serializePayout(payout);
 }
 
@@ -400,37 +410,49 @@ export async function processPayout(
   const payout = await PayoutRequest.findById(payoutId);
   if (!payout) throw new AppError('NOT_FOUND', 'Payout not found', 404);
 
+  // Every transition is one conditional update on the current status, so two admins (or a double click)
+  // can never both act on the same payout.
   if (action === 'approve') {
-    if (payout.status !== 'requested') throw new AppError('INVALID_STATE', 'Not requested', 409);
-    payout.status = 'approved';
-    payout.adminNote = adminNote;
-    payout.processedBy = actor;
-    await payout.save();
-    return serializePayout(payout);
+    const updated = await PayoutRequest.findOneAndUpdate(
+      { _id: payoutId, status: 'requested' },
+      { $set: { status: 'approved', adminNote, processedBy: actor } },
+      { returnDocument: 'after' },
+    );
+    if (!updated) throw new AppError('INVALID_STATE', 'Not requested', 409);
+    return serializePayout(updated);
   }
 
   if (action === 'reject') {
-    if (!['requested', 'approved'].includes(payout.status)) {
-      throw new AppError('INVALID_STATE', 'Cannot reject', 409);
-    }
-    payout.status = 'rejected';
-    payout.adminNote = adminNote;
-    payout.processedBy = actor;
-    payout.processedAt = new Date();
-    await payout.save();
-    return serializePayout(payout);
+    const updated = await PayoutRequest.findOneAndUpdate(
+      { _id: payoutId, status: { $in: ['requested', 'approved'] } },
+      { $set: { status: 'rejected', adminNote, processedBy: actor, processedAt: new Date(), isOpen: false } },
+      { returnDocument: 'after' },
+    );
+    if (!updated) throw new AppError('INVALID_STATE', 'Cannot reject', 409);
+    return serializePayout(updated);
   }
 
-  // pay — debit wallet
+  // pay — debit wallet atomically: the balance check and the decrement are ONE update, so parallel pays
+  // cannot overdraw. If the payout was already settled by a parallel call, the debit is given back.
   if (!['requested', 'approved'].includes(payout.status)) {
     throw new AppError('INVALID_STATE', 'Cannot pay', 409);
   }
-  const wallet = await ensureWallet(String(payout.pilotId));
-  if (payout.amountPaise > wallet.balancePaise) {
-    throw new AppError('INSUFFICIENT_BALANCE', 'Pilot balance too low', 400);
+  await ensureWallet(String(payout.pilotId));
+  const wallet = await PilotWallet.findOneAndUpdate(
+    { pilotId: payout.pilotId, balancePaise: { $gte: payout.amountPaise } },
+    { $inc: { balancePaise: -payout.amountPaise } },
+    { returnDocument: 'after' },
+  );
+  if (!wallet) throw new AppError('INSUFFICIENT_BALANCE', 'Pilot balance too low', 400);
+  const claimed = await PayoutRequest.findOneAndUpdate(
+    { _id: payoutId, status: { $in: ['requested', 'approved'] } },
+    { $set: { status: 'paid', adminNote, processedBy: actor, processedAt: new Date(), isOpen: false } },
+    { returnDocument: 'after' },
+  );
+  if (!claimed) {
+    await PilotWallet.updateOne({ pilotId: payout.pilotId }, { $inc: { balancePaise: payout.amountPaise } });
+    throw new AppError('INVALID_STATE', 'Cannot pay', 409);
   }
-  wallet.balancePaise -= payout.amountPaise;
-  await wallet.save();
   await appendLedger({
     type: 'payout',
     party: 'pilot',
@@ -441,15 +463,10 @@ export async function processPayout(
     balanceAfterPaise: wallet.balancePaise,
     note: 'Payout paid',
   });
-  payout.status = 'paid';
-  payout.adminNote = adminNote;
-  payout.processedBy = actor;
-  payout.processedAt = new Date();
-  await payout.save();
   void import('../push/notificationService.js').then((m) =>
     m.notifyEvent('PAYOUT_SETTLED', String(payout.pilotId), { amount: Math.round(payout.amountPaise / 100) }),
   );
-  return serializePayout(payout);
+  return serializePayout(claimed);
 }
 
 export async function settleDues(actor: string, pilotId: string, amountPaise: number, note?: string) {
@@ -547,6 +564,9 @@ export async function assertPilotCanGoOnline(pilotId: string) {
   if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
   if (pilot.status === 'suspended') {
     throw new AppError('ACCOUNT_SUSPENDED', pilot.suspendReason ?? 'Account suspended', 403);
+  }
+  if (pilot.safetyPaused) {
+    throw new AppError('SAFETY_PAUSED', 'Account paused pending safety verification. Contact support.', 403);
   }
   const cfg = await getQualityConfig();
   if (pilot.ratingCount && pilot.ratingCount >= 5 && pilot.ratingAvg != null) {
@@ -659,6 +679,11 @@ export async function suspendPilot(actor: string, pilotId: string, reason: strin
   );
   const { markPilotOffline } = await import('../dispatch/index.js');
   markPilotOffline(pilotId);
+  // Live sessions end now: no more token refreshes, and the access-token guard stops accepting this pilot.
+  const { revokeAllRefreshTokens } = await import('../auth/service.js');
+  await revokeAllRefreshTokens(pilotId);
+  const { forgetAccountStatus } = await import('../../plugins/auth.js');
+  forgetAccountStatus(pilotId);
   return { id: pilotId, status: 'suspended', reason, by: actor };
 }
 

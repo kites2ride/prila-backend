@@ -6,9 +6,10 @@ import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
 import { sendPush } from '../push/service.js';
 import { notifyEvent } from '../push/notificationService.js';
 import { SosAlert } from './model.js';
+import { Ride } from '../rides/model.js';
 
 const createSchema = z.object({
-  rideId: z.string().optional(),
+  rideId: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid ride id').optional(),
   lat: z.number().optional(),
   lng: z.number().optional(),
   note: z.string().max(500).optional(),
@@ -17,6 +18,10 @@ const createSchema = z.object({
 export async function sosRoutes(app: FastifyInstance) {
   app.post('/sos', { preHandler: authenticateRider }, async (req, reply) => {
     const body = createSchema.parse(req.body ?? {});
+    // An SOS may only point at the rider's own ride (it also pings the ops team).
+    if (body.rideId && !(await Ride.exists({ _id: body.rideId, riderId: req.user.sub }))) {
+      throw new AppError('NOT_FOUND', 'Ride not found', 404);
+    }
     const doc = await SosAlert.create({
       riderId: req.user.sub,
       rideId: body.rideId,

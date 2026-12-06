@@ -8,7 +8,7 @@ import { Ride } from '../src/modules/rides/model.js';
 import { pushRideOffer } from '../src/modules/push/devices.js';
 import { _setMessagingForTests } from '../src/modules/push/service.js';
 import { isQuietHours, notifyEvent, renderEvent, sendNudge } from '../src/modules/push/notificationService.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -45,7 +45,7 @@ function fakeFcm() {
 }
 
 async function riderWithDevice(token: string) {
-  const r = await Rider.create({ phone: phone(), name: 'Rider' });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: phone(), name: 'Rider' });
   await DeviceToken.create({ userId: r._id, role: 'customer', token, platform: 'android' });
   return { id: String(r._id), phone: r.phone };
 }

@@ -9,7 +9,7 @@ import { DeviceToken, NotificationCampaign, NotificationSendLog } from '../src/m
 import { audiencePreview, dispatchDueCampaigns } from '../src/modules/push/notificationService.js';
 import { _setMessagingForTests } from '../src/modules/push/service.js';
 import { Ride } from '../src/modules/rides/model.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -45,7 +45,7 @@ function fakeFcm() {
 const titleOf = (s: Sent) => (s.message.notification as { title: string }).title;
 
 async function riderWithDevice(token: string, extra: Record<string, unknown> = {}) {
-  const r = await Rider.create({ phone: phone(), name: 'Rider', ...extra });
+  const r = await Rider.create({ ...DONE_PROFILE, phone: phone(), name: 'Rider', ...extra });
   await DeviceToken.create({ userId: r._id, role: 'customer', token, platform: 'android' });
   return { id: String(r._id), phone: r.phone };
 }

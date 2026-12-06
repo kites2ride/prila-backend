@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { City } from '../src/modules/app/model.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
 import { Ride } from '../src/modules/rides/model.js';
-import { app, setupTestApp } from './helpers.js';
+import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
 setupTestApp();
 
@@ -16,7 +16,7 @@ async function setup(opts: { online: boolean; status: 'pilot_assigned' | 'in_pro
     name: 'Pilot', vehicleType: 'bike', vehicleNumber: `TS09AB${1000 + seq}`,
     kycStatus: 'approved', status: 'active', cityId: city._id, online: opts.online,
   });
-  const rider = await Rider.create({ phone: `92${String(10_000_000 + seq++).slice(1)}`, name: 'Rider' });
+  const rider = await Rider.create({ ...DONE_PROFILE, phone: `92${String(10_000_000 + seq++).slice(1)}`, name: 'Rider' });
   const ride = await Ride.create({
     status: opts.status, riderId: rider._id, pilotId: pilot._id, cityId: city._id,
     serviceType: 'bike', quoteId: `qlive${seq}`,

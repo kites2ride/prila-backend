@@ -27,6 +27,8 @@ export const cityUpsertSchema = z.object({
   /** Optimistic lock: the version the editor loaded. */
   expectedVersion: z.number().int().positive().optional(),
   services: z.array(z.enum(['bike', 'auto', 'parcel', 'logistics'])).default([]),
+  /** Prila Shakthi on/off for this city. Omitted = keep the current value. */
+  shakthiEnabled: z.boolean().optional(),
   /** Night / rush-hour times + overall price cap. Omitted = keep what the city has. */
   pricing: cityPricingSchema.optional(),
 });

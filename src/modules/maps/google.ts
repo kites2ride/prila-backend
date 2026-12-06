@@ -74,6 +74,16 @@ function headers(fieldMask: string): Record<string, string> {
   };
 }
 
+/** Bounding rectangle of a circle (for Places locationRestriction, which has no circle form). */
+function boundingBox(c: LatLng, radiusM: number) {
+  const dLat = radiusM / 111_320;
+  const dLng = radiusM / (111_320 * Math.max(0.01, Math.cos((c.lat * Math.PI) / 180)));
+  return {
+    low: { latitude: Math.max(-90, c.lat - dLat), longitude: Math.max(-180, c.lng - dLng) },
+    high: { latitude: Math.min(90, c.lat + dLat), longitude: Math.min(180, c.lng + dLng) },
+  };
+}
+
 export type Suggestion = { placeId: string; mainText: string; secondaryText: string; distanceM?: number };
 
 export async function autocomplete(input: {
@@ -101,7 +111,9 @@ export async function autocomplete(input: {
     includedRegionCodes: [input.regionCode.toLowerCase()],
     // origin makes Google return distanceMeters so we can sort nearest-first.
     origin: { latitude: input.bias.lat, longitude: input.bias.lng },
-    ...(input.restrict ? { locationRestriction: circle } : { locationBias: circle }),
+    // Places API (New): locationBias takes a circle, but locationRestriction accepts ONLY a rectangle
+    // (a circle there returns 400 INVALID_ARGUMENT). Use the circle's bounding box for the hard limit.
+    ...(input.restrict ? { locationRestriction: { rectangle: boundingBox(input.bias, input.biasRadiusM) } } : { locationBias: circle }),
   };
   const json = (await call(
     'autocomplete',
