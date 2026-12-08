@@ -73,27 +73,32 @@ export async function verifyOtp(
   input: { phone: string; app: 'customer' | 'pilot'; code: string },
 ) {
   const phone = normalizePhone(input.phone);
-  const challenge = await OtpChallenge.findOne({ phone, app: input.app }).sort({ createdAt: -1 });
-  if (!challenge || challenge.expiresAt.getTime() < Date.now()) {
-    throw new AppError('OTP_EXPIRED', 'OTP expired or not found', 400);
-  }
-  // Atomic attempt budget: every guess claims one attempt with a conditional $inc BEFORE the code is compared,
-  // so parallel requests cannot all read attempts=0 and slip past the limit.
-  const claimed = await OtpChallenge.findOneAndUpdate(
-    { _id: challenge._id, attempts: { $lt: OTP_MAX_ATTEMPTS } },
-    { $inc: { attempts: 1 } },
-    { returnDocument: 'after' },
-  );
-  if (!claimed) throw new AppError('OTP_LOCKED', 'Too many attempts', 429);
+  if (env().DEMO_OTP_ANY_CODE) {
+    // TEMPORARY demo mode: any code logs in. Skips the challenge entirely.
+    await OtpChallenge.deleteMany({ phone, app: input.app });
+  } else {
+    const challenge = await OtpChallenge.findOne({ phone, app: input.app }).sort({ createdAt: -1 });
+    if (!challenge || challenge.expiresAt.getTime() < Date.now()) {
+      throw new AppError('OTP_EXPIRED', 'OTP expired or not found', 400);
+    }
+    // Atomic attempt budget: every guess claims one attempt with a conditional $inc BEFORE the code is compared,
+    // so parallel requests cannot all read attempts=0 and slip past the limit.
+    const claimed = await OtpChallenge.findOneAndUpdate(
+      { _id: challenge._id, attempts: { $lt: OTP_MAX_ATTEMPTS } },
+      { $inc: { attempts: 1 } },
+      { returnDocument: 'after' },
+    );
+    if (!claimed) throw new AppError('OTP_LOCKED', 'Too many attempts', 429);
 
-  if (!safeEqual(claimed.codeHash, hashOtp(input.code))) {
-    throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
-  }
+    if (!safeEqual(claimed.codeHash, hashOtp(input.code))) {
+      throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
+    }
 
-  // Single use: only the request that actually deletes the challenge may log in.
-  const consumed = await OtpChallenge.deleteOne({ _id: challenge._id });
-  if (consumed.deletedCount !== 1) throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
-  await OtpChallenge.deleteMany({ phone, app: input.app });
+    // Single use: only the request that actually deletes the challenge may log in.
+    const consumed = await OtpChallenge.deleteOne({ _id: challenge._id });
+    if (consumed.deletedCount !== 1) throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
+    await OtpChallenge.deleteMany({ phone, app: input.app });
+  }
 
   if (input.app === 'customer') {
     let rider = await Rider.findOne({ phone });

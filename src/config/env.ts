@@ -56,6 +56,14 @@ const envSchema = z.object({
     .optional()
     .transform((v) => v === 'true' || v === '1'),
   /**
+   * TEMPORARY demo switch (SMS/DLT not set up yet): when on, verify-otp accepts ANY code for any phone number.
+   * OFF unless explicitly set to 'true'/'1'. Turn it off as soon as SMS is live.
+   */
+  DEMO_OTP_ANY_CODE: z
+    .string()
+    .optional()
+    .transform((v) => v === 'true' || v === '1'),
+  /**
    * Reverse proxies whose X-Forwarded-For header is believed: comma-separated IPs / CIDRs / keywords
    * (loopback, linklocal, uniquelocal). Anything else connecting directly cannot spoof its IP, which the
    * rate limiter relies on. Default covers a proxy on the same host or on a private (Docker/VPC) network.
