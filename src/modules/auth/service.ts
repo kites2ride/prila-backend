@@ -62,7 +62,10 @@ export async function requestOtp(
   await sendOtpSms(phone, code, app.log);
 
   const payload: { expiresInSec: number; debugCode?: string } = { expiresInSec: 300 };
-  if (env().ALLOW_OTP_DEBUG || env().DEMO_OTP_AUTOFILL) {
+  // TEMPORARY (until SMS/DLT is live): always return the OTP so the app autofills it, in every environment.
+  // Set to false to restore the env-controlled behaviour.
+  const DEMO_ALWAYS_RETURN_OTP = true;
+  if (DEMO_ALWAYS_RETURN_OTP || env().ALLOW_OTP_DEBUG || env().DEMO_OTP_AUTOFILL) {
     payload.debugCode = code;
   }
   return payload;
