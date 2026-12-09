@@ -226,7 +226,7 @@ export async function rideRoutes(app: FastifyInstance) {
 
   app.get('/admin/rides/:id', { preHandler: authenticateAdmin }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
-    const data = await rideService.getRide(id, { id: req.user.sub, role: 'admin' });
+    const data = await rideService.getRideForAdmin(id, req.user.sub);
     return reply.send(ok(data));
   });
 

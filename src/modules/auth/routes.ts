@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { adminGenderSchema, adminSetRiderGender, listRidersForAdmin, adminCorrectRiderDob, adminDobSchema, getRiderProfile, riderProfileSchema, updateRiderProfile } from './riderProfile.js';
 import { adminLoginSchema, otpRequestSchema, otpVerifySchema, refreshSchema } from './schemas.js';
 import { adminResetRideCode } from './ridePin.js';
+import { adminRiderRideHistory, riderRidesQuery } from './riderRideHistory.js';
 import * as authService from './service.js';
 
 const adminRidersQuery = z.object({
@@ -50,6 +51,12 @@ export async function authRoutes(app: FastifyInstance) {
   app.get('/admin/riders', { preHandler: authenticateAdmin }, async (req, reply) => {
     const q = adminRidersQuery.parse(req.query);
     return reply.send(ok(await listRidersForAdmin(q.search, q.page, q.limit)));
+  });
+
+  /** Customers page: one rider's ride history (newest first) with all-time totals. */
+  app.get('/admin/customers/:id/rides', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    return reply.send(ok(await adminRiderRideHistory(id, riderRidesQuery.parse(req.query))));
   });
 
   /** Ops override: a new fixed ride PIN for a rider (support only). Audited. An active ride keeps its own code. */

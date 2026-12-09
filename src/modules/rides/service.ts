@@ -1022,6 +1022,28 @@ export async function rate(
   return serializeRide(ride);
 }
 
+/** Admin ride detail: the normal ride plus readable rider / pilot (ids stay for compatibility). */
+export async function getRideForAdmin(rideId: string, adminId: string) {
+  const base = await getRide(rideId, { id: adminId, role: 'admin' });
+  const [rider, pilot] = await Promise.all([
+    Rider.findById(base.riderId).select('name phone').lean(),
+    base.pilotId ? Pilot.findById(base.pilotId).select('name phone vehicleType vehicleNumber').lean() : null,
+  ]);
+  return {
+    ...base,
+    rider: { id: base.riderId, name: rider?.name ?? null, phone: rider?.phone ?? null },
+    pilot: base.pilotId
+      ? {
+          id: base.pilotId,
+          name: pilot?.name ?? null,
+          phone: pilot?.phone ?? null,
+          vehicleType: pilot?.vehicleType ?? null,
+          vehicleNumber: pilot?.vehicleNumber ?? null,
+        }
+      : null,
+  };
+}
+
 export async function getRide(rideId: string, viewer: { id: string; role: string }) {
   const ride = await Ride.findById(rideId);
   if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);

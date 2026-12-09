@@ -4,6 +4,7 @@ import { AppError } from '../../lib/errors.js';
 import { ConfigSingleton } from '../app/model.js';
 import { Pilot } from '../auth/model.js';
 import { Ride } from '../rides/model.js';
+import { pilotRideCounts } from './pilotRideHistory.js';
 import { istDayBounds } from '../admin/ist.js';
 import { resolveCommission } from './commission.js';
 import { IncentiveRule, LedgerEntry, PilotWallet, PayoutRequest, SettlementClaim } from './model.js';
@@ -635,6 +636,7 @@ export async function listPilots(status: string | undefined, page: number, limit
   const ids = items.map((p) => p._id);
   const wallets = await PilotWallet.find({ pilotId: { $in: ids } }).lean();
   const walletByPilot = new Map(wallets.map((w) => [String(w.pilotId), w]));
+  const rideCounts = await pilotRideCounts(ids);
   return {
     items: items.map((p) => {
       const w = walletByPilot.get(String(p._id));
@@ -653,6 +655,7 @@ export async function listPilots(status: string | undefined, page: number, limit
         ratingAvg: p.ratingAvg,
         ratingCount: p.ratingCount ?? 0,
         duesPaise: w?.duesPaise ?? 0,
+        rideCount: rideCounts.get(String(p._id)) ?? 0,
         balancePaise: w?.balancePaise ?? 0,
         lifetimeTrips: w?.lifetimeTrips ?? 0,
         createdAt: (p as { createdAt?: Date }).createdAt,

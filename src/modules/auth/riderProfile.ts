@@ -3,6 +3,7 @@ import { AppError } from '../../lib/errors.js';
 import { getAgeConfig } from '../app/service.js';
 import { AdminAuditLog } from '../app/model.js';
 import { Rider } from './model.js';
+import { rideCountsByRider } from './riderRideHistory.js';
 import { ageFromDob, isRiderEligibleForStudentCoupon, type AgeConfig } from './age.js';
 
 /** `YYYY-MM-DD` - a real calendar date. Never an age; age is computed server-side only. */
@@ -196,8 +197,9 @@ export async function listRidersForAdmin(search: string | undefined, page: numbe
       .lean(),
     Rider.countDocuments(filter as never),
   ]);
+  const counts = await rideCountsByRider(rows.map((r) => r._id));
   return {
-    items: rows.map((r) => ({ ...publicRiderProfile(r, cfg), phone: r.phone, status: r.status })),
+    items: rows.map((r) => ({ ...publicRiderProfile(r, cfg), phone: r.phone, status: r.status, rideCount: counts.get(String(r._id)) ?? 0 })),
     page,
     limit,
     total,

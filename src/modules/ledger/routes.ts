@@ -9,6 +9,7 @@ import {
   payoutRequestSchema,
   suspendSchema,
 } from './schemas.js';
+import { adminPilotRideHistory, pilotRidesQuery } from './pilotRideHistory.js';
 import * as ledger from './service.js';
 
 export async function ledgerRoutes(app: FastifyInstance) {
@@ -81,6 +82,12 @@ export async function ledgerRoutes(app: FastifyInstance) {
     const id = (req.params as { id: string }).id;
     const data = await ledger.getWallet(id);
     return reply.send(ok(data));
+  });
+
+  /** Pilots page: one pilot's trips (newest first) with all-time fare / earnings / fee totals. */
+  app.get('/admin/pilots/:id/rides', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const id = (req.params as { id: string }).id;
+    return reply.send(ok(await adminPilotRideHistory(id, pilotRidesQuery.parse(req.query))));
   });
 
   app.post('/admin/pilots/:id/dues/settle', { preHandler: authenticateAdmin }, async (req, reply) => {
