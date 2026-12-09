@@ -52,6 +52,9 @@ const TRAFFIC_REASON_MIN_SEC = 180;
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
+/** Customer-facing amounts are whole rupees (no stray paise like Rs 35.41): nearest 100 paise. */
+export const roundToRupeePaise = (paise: number) => Math.round(paise / 100) * 100;
+
 /**
  * Pure price maths shared by the rider estimate and the admin preview.
  * Order: trip parts -> x night x rush hour x demand -> cap (maxMultiplier x normal fare).
@@ -84,7 +87,7 @@ export function priceTrip(
 
   const raw = Math.round(withTrafficPaise * night * rush * demand);
   const ceiling = Math.round(normalPaise * Math.max(1, p.maxMultiplier));
-  const fare = Math.min(raw, ceiling);
+  const fare = roundToRupeePaise(Math.min(raw, ceiling));
   const trafficExtraSec = Math.max(0, p.durationSec - normalDurationSec);
 
   const reasons: PriceReason[] = [];
@@ -156,7 +159,7 @@ export async function calculateFare(input: FareInput) {
 
   const beforeMin = priced.farePaise;
   // Minimum fare, then the coupon on the final (already surged) fare, then the platform fee.
-  const subtotal = Math.max(beforeMin, rule.minimumFarePaise);
+  const subtotal = roundToRupeePaise(Math.max(beforeMin, rule.minimumFarePaise));
 
   let discountPaise = 0;
   let couponCode: string | undefined;
@@ -174,7 +177,7 @@ export async function calculateFare(input: FareInput) {
   }
 
   const afterDiscount = Math.max(0, subtotal - discountPaise);
-  const total = afterDiscount + rule.platformFeePaise;
+  const total = roundToRupeePaise(afterDiscount + rule.platformFeePaise);
 
   return {
     baseFarePaise: rule.baseFarePaise,
@@ -259,7 +262,7 @@ async function applyCoupon(input: {
       ? Math.round((input.farePaise * rule.discountValue) / 10_000)
       : rule.discountValue;
   if (rule.maxDiscountPaise != null) discount = Math.min(discount, rule.maxDiscountPaise);
-  discount = Math.min(discount, input.farePaise);
+  discount = Math.min(roundToRupeePaise(discount), input.farePaise);
 
   return { code: rule.code, discountPaise: discount };
 }
