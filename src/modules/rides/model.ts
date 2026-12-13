@@ -96,6 +96,15 @@ const rideSchema = new Schema(
     fareTotalPaise: { type: Number, default: 0 },
     /** Rider's fare boost (paise), included in fareTotalPaise. Goes 100% to the pilot. */
     boostPaise: { type: Number, default: 0 },
+    /**
+     * Admin coupon snapshot (set at booking). Pilot pay is computed on originalFarePaise: Prila absorbs
+     * discountPaise (ledger/service.ts). fareTotalPaise = what the rider pays (final + any boost).
+     */
+    couponId: { type: Schema.Types.ObjectId, ref: 'Coupon' },
+    couponCode: { type: String },
+    originalFarePaise: { type: Number },
+    discountPaise: { type: Number, default: 0 },
+    finalFarePaise: { type: Number },
     platformRevenuePaise: { type: Number, default: 0 },
     pilotNetPaise: { type: Number },
     commissionPaise: { type: Number },

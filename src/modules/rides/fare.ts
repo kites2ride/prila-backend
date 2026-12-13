@@ -2,7 +2,7 @@ import { Types } from 'mongoose';
 import { City, FareRule } from '../app/model.js';
 import { readCityPricing, timeCharges } from './pricing.js';
 import { AppError } from '../../lib/errors.js';
-import { CouponRedemption, CouponRule } from '../coupons/model.js';
+import { LegacyCouponRedemption, CouponRule } from '../coupons/model.js';
 import { Rider } from '../auth/model.js';
 import { isRiderEligibleForStudentCoupon } from '../auth/age.js';
 import { getCustomerOfferConfig } from '../app/service.js';
@@ -221,7 +221,7 @@ async function applyCoupon(input: {
     throw new AppError('COUPON_INVALID', 'Fare below coupon minimum', 400);
   }
 
-  const uses = await CouponRedemption.countDocuments({
+  const uses = await LegacyCouponRedemption.countDocuments({
     couponCode: rule.code,
     riderId: input.riderId,
   });

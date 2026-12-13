@@ -9,8 +9,15 @@ import { Pilot, Rider } from '../auth/model.js';
 import { isCustomerProfileComplete } from '../auth/riderProfile.js';
 import { generateRideCode, getOrCreateUserRidePin } from '../auth/ridePin.js';
 import { getCustomerOfferConfig } from '../app/service.js';
-import { CouponRule } from '../coupons/model.js';
-import { CouponRedemption } from '../coupons/model.js';
+import { CouponRule, LegacyCouponRedemption } from '../coupons/model.js';
+import {
+  evaluateCoupon,
+  reacquireCouponForRide,
+  redeemCouponForRide,
+  releaseCouponForRide,
+  reserveCoupon,
+  type CouponEvaluation,
+} from '../coupons/service.js';
 import { calculateFare } from './fare.js';
 import { reverse as reverseGeocode, routeForEstimate } from '../maps/service.js';
 import { isRealPlaceName } from '../places/service.js';
@@ -112,8 +119,12 @@ async function transition(
     { returnDocument: 'after' },
   );
   if (!updated) throw new AppError('RIDE_STATE_INVALID', 'Concurrent update — retry', 409);
+  // The ride will not happen: give the coupon use back (idempotent).
+  if (COUPON_RELEASE_STATUSES.includes(next)) await releaseCouponForRide(rideId).catch(() => undefined);
   return updated;
 }
+
+const COUPON_RELEASE_STATUSES: RideStatus[] = ['no_pilot_found', 'cancelled_by_system', 'cancelled_by_pilot', 'cancelled_by_rider'];
 
 type TripPoint = { lat: number; lng: number; name?: string; address?: string };
 
@@ -265,7 +276,7 @@ export async function estimate(riderId: string, body: {
 export async function book(
   app: FastifyInstance,
   riderId: string,
-  body: { quoteId: string; idempotencyKey: string; paymentMethod: 'cash' | 'upi'; payAt?: 'pickup' | 'drop' },
+  body: { quoteId: string; idempotencyKey: string; paymentMethod: 'cash' | 'upi'; payAt?: 'pickup' | 'drop'; couponCode?: string },
 ) {
   const existing = await Ride.findOne({ riderId, idempotencyKey: body.idempotencyKey });
   if (existing) return serializeRide(existing, { includeOtp: true });
@@ -312,6 +323,23 @@ export async function book(
     const rule = await CouponRule.findOne({ code: quote.couponCode }).select('kind').lean();
     if (rule?.kind === 'student_first') throw new AppError('QUOTE_INVALID', 'Student offers are paused. Get a new fare estimate.', 400);
   }
+  // Admin coupon: validated here (nothing is changed yet), reserved after the quote is claimed.
+  let couponPlan: CouponEvaluation | null = null;
+  if (body.couponCode?.trim()) {
+    // A discount is already in this quote (student / legacy offer): never stack two discounts.
+    if (quote.couponCode || (quote.fare?.discountPaise ?? 0) > 0) {
+      throw new AppError('COUPON_STACKING_NOT_ALLOWED', 'A discount is already applied to this ride.', 400);
+    }
+    couponPlan = await evaluateCoupon({
+      code: body.couponCode,
+      riderId,
+      cityId: String(quote.cityId),
+      serviceType: quote.serviceType,
+      farePaise: quote.fare?.totalPaise ?? 0,
+      paymentMethod: body.paymentMethod,
+      shakthiRequested: quote.shakthiRequested === true,
+    });
+  }
   let otp: string;
   if (offers.differentRideOtpPerRide) {
     otp = generateRideCode();
@@ -339,9 +367,28 @@ export async function book(
   }
   const releaseQuote = () => RideQuote.updateOne({ quoteId: body.quoteId }, { $unset: { usedAt: 1 } }).catch(() => undefined);
 
+  const rideId = new Types.ObjectId();
+  if (couponPlan) {
+    try {
+      await reserveCoupon(couponPlan, { riderId, rideId });
+    } catch (err) {
+      await releaseQuote();
+      throw err;
+    }
+  }
+  const baseFare = quote.fare as unknown as { toObject?: () => Record<string, unknown> } | undefined;
+  const fareSnapshot = couponPlan
+    ? {
+        ...(baseFare?.toObject?.() ?? (baseFare as Record<string, unknown> | undefined) ?? {}),
+        discountPaise: couponPlan.discountPaise,
+        couponCode: couponPlan.coupon.code,
+        totalPaise: couponPlan.finalFarePaise,
+      }
+    : quote.fare;
   let ride;
   try {
   ride = await Ride.create({
+    _id: rideId,
     status: 'requested',
     riderId: new Types.ObjectId(riderId),
     cityId: quote.cityId,
@@ -353,8 +400,17 @@ export async function book(
     durationSec: quote.durationSec ?? 0,
     routePolyline: quote.routePolyline ?? null,
     routeSource: quote.routeSource ?? 'haversine',
-    fare: quote.fare,
-    fareTotalPaise: quote.fare?.totalPaise ?? 0,
+    fare: fareSnapshot,
+    fareTotalPaise: couponPlan ? couponPlan.finalFarePaise : (quote.fare?.totalPaise ?? 0),
+    ...(couponPlan
+      ? {
+          couponId: couponPlan.coupon._id,
+          couponCode: couponPlan.coupon.code,
+          originalFarePaise: couponPlan.originalFarePaise,
+          discountPaise: couponPlan.discountPaise,
+          finalFarePaise: couponPlan.finalFarePaise,
+        }
+      : {}),
     platformRevenuePaise: quote.fare?.platformFeePaise ?? 0,
     paymentMethod: body.paymentMethod,
     // Parcels: sender pays at pickup (default) or receiver pays at drop.
@@ -377,6 +433,7 @@ export async function book(
   } as never);
   } catch (err) {
     await releaseQuote();
+    await releaseCouponForRide(rideId).catch(() => undefined);
     // Same idempotency key raced us to the insert: hand back that ride instead of an error.
     if (isDuplicateKey(err)) {
       const sameTap = await Ride.findOne({ riderId, idempotencyKey: body.idempotencyKey });
@@ -389,7 +446,7 @@ export async function book(
   // rider with ACTIVE_RIDE_EXISTS): cancel it, give the quote and coupon back, then report the error.
   try {
     if (quote.fare?.couponCode && quote.fare.discountPaise) {
-      await CouponRedemption.create({
+      await LegacyCouponRedemption.create({
         couponCode: quote.fare.couponCode,
         riderId,
         rideId: ride._id,
@@ -413,6 +470,21 @@ export async function book(
   return serializeRide(fresh!, { includeOtp: true });
 }
 
+/** Removes the coupon discount from a ride that is still being searched (the coupon could not be re-reserved). */
+async function stripRideDiscount(rideId: string) {
+  const r = await Ride.findById(rideId).select('discountPaise');
+  const d = r?.discountPaise ?? 0;
+  if (!r || d <= 0) return;
+  await Ride.updateOne(
+    { _id: rideId, discountPaise: d },
+    {
+      $inc: { fareTotalPaise: d, 'fare.totalPaise': d },
+      $set: { discountPaise: 0, 'fare.discountPaise': 0, finalFarePaise: null },
+      $unset: { couponId: 1, couponCode: 1, 'fare.couponCode': 1 },
+    },
+  );
+}
+
 function isDuplicateKey(err: unknown): boolean {
   return !!err && typeof err === 'object' && (err as { code?: number }).code === 11000;
 }
@@ -429,7 +501,8 @@ async function abandonBooking(app: FastifyInstance, rideId: Types.ObjectId, quot
   );
   if (!cancelled) return; // a pilot already took it: the ride is legitimate, leave everything as is
   await RideQuote.updateOne({ quoteId }, { $unset: { usedAt: 1 } });
-  await CouponRedemption.deleteMany({ rideId });
+  await LegacyCouponRedemption.deleteMany({ rideId });
+  await releaseCouponForRide(rideId).catch(() => undefined);
   await releaseOfferOnCancel(app, String(rideId));
 }
 
@@ -475,6 +548,12 @@ export async function boostRide(app: FastifyInstance, riderId: string, rideId: s
   );
   if (!updated) throw new AppError('RIDE_STATE_INVALID', 'The ride just changed, please try again', 409);
 
+  if (reopened && (ride.discountPaise ?? 0) > 0) {
+    // The coupon use was given back at "no pilot found". Take it again; if that is no longer possible
+    // (exhausted / paused / expired) the ride goes back to the full price instead of an unfunded discount.
+    const kept = await reacquireCouponForRide(rideId).catch(() => false);
+    if (!kept) await stripRideDiscount(rideId);
+  }
   if (reopened) {
     const matching = await getMatchingConfig();
     const searchSec = cfg.enabled ? cfg.maxSearchSec : matching.maxSearchTimeSec;
@@ -828,6 +907,7 @@ async function finishCompletion(rideId: string, pilotId: string) {
       if (!(e instanceof AppError) || e.code !== 'RIDE_STATE_INVALID') throw e; // someone else just did it
     });
   }
+  await redeemCouponForRide(rideId).catch(() => undefined); // the coupon use is final once the trip is done
   const { settleRideCompletion } = await import('../ledger/service.js');
   await settleRideCompletion(rideId);
   // Free the pilot only if they have no other live ride.
@@ -1226,6 +1306,11 @@ export function serializeRide(
     routePolyline: o.routePolyline ?? null,
     fare: o.fare,
     fareTotalPaise: o.fareTotalPaise,
+    /** Coupon snapshot; originalFarePaise is the pre-discount fare (pilot pay base). */
+    couponCode: o.couponCode ?? null,
+    originalFarePaise: o.originalFarePaise ?? null,
+    discountPaise: o.discountPaise ?? 0,
+    finalFarePaise: o.finalFarePaise ?? null,
     /** What the rider added to attract a pilot; already inside fareTotalPaise. */
     boostPaise: o.boostPaise ?? 0,
     pilotNetPaise: o.pilotNetPaise,

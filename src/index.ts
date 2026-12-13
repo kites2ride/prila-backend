@@ -7,6 +7,7 @@ import { startRideSweeper } from './modules/rides/sweeper.js';
 import { startNudgeCron } from './modules/nudges/service.js';
 import { startCampaignScheduler } from './modules/push/scheduler.js';
 import { seedServiceConfigs } from './modules/services/service.js';
+import { ensureDefaultCoupons } from './modules/coupons/service.js';
 
 async function main() {
   const e = loadEnv();
@@ -14,6 +15,7 @@ async function main() {
   await seedServiceConfigs();
   const app = await buildApp();
   await app.ready();
+  await ensureDefaultCoupons(app.log);
   attachSocket(app);
   await startDispatch(app);
   startRideSweeper(app);

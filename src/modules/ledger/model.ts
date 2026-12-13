@@ -16,6 +16,7 @@ const ledgerEntrySchema = new Schema(
         'dues_settlement',
         'adjustment',
         'cancellation_fee',
+        'coupon_subsidy',
       ],
       required: true,
       index: true,

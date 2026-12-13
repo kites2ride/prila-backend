@@ -46,6 +46,11 @@ async function appendLedger(input: {
   }
 }
 
+/** Coupon / offer discount Prila absorbed on this ride (paise). The rider paid this much less; the pilot did not. */
+export function discountOf(ride: { discountPaise?: number | null; fare?: { discountPaise?: number | null } | null }): number {
+  return Math.max(0, ride.discountPaise ?? ride.fare?.discountPaise ?? 0);
+}
+
 /**
  * What the pilot will earn from a ride, BEFORE it is done: fare minus commission and platform fee, using the
  * same maths as settlement (the rider's fare boost is outside the commission base). Shown on the offer card.
@@ -55,9 +60,11 @@ export async function estimatePilotNetPaise(ride: {
   serviceType?: string | null;
   fareTotalPaise?: number | null;
   boostPaise?: number | null;
-  fare?: { totalPaise?: number | null; platformFeePaise?: number | null } | null;
+  discountPaise?: number | null;
+  fare?: { totalPaise?: number | null; platformFeePaise?: number | null; discountPaise?: number | null } | null;
 }): Promise<number> {
-  const gross = ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0;
+  // Pilot pay is on the PRE-discount fare: Prila absorbs any coupon discount.
+  const gross = (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) + discountOf(ride);
   const boost = Math.min(ride.boostPaise ?? 0, gross);
   const commission = await resolveCommission({
     cityId: String(ride.cityId),
@@ -82,7 +89,7 @@ export async function settleRideCompletion(rideId: string) {
   if (!ride?.pilotId) return null;
   const key = `settle:${rideId}`;
   const summary = () => ({
-    grossPaise: ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0,
+    grossPaise: (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) + discountOf(ride),
     netPaise: ride.pilotNetPaise ?? 0,
     commissionPaise: ride.commissionPaise ?? 0,
   });
@@ -101,7 +108,10 @@ export async function settleRideCompletion(rideId: string) {
     if (!took) return summary(); // another call is settling right now
   }
 
-  const grossPaise = ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0;
+  // What the rider paid + what Prila absorbed (coupon). Pilot pay and commission use this PRE-discount fare.
+  const discountPaise = discountOf(ride);
+  const riderPaidPaise = ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0;
+  const grossPaise = riderPaidPaise + discountPaise;
   const cityId = String(ride.cityId);
   // A rider's fare boost goes to the pilot in full: commission is taken on the fare WITHOUT it.
   const boostPaise = Math.min(ride.boostPaise ?? 0, grossPaise);
@@ -115,6 +125,10 @@ export async function settleRideCompletion(rideId: string) {
   const netPaise = Math.max(0, grossPaise - totalPlatform);
 
   await ensureWallet(String(ride.pilotId));
+  // Cash: the pilot holds what the rider paid (gross - discount) and is owed `netPaise`, so the dues are
+  // totalPlatform - discount. If the discount is bigger than Prila's cut, Prila owes the pilot the difference:
+  // it is credited to the withdrawable balance instead of going negative on dues.
+  const cashDuesPaise = totalPlatform - discountPaise;
   const inc: Record<string, number> = {
     lifetimeGrossPaise: grossPaise,
     lifetimeNetPaise: netPaise,
@@ -124,7 +138,10 @@ export async function settleRideCompletion(rideId: string) {
   if (ride.paymentMethod === 'cash') {
     // Pilot holds cash; owes platform cut. If the cash was NOT collected (e.g. parcel
     // receiver refused), the pilot holds nothing, so no dues — ops follow up with the sender.
-    if (ride.paymentStatus === 'paid') inc.duesPaise = totalPlatform;
+    if (ride.paymentStatus === 'paid') {
+      if (cashDuesPaise >= 0) inc.duesPaise = cashDuesPaise;
+      else inc.balancePaise = -cashDuesPaise;
+    }
   } else {
     // Online: net lands in withdrawable balance
     inc.balancePaise = netPaise;
@@ -144,8 +161,21 @@ export async function settleRideCompletion(rideId: string) {
     riderId: String(ride.riderId),
     rideId,
     idempotencyKey: `${key}:gross`,
-    meta: { paymentMethod: ride.paymentMethod },
+    meta: { paymentMethod: ride.paymentMethod, ...(discountPaise > 0 ? { riderPaidPaise, discountPaise } : {}) },
   });
+  if (discountPaise > 0) {
+    await appendLedger({
+      type: 'coupon_subsidy',
+      party: 'platform',
+      amountPaise: -discountPaise,
+      pilotId: String(ride.pilotId),
+      riderId: String(ride.riderId),
+      rideId,
+      idempotencyKey: `${key}:coupon`,
+      meta: { couponCode: ride.couponCode ?? ride.fare?.couponCode ?? null },
+      note: 'Discount absorbed by Prila; pilot paid on the pre-discount fare',
+    });
+  }
   await appendLedger({
     type: 'platform_commission',
     party: 'platform',
@@ -173,7 +203,8 @@ export async function settleRideCompletion(rideId: string) {
     { _id: rideId, pilotNetPaise: null },
     {
       $set: {
-        platformRevenuePaise: (ride.platformRevenuePaise ?? 0) + totalPlatform,
+        // Prila's real revenue on a coupon ride is its cut minus the discount it absorbed.
+        platformRevenuePaise: (ride.platformRevenuePaise ?? 0) + totalPlatform - discountPaise,
         pilotNetPaise: netPaise,
         commissionPaise: totalPlatform,
         commissionMode: commission.mode,

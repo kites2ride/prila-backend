@@ -154,7 +154,10 @@ export function setupTestApp() {
         const { Zone } = await import('../src/modules/app/model.js');
         const { OutOfAreaDemand } = await import('../src/modules/zones/model.js');
         const { Landmark } = await import('../src/modules/places/model.js');
+        const { Coupon, CouponRedemption } = await import('../src/modules/coupons/model.js');
         await Promise.all([
+          Coupon.deleteMany({}),
+          CouponRedemption.deleteMany({}),
           Zone.deleteMany({}),
           OutOfAreaDemand.deleteMany({}),
           Landmark.deleteMany({}),

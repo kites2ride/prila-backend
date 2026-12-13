@@ -1,3 +1,4 @@
+import { releaseCouponForRide } from '../coupons/service.js';
 import type { FastifyInstance } from 'fastify';
 import { Types } from 'mongoose';
 import { blockedPilotIds } from '../rides/cancelPolicy.js';
@@ -245,7 +246,7 @@ async function markNoPilot(rideId: string) {
   const current = await Ride.findById(rideId);
   if (!current || current.status !== 'searching') return;
   assertTransition('searching', 'no_pilot_found');
-  await Ride.findOneAndUpdate(
+  const moved = await Ride.findOneAndUpdate(
     { _id: rideId, status: 'searching' },
     {
       $set: { status: 'no_pilot_found' },
@@ -259,6 +260,8 @@ async function markNoPilot(rideId: string) {
       },
     },
   );
+  if (!moved) return;
+  await releaseCouponForRide(rideId).catch(() => undefined);
   void notifyEvent('NO_PILOT_FOUND', String(current.riderId), { rideId });
 }
 

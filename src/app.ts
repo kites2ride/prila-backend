@@ -24,6 +24,7 @@ import { nudgeRoutes } from './modules/nudges/routes.js';
 import { mapsRoutes } from './modules/maps/routes.js';
 import { zoneRoutes } from './modules/zones/routes.js';
 import { placesRoutes } from './modules/places/routes.js';
+import { couponRoutes } from './modules/coupons/routes.js';
 import { kycRoutes } from './modules/kyc/routes.js';
 import { serviceConfigRoutes } from './modules/services/routes.js';
 import { initFcm } from './modules/push/service.js';
@@ -132,6 +133,7 @@ export async function buildApp(opts?: { logger?: boolean }) {
       await api.register(zoneRoutes);
       await api.register(placesRoutes);
       await api.register(kycRoutes);
+      await api.register(couponRoutes);
       await api.register(serviceConfigRoutes);
     },
     { prefix: '/api/v1' },

@@ -139,6 +139,8 @@ export const appConfigCustomerValueSchema = z.object({
   studentPerkSlides: studentPerkSlidesSchema.default(DEFAULT_STUDENT_PERK_SLIDES),
   /** false = one fixed 4-digit ride PIN per rider; true = fresh random OTP per booking. Ride start only, never login. */
   differentRideOtpPerRide: z.boolean().default(false),
+  /** Master switch for admin-managed coupons (Growth -> Coupons). Off until ops turns it on. */
+  couponsEnabled: z.boolean().default(false),
   home: z
     .object({
       tilesOrder: z

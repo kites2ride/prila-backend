@@ -56,6 +56,8 @@ export type CustomerOfferConfig = {
   studentOffersEnabled: boolean;
   studentPromptMaxAge: number;
   differentRideOtpPerRide: boolean;
+  /** Global kill switch for admin-managed coupons. false = coupon endpoints and booking reject with COUPONS_DISABLED. */
+  couponsEnabled: boolean;
   studentPerkSlides: StudentPerkSlide[];
 };
 
@@ -71,6 +73,7 @@ function offerConfigFrom(v: Record<string, unknown> | undefined): CustomerOfferC
     studentOffersEnabled: v?.studentOffersEnabled !== false,
     studentPromptMaxAge: typeof age === 'number' && Number.isFinite(age) ? age : 24,
     differentRideOtpPerRide: v?.differentRideOtpPerRide === true,
+    couponsEnabled: v?.couponsEnabled === true,
     studentPerkSlides: perkSlidesFrom(v?.studentPerkSlides),
   };
 }
@@ -287,6 +290,8 @@ export async function bootstrap(query: BootstrapQuery) {
     /** Customer only: age cutoffs so the app stays in sync without a release. Server re-checks everything. */
     age: query.app === 'customer' ? ageConfigFrom(appValue.age) : undefined,
     customerOffers: query.app === 'customer' ? offerConfigFrom(appValue) : undefined,
+    /** Customer only: master switch for coupons (also inside customerOffers). */
+    couponsEnabled: query.app === 'customer' ? appValue.couponsEnabled === true : undefined,
     /** Client hints for the search screen (server still enforces min chars). */
     maps: {
       autocompleteMinChars: mapsCfg.autocompleteMinChars,
@@ -325,4 +330,10 @@ export async function bootstrap(query: BootstrapQuery) {
 
 export async function writeAudit(actor: string, action: string, meta?: unknown) {
   await AdminAuditLog.create({ actor, action, meta });
+}
+
+/** Coupons master switch (AppConfig customer). Cached with the config; flips instantly when the admin saves. */
+export async function getCouponsEnabled(): Promise<boolean> {
+  const doc = await getSingleton('app_config_customer');
+  return (doc?.value as { couponsEnabled?: unknown } | undefined)?.couponsEnabled === true;
 }

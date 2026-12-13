@@ -24,6 +24,7 @@ import {
   defaultPilotQuality,
 } from './defaults.js';
 import { IncentiveRule } from '../modules/ledger/model.js';
+import { ensureDefaultCoupons } from '../modules/coupons/service.js';
 
 async function seed() {
   loadEnv();
@@ -220,6 +221,8 @@ async function seed() {
   for (const rule of nudgeRules) {
     await NudgeRule.findOneAndUpdate({ code: rule.code }, { $setOnInsert: { ...rule, enabled: false } }, { upsert: true });
   }
+
+  await ensureDefaultCoupons();
 
   console.log('Seed complete: city=warangal, services, configs, coupons, incentives, nudges');
   await disconnectDb();

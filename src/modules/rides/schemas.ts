@@ -24,6 +24,8 @@ export const bookSchema = z.object({
   quoteId: z.string().min(8),
   idempotencyKey: z.string().min(8).max(64),
   paymentMethod: z.enum(['cash', 'upi']).default('cash'),
+  /** Optional admin coupon code, re-validated server-side at booking. */
+  couponCode: z.string().trim().min(1).max(32).optional(),
   /** Parcels: who pays — sender at pickup or receiver at drop. Ignored for rides. */
   payAt: z.enum(['pickup', 'drop']).optional(),
 });

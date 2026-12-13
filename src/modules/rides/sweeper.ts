@@ -5,6 +5,7 @@ import { notifyEvent } from '../push/notificationService.js';
 import { locationStore } from '../dispatch/locationStore.js';
 import { Ride, type RideStatus } from './model.js';
 import { cancel } from './service.js';
+import { releaseCouponForRide } from '../coupons/service.js';
 
 /**
  * Orphan recovery. A server restart or a crash mid-booking can leave a ride in `requested` / `searching`
@@ -94,6 +95,7 @@ export async function sweepStaleRides(
     );
     if (!done) continue;
     noPilot += 1;
+    await releaseCouponForRide(r._id).catch(() => undefined);
     if (app) await releaseOfferOnCancel(app, String(r._id)).catch(() => undefined);
     void notifyEvent('NO_PILOT_FOUND', String(r.riderId), { rideId: String(r._id) });
   }
@@ -110,7 +112,10 @@ export async function sweepStaleRides(
         $push: { timeline: { at: now, from: 'requested', to: 'cancelled_by_system', actor: 'system', note: 'sweeper' } },
       },
     );
-    if (done) cancelled += 1;
+    if (done) {
+      cancelled += 1;
+      await releaseCouponForRide(r._id).catch(() => undefined);
+    }
   }
 
   let staleActive = 0;
