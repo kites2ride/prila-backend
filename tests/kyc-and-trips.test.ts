@@ -107,11 +107,13 @@ describe('KYC: sign-up profile, draft documents, submit, per-document review', (
     expect((await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, citySlug: 'nowhere' })).statusCode).toBe(400);
     expect((await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, language: 'hi' })).statusCode).toBe(400);
 
-    const ok = await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, referralCode: 'ravi2024' });
+    const referrer = await newPilot();
+    const refCode = (await call(referrer.token, 'POST', '/pilot/referrals/generate')).json().data.referralCode as string;
+    const ok = await put(p.token, '/pilot/onboarding/profile', { ...PROFILE, referralCode: refCode.toLowerCase() });
     expect(ok.statusCode).toBe(200);
     expect(ok.json().data).toMatchObject({
       onboarding: 'draft',
-      profile: { language: 'te', citySlug: 'warangal', gender: 'male', referralCode: 'RAVI2024', complete: true },
+      profile: { language: 'te', citySlug: 'warangal', gender: 'male', referralCode: refCode, complete: true },
     });
     // Pilot sign-up only offers cities that have an active service zone.
     const wc = (await City.findOne({ slug: 'warangal' }))!;
@@ -210,11 +212,11 @@ describe('KYC: sign-up profile, draft documents, submit, per-document review', (
     expect(byId('dl')).toMatchObject({ state: 'uploaded', rejectReason: null });
     expect((await call(p.token, 'POST', '/pilot/kyc/submit', rules)).json().error.code).toBe('KYC_DOCS_MISSING');
 
-    // Re-upload just the RC; the rest are untouched.
+    // Re-upload just the RC: the rest are untouched, and with nothing left to fix it goes straight back to review.
     const dlBefore = (await Pilot.findById(p.id).lean())!.kycDocs!.find((d) => d.docId === 'dl')!.key;
     await uploadAll(p, ['rc']);
-    const again = await call(p.token, 'POST', '/pilot/kyc/submit', rules);
-    expect(again.json().data).toMatchObject({ status: 'pending', rejectReason: null, rejectedDocs: [] });
+    const again = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    expect(again).toMatchObject({ status: 'pending', rejectReason: null, rejectedDocs: [] });
     expect((await Pilot.findById(p.id).lean())!.kycDocs!.find((d) => d.docId === 'dl')!.key).toBe(dlBefore);
 
     const approve = await patchAdmin(admin, `/admin/kyc/${p.id}/approve`, { gender: 'male' });
@@ -223,6 +225,82 @@ describe('KYC: sign-up profile, draft documents, submit, per-document review', (
     expect(done).toMatchObject({ kycStatus: 'approved', gender: 'male' });
     expect(done?.photoKey).toMatch(new RegExp(`^kyc/${p.id}/selfie`));
     expect((await call(p.token, 'GET', '/pilot/kyc')).json().data.documents.filter((d: { uploaded: boolean }) => d.uploaded).every((d: { state: string }) => d.state === 'approved')).toBe(true);
+  });
+
+  it('rejecting ONE document keeps the others, stores its reason, locks the rest, and a re-upload sends it back to review', async () => {
+    const admin = await adminToken();
+    const p = await newPilot();
+    await put(p.token, '/pilot/onboarding/profile', PROFILE);
+    await uploadAll(p, ['selfie', 'dl', 'rc', 'vehicle_photo', 'insurance', 'aadhaar']);
+    expect((await call(p.token, 'POST', '/pilot/kyc/submit', { acceptedRules: true })).statusCode).toBe(200);
+
+    const docsOf = async () => new Map((await Pilot.findById(p.id).lean())!.kycDocs!.map((d) => [d.docId, d]));
+    const before = await docsOf();
+    expect([...before.values()].every((d) => d.status === 'pending')).toBe(true);
+
+    const rej = await patchAdmin(admin, `/admin/kyc/${p.id}/reject`, {
+      reason: 'Document is blurry', docs: [{ docId: 'dl', reason: 'Document is blurry' }],
+    });
+    expect(rej.statusCode).toBe(200);
+
+    // Only the DL is rejected, with its own reason; every other document is exactly as it was.
+    const afterReject = await docsOf();
+    expect(afterReject.get('dl')).toMatchObject({ status: 'rejected', rejectReason: 'Document is blurry' });
+    for (const id of ['selfie', 'rc', 'vehicle_photo', 'insurance', 'aadhaar']) {
+      expect(afterReject.get(id)).toMatchObject({ status: 'pending', key: before.get(id)!.key });
+      expect(afterReject.get(id)!.rejectReason ?? null).toBeNull();
+    }
+    const seen = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    const byId = (id: string) => seen.documents.find((d: { id: string }) => d.id === id);
+    expect(seen).toMatchObject({ status: 'rejected', rejectedDocs: ['dl'] });
+    expect(byId('dl')).toMatchObject({ status: 'REJECTED', rejectionReason: 'Document is blurry' });
+    expect(byId('rc')).toMatchObject({ status: 'PENDING', rejectionReason: null });
+    expect(byId('insurance')).toMatchObject({ status: 'PENDING' });
+    expect(byId('permit') ?? { status: 'NOT_UPLOADED' }).toMatchObject({ status: 'NOT_UPLOADED' });
+
+    // Cannot go online while rejected.
+    expect((await call(p.token, 'POST', '/pilot/online', { online: true, lat: PICKUP.lat, lng: PICKUP.lng })).statusCode).not.toBe(200);
+
+    // Only the rejected document can be replaced or removed; the others are locked.
+    const locked = await put(p.token, '/pilot/kyc/documents/rc', DOC_BODY.rc!(p.id));
+    expect(locked.statusCode).toBe(409);
+    expect(locked.json().error.code).toBe('KYC_DOC_LOCKED');
+    expect((await call(p.token, 'DELETE', '/pilot/kyc/documents/rc')).json().error.code).toBe('KYC_DOC_LOCKED');
+    expect((await docsOf()).get('rc')!.key).toBe(before.get('rc')!.key);
+
+    // Re-upload the DL: only it flips back to pending with no reason, the aggregate returns to pending.
+    const res = await put(p.token, '/pilot/kyc/documents/dl', DOC_BODY.dl!(p.id));
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data).toMatchObject({ status: 'pending', rejectedDocs: [], rejectReason: null });
+    const afterFix = await docsOf();
+    expect(afterFix.get('dl')).toMatchObject({ status: 'pending' });
+    expect(afterFix.get('dl')!.rejectReason ?? null).toBeNull();
+    for (const id of ['selfie', 'rc', 'vehicle_photo', 'insurance', 'aadhaar']) {
+      expect(afterFix.get(id)!.key).toBe(before.get(id)!.key);
+    }
+    expect((await Pilot.findById(p.id).lean())!.kycStatus).toBe('pending');
+  });
+
+  it('two documents rejected: the aggregate stays rejected until BOTH are replaced', async () => {
+    const admin = await adminToken();
+    const p = await newPilot();
+    await put(p.token, '/pilot/onboarding/profile', PROFILE);
+    await uploadAll(p, ['selfie', 'dl', 'rc', 'vehicle_photo', 'insurance', 'aadhaar']);
+    await call(p.token, 'POST', '/pilot/kyc/submit', { acceptedRules: true });
+    await patchAdmin(admin, `/admin/kyc/${p.id}/reject`, {
+      reason: 'Two documents need a retake',
+      docs: [{ docId: 'dl', reason: 'Blurry' }, { docId: 'insurance', reason: 'Expired policy' }],
+    });
+    await put(p.token, '/pilot/kyc/documents/dl', DOC_BODY.dl!(p.id));
+    let now = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    expect(now).toMatchObject({ status: 'rejected', rejectedDocs: ['insurance'] });
+    await put(p.token, '/pilot/kyc/documents/insurance', DOC_BODY.insurance!(p.id));
+    now = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    expect(now).toMatchObject({ status: 'pending', rejectedDocs: [] });
+
+    // Approving marks every document approved.
+    expect((await patchAdmin(admin, `/admin/kyc/${p.id}/approve`, { gender: 'male' })).statusCode).toBe(200);
+    expect([...(await Pilot.findById(p.id).lean())!.kycDocs!].every((d) => d.status === 'approved')).toBe(true);
   });
 
   it('admin cannot approve while a required document is missing; pilots and riders cannot use admin KYC', async () => {

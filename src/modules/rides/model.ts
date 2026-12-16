@@ -1,4 +1,5 @@
 import { Schema, model, Types } from 'mongoose';
+import { isActiveStatus } from './stateMachine.js';
 
 export const RIDE_STATUSES = [
   'requested',
@@ -191,9 +192,47 @@ const rideSchema = new Schema(
     lastPilotLocation: pointSchema,
     lastPilotLocationAt: { type: Date },
     lastPilotHeading: { type: Number },
+    /**
+     * True while status is requested / searching / pilot_* / in_progress. Kept in step with `status` by the
+     * middleware below (every write path), and backs the two partial UNIQUE indexes that guarantee one live
+     * ride per rider and per pilot, whatever the app-level checks race on.
+     */
+    isActive: { type: Boolean, default: false },
+    /** When the trip started (OTP verified) / was completed by the pilot. */
+    startedAt: { type: Date },
+    completedAt: { type: Date },
+    /**
+     * Sampled route points of the trip actually driven: [lng, lat, epochMs]. Appended while in_progress
+     * (every ~15 s or >30 m), capped at BREADCRUMB_MAX (newest kept). Hidden unless asked for with `+breadcrumbs`.
+     */
+    breadcrumbs: { type: [[Number]], default: undefined, select: false },
+    /** Measured at completion, next to the quoted distanceM / durationSec / fare (which never change). */
+    actualDistanceMeters: { type: Number },
+    actualDurationSec: { type: Number },
+    /** 'breadcrumbs' = summed from the trail; 'quoted' = trail too short, the quoted distance was used. */
+    actualDistanceSource: { type: String, enum: ['breadcrumbs', 'quoted'] },
+    /** Set once when the rider rates the pilot / the pilot rates the rider: makes a rating write-once. */
+    pilotRatedAt: { type: Date },
+    riderRatedAt: { type: Date },
   },
   { timestamps: true },
 );
+
+export const BREADCRUMB_MAX = 2000;
+
+/** Keep `isActive` in step with `status` on EVERY write: create, save and all update queries. */
+rideSchema.pre('validate', function () {
+  if (this.isNew || this.isModified('status')) this.isActive = isActiveStatus(this.status);
+});
+rideSchema.pre(['findOneAndUpdate', 'updateOne', 'updateMany'], function () {
+  const u = this.getUpdate() as Record<string, unknown> | null;
+  if (!u || Array.isArray(u)) return;
+  const set = (u.$set ?? null) as Record<string, unknown> | null;
+  const status = set?.status ?? u.status;
+  if (typeof status !== 'string') return;
+  if (set) set.isActive = isActiveStatus(status);
+  else if (u.status !== undefined) u.isActive = isActiveStatus(status);
+});
 
 rideSchema.index({ 'pickup.location': '2dsphere' });
 rideSchema.index({ 'paymentIssue.code': 1, 'paymentIssue.resolvedAt': 1 }, { sparse: true });
@@ -206,6 +245,22 @@ rideSchema.index({ pilotId: 1, status: 1 });
 rideSchema.index(
   { riderId: 1, idempotencyKey: 1 },
   { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } },
+);
+/**
+ * One live ride per pilot and per rider, enforced by the database (the app-level "busy" checks alone can race).
+ * A searching ride has no pilot yet (pilotId null) so it is left out of the pilot index.
+ */
+rideSchema.index(
+  { pilotId: 1 },
+  {
+    name: 'one_active_ride_per_pilot',
+    unique: true,
+    partialFilterExpression: { isActive: true, pilotId: { $type: 'objectId' } },
+  },
+);
+rideSchema.index(
+  { riderId: 1 },
+  { name: 'one_active_ride_per_rider', unique: true, partialFilterExpression: { isActive: true } },
 );
 /** Sweeper: stale searching / requested rides. */
 rideSchema.index({ status: 1, searchExpiresAt: 1 });

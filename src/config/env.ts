@@ -92,6 +92,9 @@ const envSchema = z.object({
   R2_SECRET_ACCESS_KEY: z.string().optional().default(''),
   R2_BUCKET: z.string().optional().default(''),
   R2_PUBLIC_BASE_URL: z.string().optional().default(''),
+  /** Local upload fallback (used when R2 is not configured): directory + public origin for returned URLs. */
+  UPLOADS_DIR: z.string().optional().default('uploads'),
+  PUBLIC_BASE_URL: z.string().optional().default(''),
   FIREBASE_SERVICE_ACCOUNT_PATH: z.string().optional().default(''),
   /** The service-account JSON itself (raw or base64): for hosts that inject secrets as env vars, no file needed. */
   FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional().default(''),
@@ -99,8 +102,15 @@ const envSchema = z.object({
   PUSH_DATA_ONLY_RIDE_OFFERS: z.string().optional().default('false'),
   /** Server-only Google key (Places New, Routes, Geocoding). Empty = maps disabled, haversine fallback. */
   GOOGLE_MAPS_SERVER_KEY: z.string().optional().default(''),
+  /** First-run seed for the SupportConfig singleton (admin edits it afterwards). */
+  SUPPORT_PHONE: z.string().optional().default(''),
+  SUPPORT_WHATSAPP: z.string().optional().default(''),
   /** base64 of 32 random bytes (`openssl rand -base64 32`). Encrypts pilot bank account numbers (AES-256-GCM). */
   PAYOUT_ENC_KEY: z.string().optional().default(''),
+  /** Referral rules (trips, rewards, coupon %, validity) live in the ReferralSettings document, edited in the admin panel. */
+  /** Store / landing links used in share messages (`?ref=<CODE>` is appended). Placeholders until the apps are published. */
+  PILOT_APP_DOWNLOAD_URL: z.string().url().default('https://prila.example.com/pilot'),
+  CUSTOMER_APP_DOWNLOAD_URL: z.string().url().default('https://prila.example.com/app'),
 }).superRefine((e, ctx) => {
   if (e.NODE_ENV !== 'production') return;
   // No fallback secret: production must not boot without a real 32-byte bank-encryption key.

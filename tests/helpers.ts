@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { afterAll, beforeAll, beforeEach } from 'vitest';
 import { loadEnv, resetEnvCache } from '../src/config/env.js';
@@ -89,6 +91,13 @@ export function setupTestApp() {
       PAYOUT_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
       CORS_ORIGINS: 'http://localhost:5173',
       LOG_LEVEL: 'silent',
+      R2_ACCOUNT_ID: '', // never touch real object storage from tests (local .env may hold real keys)
+      R2_ACCESS_KEY_ID: '',
+      R2_SECRET_ACCESS_KEY: '',
+      R2_BUCKET: '',
+      R2_PUBLIC_BASE_URL: '',
+      UPLOADS_DIR: path.join(os.tmpdir(), 'prila-test-uploads'),
+      PUBLIC_BASE_URL: 'http://cdn.test',
       GOOGLE_MAPS_SERVER_KEY: '', // never call Google from tests (maps tests mock fetch)
     });
     await connectDb();
@@ -123,6 +132,8 @@ export function setupTestApp() {
     usage.reset();
     const { locationStore } = await import('../src/modules/dispatch/locationStore.js');
     locationStore.clear();
+    const { _resetActiveTripCaches } = await import('../src/modules/rides/activeTrip.js');
+    _resetActiveTripCaches();
     const { _resetSurgeForTests } = await import('../src/modules/dispatch/surge.js');
     _resetSurgeForTests();
     const { Ride, RideQuote } = await import('../src/modules/rides/model.js');
@@ -155,8 +166,12 @@ export function setupTestApp() {
         const { OutOfAreaDemand } = await import('../src/modules/zones/model.js');
         const { Landmark } = await import('../src/modules/places/model.js');
         const { Coupon, CouponRedemption } = await import('../src/modules/coupons/model.js');
+        const { AdCampaign } = await import('../src/modules/ads/model.js');
+        const { SupportTicket } = await import('../src/modules/support/model.js');
         await Promise.all([
           Coupon.deleteMany({}),
+          AdCampaign.deleteMany({}),
+          SupportTicket.deleteMany({}),
           CouponRedemption.deleteMany({}),
           Zone.deleteMany({}),
           OutOfAreaDemand.deleteMany({}),

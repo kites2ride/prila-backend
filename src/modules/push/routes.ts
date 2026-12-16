@@ -36,7 +36,9 @@ export async function pushRoutes(app: FastifyInstance) {
   app.post('/devices/push-token', { preHandler: authenticateAppUser }, async (req, reply) => {
     const body = pushTokenSchema.parse(req.body);
     const typ = req.user.typ === 'pilot' ? 'pilot' : 'access';
-    const data = await devices.registerPushToken(typ, req.user.sub, body.pushToken, body.platform);
+    const data = await devices.registerPushToken(typ, req.user.sub, body.pushToken, body.platform, {
+      deviceId: body.deviceId,
+    });
     return reply.send(ok(data));
   });
 
@@ -70,6 +72,7 @@ export async function pushRoutes(app: FastifyInstance) {
     const data = await devices.registerPushToken(typ, req.user.sub, body.token, body.platform, {
       appVersion: body.appVersion,
       notificationsEnabled: body.notificationsEnabled,
+      deviceId: body.deviceId,
     });
     await devices.updatePermissions(typ, req.user.sub, {
       notificationPermission: body.notificationsEnabled ? 'granted' : 'denied',

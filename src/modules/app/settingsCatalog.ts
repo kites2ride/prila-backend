@@ -90,6 +90,13 @@ export const DISPATCH_FIELDS: FieldSpec[] = [
   int('maxAccuracyM', 'Max GPS error', 'Location fixes less accurate than this are ignored.', 'Spoof protection', 50, 5, 500, 'm'),
   int('boostStepPaise', 'Fare boost step', 'While no pilot accepts, the rider can raise the fare in steps of this amount. 1000 = ₹10.', 'Fare boost', 1000, 100, 10000, 'paise'),
   int('boostMaxPaise', 'Max fare boost', 'The most a rider can add to the fare in total. The whole extra goes to the pilot (no commission). 5000 = ₹50. 0 turns the feature off.', 'Fare boost', 5000, 0, 50000, 'paise'),
+  bool('blockSelfRides', 'Block self-rides', 'ON = a pilot cannot accept a ride booked from a rider account with the same phone number. The attempt is logged for review.', 'Fraud guards', true, { risk: 'pilots' }),
+  num('rankWeightDistance', 'Ranking: distance weight', 'How much a closer pilot counts when choosing who gets the offer first. Score = distance weight x distance - rating weight x rating - idle weight x idle time; lowest score is offered first.', 'Candidate ranking', 0.6, 0, 1, 0.05, undefined, { risk: 'matching' }),
+  num('rankWeightRating', 'Ranking: rating weight', 'How much a higher rating counts.', 'Candidate ranking', 0.2, 0, 1, 0.05, undefined, { risk: 'matching' }),
+  num('rankWeightIdle', 'Ranking: idle-time weight', 'How much waiting longer without a ride counts (fairness between pilots).', 'Candidate ranking', 0.2, 0, 1, 0.05, undefined, { risk: 'matching' }),
+  int('rankIdleCapMin', 'Ranking: idle cap', 'Idle time beyond this earns no extra credit.', 'Candidate ranking', 30, 1, 240, 'min'),
+  num('rankNeutralRating', 'Ranking: rating for new pilots', 'Rating assumed for a pilot with too few ratings, so a new pilot is neither favoured nor punished.', 'Candidate ranking', 4, 1, 5, 0.1),
+  int('rankMinRatings', 'Ranking: minimum ratings', 'A pilot needs at least this many ratings before their own average is used.', 'Candidate ranking', 5, 0, 100, 'ratings'),
   num('maxSpeedMps', 'Max plausible speed', 'Jumps faster than this are rejected as GPS spoofing. 55 m/s is about 200 km/h.', 'Spoof protection', 55, 5, 120, 1, 'm/s'),
 ];
 

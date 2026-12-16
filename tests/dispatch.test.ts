@@ -21,7 +21,7 @@ describe('dispatch LocationStore', () => {
       lat: 17.9689,
       lng: 79.5941,
       cell: cellA,
-      updatedAt: Date.now(),
+      idleSince: Date.now(), updatedAt: Date.now(),
       status: 'idle',
       serviceTypes: ['bike'],
       vehicleType: 'bike',
@@ -35,7 +35,7 @@ describe('dispatch LocationStore', () => {
       lat: 17.99,
       lng: 79.62,
       cell: cellB,
-      updatedAt: Date.now(),
+      idleSince: Date.now(), updatedAt: Date.now(),
       status: 'idle',
       serviceTypes: ['bike'],
       vehicleType: 'bike',
@@ -54,7 +54,7 @@ describe('dispatch LocationStore', () => {
       lat: 17.9689,
       lng: 79.5941,
       cell,
-      updatedAt: Date.now() - 60_000,
+      idleSince: Date.now(), updatedAt: Date.now() - 60_000,
       status: 'idle',
       serviceTypes: ['bike'],
       vehicleType: 'bike',
@@ -79,7 +79,7 @@ describe('dispatch candidates + surge', () => {
       lat: 17.9689,
       lng: 79.5941,
       cell,
-      updatedAt: Date.now(),
+      idleSince: Date.now(), updatedAt: Date.now(),
       status: 'on_ride',
       serviceTypes: ['bike'],
       vehicleType: 'bike',
@@ -91,7 +91,7 @@ describe('dispatch candidates + surge', () => {
       lat: 17.969,
       lng: 79.5942,
       cell,
-      updatedAt: Date.now(),
+      idleSince: Date.now(), updatedAt: Date.now(),
       status: 'idle',
       serviceTypes: ['bike'],
       vehicleType: 'bike',
@@ -103,7 +103,7 @@ describe('dispatch candidates + surge', () => {
       lat: 17.972,
       lng: 79.598,
       cell: cellsAtRing(cell, 1)[0] ?? cell,
-      updatedAt: Date.now(),
+      idleSince: Date.now(), updatedAt: Date.now(),
       status: 'idle',
       serviceTypes: ['bike'],
       vehicleType: 'bike',
@@ -125,7 +125,7 @@ describe('dispatch candidates + surge', () => {
 
   it('parcel offers go to approved online bike pilots (no opt-in), not autos', async () => {
     const cell = toCell(17.9689, 79.5941, 8);
-    const base = { lat: 17.969, lng: 79.5942, cell, updatedAt: Date.now(), status: 'idle' as const, online: true, kycStatus: 'approved' as const };
+    const base = { lat: 17.969, lng: 79.5942, cell, idleSince: Date.now(), updatedAt: Date.now(), status: 'idle' as const, online: true, kycStatus: 'approved' as const };
     locationStore.upsert({ ...base, pilotId: 'bikeP', serviceTypes: ['bike'], vehicleType: 'bike' });
     locationStore.upsert({ ...base, pilotId: 'autoP', serviceTypes: ['auto'], vehicleType: 'auto' });
     const { candidates } = await findCandidates({ pickupLat: 17.9689, pickupLng: 79.5941, serviceType: 'parcel', excludePilotIds: [] });

@@ -115,6 +115,12 @@ const incentiveRuleSchema = new Schema(
       default: 'trips_per_day',
     },
     threshold: { type: Number, default: 10 },
+    /** Trips shorter than this (metres) do not count toward the incentive. Unset = 500. */
+    minDistanceMeters: { type: Number },
+    /** Trips where the rider paid less than this (paise) do not count. Unset = 1500 (₹15). */
+    minFarePaise: { type: Number },
+    /** At most this many trips per (rider, pilot) pair per IST day count. Unset = 2. */
+    maxTripsPerPairPerDay: { type: Number },
     cityId: { type: Schema.Types.ObjectId, ref: 'City' },
   },
   { timestamps: true },

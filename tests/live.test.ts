@@ -38,7 +38,7 @@ async function onlinePilot(cityId: string, at: { lat: number; lng: number }, ext
     kycStatus: 'approved', status: 'active', cityId,
   });
   locationStore.upsert({
-    pilotId: String(p._id), lat: at.lat, lng: at.lng, cell: 'x', updatedAt: Date.now(),
+    pilotId: String(p._id), lat: at.lat, lng: at.lng, cell: 'x', idleSince: Date.now(), updatedAt: Date.now(),
     status: 'idle', serviceTypes: ['bike'], vehicleType: 'bike', cityId, online: true, ...extra,
   });
   return String(p._id);
@@ -109,7 +109,7 @@ describe('admin live map', () => {
   it('marks pilots without fresh GPS as stale and keeps them out of the status counts', async () => {
     const admin = await adminToken();
     const w = await warangal();
-    const id = await onlinePilot(String(w._id), { lat: 17.98, lng: 79.55 }, { updatedAt: Date.now() - 10 * 60_000 });
+    const id = await onlinePilot(String(w._id), { lat: 17.98, lng: 79.55 }, { idleSince: Date.now(), updatedAt: Date.now() - 10 * 60_000 });
     const d = (await live(admin, String(w._id))).json().data;
     expect(d.pilots[0]).toMatchObject({ id, stale: true });
     expect(d.pilots[0].lastSeenSec).toBeGreaterThanOrEqual(600);

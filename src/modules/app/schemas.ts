@@ -297,6 +297,13 @@ export const dispatchValueSchema = z
     maxSpeedMps: z.number().min(5).max(120).default(55),
     boostStepPaise: z.number().int().min(100).max(10000).default(1000),
     boostMaxPaise: z.number().int().min(0).max(50000).default(5000),
+    blockSelfRides: z.boolean().default(true),
+    rankWeightDistance: z.number().min(0).max(1).default(0.6),
+    rankWeightRating: z.number().min(0).max(1).default(0.2),
+    rankWeightIdle: z.number().min(0).max(1).default(0.2),
+    rankIdleCapMin: z.number().int().min(1).max(240).default(30),
+    rankNeutralRating: z.number().min(1).max(5).default(4),
+    rankMinRatings: z.number().int().min(0).max(100).default(5),
   })
   .refine((v) => v.offerTimeoutSec < v.maxSearchSec, {
     path: ['maxSearchSec'],

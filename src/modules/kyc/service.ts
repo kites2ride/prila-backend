@@ -5,6 +5,7 @@ import { getConfigValue } from '../app/service.js';
 import { Pilot } from '../auth/model.js';
 import { ageFromDob } from '../auth/age.js';
 import { signedGetUrl } from '../uploads/service.js';
+import { checkReferralCode, commitReferralCode, reevaluatePilotReferral } from '../referrals/service.js';
 import { resolveDocs, validateMeta, type DocDef } from './docs.js';
 
 type VehicleType = 'bike' | 'auto' | 'parcel' | 'logistics';
@@ -68,6 +69,9 @@ export async function saveProfile(pilotId: string, body: OnboardingProfile) {
   }
   assertEditable(pilot.kycStatus);
 
+  // Strict: a bad code rejects the whole save (nothing is written). Re-sending the saved code is a no-op.
+  const referral = body.referralCode ? await checkReferralCode('PILOT', pilotId, body.referralCode) : null;
+
   const city = await City.findOne({ slug: body.citySlug, enabled: true }).select('_id slug services').lean();
   if (!city) throw new AppError('VALIDATION_ERROR', 'We are not in that city yet', 400);
   if (city.services?.length && !city.services.includes(body.vehicleType)) {
@@ -96,7 +100,6 @@ export async function saveProfile(pilotId: string, body: OnboardingProfile) {
         name: body.name,
         dob,
         declaredGender: body.gender,
-        referredByCode: body.referralCode ? body.referralCode.toUpperCase() : undefined,
       },
       ...(vehicleChanged
         ? { $pull: { kycDocs: { docId: { $nin: keepIds } }, kycRejectedDocs: { $nin: keepIds } } }
@@ -104,6 +107,7 @@ export async function saveProfile(pilotId: string, body: OnboardingProfile) {
     },
   );
   if (!res.matchedCount) assertEditable((await Pilot.findById(pilotId).select('kycStatus').lean())?.kycStatus);
+  if (referral) await commitReferralCode('PILOT', pilotId, referral);
   return status(pilotId);
 }
 
@@ -147,7 +151,12 @@ export async function saveDocument(
   }
   const meta = validateMeta(docId, body.meta);
 
-  const doc = { docId, key: body.key, backKey: body.backKey, meta, uploadedAt: new Date() };
+  // After a rejection the pilot fixes ONLY what the admin sent back (or something never uploaded). Documents that
+  // were not flagged stay exactly as they are.
+  if (pilot.kycStatus === 'rejected') assertResubmittable(pilot, docId, def.label);
+
+  // A fresh upload is always `pending` with no rejection reason.
+  const doc = { docId, key: body.key, backKey: body.backKey, meta, status: 'pending' as const, uploadedAt: new Date() };
   // Only THIS document is written, and only while the application is still editable. Two uploads at the same
   // moment (front/back of different documents) can no longer overwrite each other, and nothing can change after
   // submit / approval. Re-uploading a document the admin sent back clears just its flag.
@@ -167,13 +176,54 @@ export async function saveDocument(
       throw new AppError('KYC_CONFLICT', 'Your documents changed. Please try again.', 409);
     }
   }
+  if (pilot.kycStatus === 'rejected') await resubmitIfFixed(pilotId);
   return status(pilotId);
+}
+
+/** While `rejected`, only a document the admin flagged (or one never uploaded) may be replaced or removed. */
+function assertResubmittable(
+  pilot: { kycDocs?: Array<{ docId: string }> | null; kycRejectedDocs?: string[] | null },
+  docId: string,
+  label: string,
+) {
+  const uploaded = (pilot.kycDocs ?? []).some((d) => d.docId === docId);
+  if (uploaded && !(pilot.kycRejectedDocs ?? []).includes(docId)) {
+    throw new AppError('KYC_DOC_LOCKED', `${label} was not rejected. Only the documents we sent back can be changed.`, 409);
+  }
+}
+
+/**
+ * Once the last rejected document is replaced (and nothing required is missing) the application goes straight back
+ * to `pending` for review, so the pilot does not have to resubmit by hand. Guarded on `rejected`, so two parallel
+ * uploads cannot submit it twice.
+ */
+async function resubmitIfFixed(pilotId: string) {
+  const p = await Pilot.findById(pilotId).lean();
+  if (!p || p.kycStatus !== 'rejected' || !p.vehicleType) return;
+  if ((p.kycRejectedDocs ?? []).length) return;
+  const have = new Set((p.kycDocs ?? []).map((d) => d.docId));
+  const defs = await requiredDocs(p.vehicleType);
+  if (defs.some((d) => d.required && !have.has(d.id))) return;
+  const rcPlate = metaObj((p.kycDocs ?? []).find((d) => d.docId === 'rc')?.meta).vehicleNumber;
+  await Pilot.updateOne(
+    { _id: pilotId, kycStatus: 'rejected', 'kycRejectedDocs.0': { $exists: false } },
+    {
+      $set: {
+        ...(rcPlate ? { vehicleNumber: rcPlate } : {}),
+        kycStatus: 'pending',
+        kycSubmittedAt: new Date(),
+        kycRejectReason: null,
+        kycRejectedDocs: [],
+      },
+    },
+  );
 }
 
 export async function removeDocument(pilotId: string, docId: string) {
   const pilot = await Pilot.findById(pilotId).lean();
   if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
   assertEditable(pilot.kycStatus);
+  if (pilot.kycStatus === 'rejected') assertResubmittable(pilot, docId, docId);
   const res = await Pilot.updateOne(
     { _id: pilotId, kycStatus: { $in: EDITABLE } },
     { $pull: { kycDocs: { docId } } },
@@ -206,16 +256,30 @@ export async function submit(pilotId: string) {
       $set: {
         ...(rcPlate ? { vehicleNumber: rcPlate } : {}),
         kycStatus: 'pending',
+        onboardingCompleted: true,
         kycSubmittedAt: now,
         kycRulesAcceptedAt: now,
         kycRejectReason: null,
         kycRejectedDocs: [],
+        // Documents already APPROVED stay approved; everything else is awaiting review.
+        kycDocs: (pilot.kycDocs ?? []).map((d) => ({
+          ...d,
+          meta: metaObj(d.meta),
+          status: d.status === 'approved' ? 'approved' : 'pending',
+          rejectReason: undefined,
+        })),
       },
     },
     { returnDocument: 'after' },
   );
   if (!updated) throw new AppError('KYC_PENDING', 'Your documents are already under review', 409);
   return status(pilotId);
+}
+
+/** A stored per-document status wins; older documents are derived from the application's status. */
+function docReviewStatus(stored: string | null | undefined, kyc: string): 'PENDING' | 'APPROVED' | 'REJECTED' {
+  if (stored === 'approved' || stored === 'rejected') return stored === 'approved' ? 'APPROVED' : 'REJECTED';
+  return kyc === 'approved' ? 'APPROVED' : 'PENDING';
 }
 
 type DocState = 'pending' | 'uploaded' | 'in_review' | 'approved' | 'action_needed';
@@ -241,16 +305,25 @@ export async function status(pilotId: string) {
           : kyc === 'pending'
             ? 'in_review'
             : 'uploaded';
+    const rejectReason = flagged ? (d?.rejectReason ?? p.kycRejectReason ?? null) : null;
     return {
       ...def,
       state,
-      rejectReason: flagged ? (d?.rejectReason ?? p.kycRejectReason ?? null) : null,
+      /** Per-document review status: NOT_UPLOADED | PENDING | APPROVED | REJECTED. */
+      status: !d ? 'NOT_UPLOADED' : flagged ? 'REJECTED' : docReviewStatus(d.status, kyc),
+      rejectionReason: rejectReason,
+      rejectReason,
       meta: metaObj(d?.meta),
       uploaded: !!d,
     };
   });
 
-  const profileDone = !!(p.name && p.dob && p.declaredGender && p.vehicleType && p.cityId);
+  // Pilots already submitted/approved can never re-edit details (locked), so never send them back to the form.
+  // Also accept an ops-set `gender` when `declaredGender` is missing (older/approved accounts).
+  const profileDone =
+    kyc === 'pending' ||
+    kyc === 'approved' ||
+    !!(p.name && p.dob && (p.declaredGender ?? p.gender) && p.vehicleType && (p.cityId || p.citySlug));
   return {
     status: kyc,
     /** draft → submitted → approved / rejected */
@@ -265,7 +338,7 @@ export async function status(pilotId: string) {
       vehicleType: p.vehicleType ?? null,
       name: p.name ?? null,
       dob: p.dob ? p.dob.toISOString().slice(0, 10) : null,
-      gender: p.declaredGender ?? null,
+      gender: p.declaredGender ?? p.gender ?? null,
       referralCode: p.referredByCode ?? null,
       complete: profileDone,
     },
@@ -359,6 +432,7 @@ export async function detail(pilotId: string) {
       backUrl: d.backKey ? await signedGetUrl(d.backKey, 300) : null,
       /** Typed fields the pilot entered, with readable labels, to compare against the photo. */
       fields: Object.entries(metaObj(d.meta)).map(([k, v]) => ({ field: k, label: fieldLabels.get(d.docId)?.get(k) ?? k, value: v })),
+      status: d.status ?? (p.kycStatus === 'approved' ? 'approved' : 'pending'),
       rejectReason: d.rejectReason ?? null,
       uploadedAt: d.uploadedAt ?? null,
     })),
@@ -447,7 +521,7 @@ export async function approve(actor: string, pilotId: string, gender?: 'female' 
         kycReviewedBy: actor,
         kycRejectReason: null,
         kycRejectedDocs: [],
-        kycDocs: (before.kycDocs ?? []).map((d) => ({ ...d, meta: metaObj(d.meta), rejectReason: undefined })),
+        kycDocs: (before.kycDocs ?? []).map((d) => ({ ...d, meta: metaObj(d.meta), status: 'approved', rejectReason: undefined })),
         ...(selfie ? { photoKey: selfie.key } : {}),
         ...(verifiedGender ? genderFields(verifiedGender, before.gender) : {}),
       },
@@ -464,6 +538,7 @@ export async function approve(actor: string, pilotId: string, gender?: 'female' 
     meta: { pilotId },
   });
   void notifyPilot(pilotId, 'KYC_APPROVED');
+  await reevaluatePilotReferral(pilotId); // never throws
   return { id: pilotId, status: 'approved' };
 }
 
@@ -489,12 +564,13 @@ export async function reject(
         kycReviewedBy: actor,
         kycRejectReason: reason.trim(),
         kycRejectedDocs: wrong,
-        // Each wrong document keeps its own reason (falls back to the overall one in status()).
-        kycDocs: (before.kycDocs ?? []).map((d) => ({
-          ...d,
-          meta: metaObj(d.meta),
-          rejectReason: wrong.includes(d.docId) ? (perDoc.get(d.docId) ?? reason.trim()) : undefined,
-        })),
+        // Only the flagged documents change: they become `rejected` with their own reason (falls back to the overall
+        // one). Every other document keeps its status (approved stays approved, pending stays pending).
+        kycDocs: (before.kycDocs ?? []).map((d) =>
+          wrong.includes(d.docId)
+            ? { ...d, meta: metaObj(d.meta), status: 'rejected', rejectReason: perDoc.get(d.docId) ?? reason.trim() }
+            : { ...d, meta: metaObj(d.meta), status: d.status ?? 'pending', rejectReason: undefined },
+        ),
       },
     },
     { returnDocument: 'after' },

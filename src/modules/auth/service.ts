@@ -12,6 +12,16 @@ import { AppError } from '../../lib/errors.js';
 import { OtpChallenge, Pilot, RefreshToken, Rider } from './model.js';
 import { sendOtpSms } from './sms.js';
 import { isCustomerProfileComplete } from './riderProfile.js';
+import { generateCode } from '../referrals/service.js';
+
+/** Best effort at signup; /referrals/me creates the code lazily if this ever fails. */
+async function ensureReferralCode(kind: 'CUSTOMER' | 'PILOT', userId: string) {
+  try {
+    await generateCode(kind, userId);
+  } catch {
+    /* lazy generation covers it */
+  }
+}
 
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_MAX_REQUESTS_PER_HOUR = 5;
@@ -109,7 +119,9 @@ export async function verifyOtp(
     if (!rider) {
       rider = await Rider.create({ phone });
       created = true;
+      await ensureReferralCode('CUSTOMER', rider._id.toString());
     }
+    if (rider.isDeleted || rider.status === 'deleted') throw new AppError('ACCOUNT_DELETED', 'Account deleted', 403);
     if (rider.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
     const tokens = await issueUserTokens(app, { userId: rider._id.toString(), typ: 'access' });
     const profileCompleted = isCustomerProfileComplete(rider);
@@ -119,7 +131,10 @@ export async function verifyOtp(
   }
 
   let pilot = await Pilot.findOne({ phone });
-  if (!pilot) pilot = await Pilot.create({ phone });
+  if (!pilot) {
+    pilot = await Pilot.create({ phone });
+    await ensureReferralCode('PILOT', pilot._id.toString());
+  }
   if (pilot.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
   return issueUserTokens(app, { userId: pilot._id.toString(), typ: 'pilot' });
 }
@@ -179,7 +194,7 @@ export async function refreshTokens(app: FastifyInstance, refreshToken: string) 
     decoded.typ === 'pilot'
       ? await Pilot.findById(decoded.sub).select('status').lean()
       : await Rider.findById(decoded.sub).select('status').lean();
-  if (!account) throw new AppError('UNAUTHORIZED', 'Account not found', 401);
+  if (!account || account.status === 'deleted') throw new AppError('UNAUTHORIZED', 'Account not found', 401);
   if (account.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
 
   // Atomic rotation: of two parallel refreshes with the same token only one wins.

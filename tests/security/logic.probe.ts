@@ -80,9 +80,11 @@ describe('9. Prila business-logic bypasses', () => {
       { _id: p.id },
       { $set: { kycStatus: 'approved', name: 'Original Name', gender: 'female', declaredGender: 'female', vehicleType: 'bike', vehicleNumber: 'TS01AB1234', cityId: city!._id, citySlug: 'warangal', dob: new Date('1995-01-01') } },
     );
+    const refPilot = await login('pilot', '9300000019');
+    const refCode = (await api('POST', '/pilot/referrals/generate', { token: refPilot.access })).body.data.referralCode as string;
     const attempt = await api('PUT', '/pilot/onboarding/profile', {
       token: p.access,
-      body: { citySlug: 'warangal', vehicleType: 'auto', name: 'Hacker Name', dob: '1990-01-01', gender: 'male', vehicleNumber: 'XX99ZZ9999', referralCode: 'ABCD1234' },
+      body: { citySlug: 'warangal', vehicleType: 'auto', name: 'Hacker Name', dob: '1990-01-01', gender: 'male', vehicleNumber: 'XX99ZZ9999', referralCode: refCode },
     });
     expect(attempt.status).toBeGreaterThanOrEqual(400);
     const after = await Pilot.findById(p.id).lean();

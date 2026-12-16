@@ -25,8 +25,15 @@ import { mapsRoutes } from './modules/maps/routes.js';
 import { zoneRoutes } from './modules/zones/routes.js';
 import { placesRoutes } from './modules/places/routes.js';
 import { couponRoutes } from './modules/coupons/routes.js';
+import { fraudRoutes } from './modules/fraud/routes.js';
 import { kycRoutes } from './modules/kyc/routes.js';
+import { referralRoutes } from './modules/referrals/routes.js';
 import { serviceConfigRoutes } from './modules/services/routes.js';
+import { adsRoutes } from './modules/ads/routes.js';
+import { supportRoutes } from './modules/support/routes.js';
+import { uploadsRoot } from './modules/ads/storage.js';
+import fastifyStatic from '@fastify/static';
+import { mkdirSync } from 'node:fs';
 import { initFcm } from './modules/push/service.js';
 import { registerJwt } from './plugins/auth.js';
 
@@ -75,6 +82,18 @@ export async function buildApp(opts?: { logger?: boolean }) {
   });
 
   await registerJwt(app);
+
+  // Locally stored ad creatives (when R2 is not configured). Immutable UUID names => long cache.
+  mkdirSync(uploadsRoot(), { recursive: true });
+  await app.register(fastifyStatic, {
+    root: uploadsRoot(),
+    prefix: '/uploads/',
+    index: false,
+    list: false,
+    maxAge: '365d',
+    immutable: true,
+    setHeaders: (res) => res.header('Cross-Origin-Resource-Policy', 'cross-origin'),
+  });
 
   app.setErrorHandler((err, req, reply) => {
     if (err instanceof ZodError) {
@@ -133,8 +152,12 @@ export async function buildApp(opts?: { logger?: boolean }) {
       await api.register(zoneRoutes);
       await api.register(placesRoutes);
       await api.register(kycRoutes);
+      await api.register(referralRoutes);
       await api.register(couponRoutes);
+      await api.register(fraudRoutes);
       await api.register(serviceConfigRoutes);
+      await api.register(adsRoutes);
+      await api.register(supportRoutes);
     },
     { prefix: '/api/v1' },
   );

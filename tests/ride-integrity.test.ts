@@ -153,16 +153,16 @@ describe('booking is atomic', () => {
   });
 
   it('a sweeper frees riders stuck in a dead search or a half-made booking', async () => {
-    const rider = await newRider();
+    // One rider per ride: the database now allows only ONE live ride per rider (see the live-ride index tests).
     const old = new Date(Date.now() - 10 * 60_000);
-    const mk = (status: string, extra: object) => ({
-      status, riderId: rider.id, serviceType: 'bike', quoteId: `q-${seq++}`, distanceM: 1, durationSec: 1,
+    const mk = async (status: string, extra: object) => ({
+      status, riderId: (await newRider()).id, serviceType: 'bike', quoteId: `q-${seq++}`, distanceM: 1, durationSec: 1,
       pickup: { location: { type: 'Point', coordinates: [79, 17] } }, drop: { location: { type: 'Point', coordinates: [79, 17] } }, ...extra,
     });
-    const searching = await Ride.create(mk('searching', { searchExpiresAt: old }) as never);
-    const requested = await Ride.create(mk('requested', {}) as never);
+    const searching = await Ride.create((await mk('searching', { searchExpiresAt: old })) as never);
+    const requested = await Ride.create((await mk('requested', {})) as never);
     await Ride.collection.updateOne({ _id: requested._id }, { $set: { createdAt: old } }); // createdAt is immutable through the model
-    const fresh = await Ride.create(mk('searching', { searchExpiresAt: new Date(Date.now() + 60_000) }) as never);
+    const fresh = await Ride.create((await mk('searching', { searchExpiresAt: new Date(Date.now() + 60_000) })) as never);
 
     const out = await sweepStaleRides(undefined);
     expect(out).toEqual({ noPilot: 1, cancelled: 1, staleActive: 0 });

@@ -44,9 +44,11 @@ export async function assertAccountActive(typ: 'access' | 'pilot', userId: strin
   if (activeCache.get<boolean>(key)) return;
   const doc =
     typ === 'access'
-      ? await Rider.findById(userId).select('status').lean()
+      ? await Rider.findById(userId).select('status isDeleted').lean()
       : await Pilot.findById(userId).select('status').lean();
-  if (!doc) throw new AppError('UNAUTHORIZED', 'Account not found', 401);
+  if (!doc || (doc as { isDeleted?: boolean }).isDeleted || doc.status === 'deleted') {
+    throw new AppError('UNAUTHORIZED', 'Account not found', 401);
+  }
   if (doc.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
   activeCache.set(key, true);
 }

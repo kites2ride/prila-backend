@@ -23,7 +23,14 @@ export type PilotLiveState = {
   safetyPaused?: boolean;
   kycStatus?: string;
   online: boolean;
+  /** Pilot's average rating and how many ratings it rests on (from the pilot document). */
+  ratingAvg?: number;
+  ratingCount?: number;
+  /** Epoch ms since the pilot last became available (went online, offer released, trip ended). Longer idle ranks higher. */
+  idleSince: number;
   flaggedMocked?: boolean;
+  /** When eligibility (active, KYC approved, not paused, vehicle, gender...) was last read from Mongo. */
+  profileCheckedAt?: number;
 };
 
 export type DispatchLogEntry = {
@@ -43,4 +50,6 @@ export type Candidate = {
   cell: string;
   distanceM: number;
   vehicleType?: string;
+  /** Composite ranking score (lower is better). */
+  score?: number;
 };

@@ -18,6 +18,7 @@ function pilot(id: string, over: Partial<PilotLiveState> = {}): PilotLiveState {
     lat,
     lng,
     cell: toCell(lat, lng, 8),
+    idleSince: NOW,
     updatedAt: NOW,
     status: 'idle',
     serviceTypes: ['bike'],

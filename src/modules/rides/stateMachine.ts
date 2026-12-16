@@ -66,3 +66,8 @@ export const ACTIVE_PILOT_STATUSES: RideStatus[] = [
   'pilot_arrived',
   'in_progress',
 ];
+
+/** A ride in one of these statuses blocks its rider (and its pilot, once assigned) from another live ride. */
+export function isActiveStatus(status: string | null | undefined): boolean {
+  return ACTIVE_RIDER_STATUSES.includes(status as RideStatus);
+}

@@ -1,9 +1,42 @@
 import { haversineM } from '../rides/geo.js';
-import { getDispatchConfig } from './config.js';
+import { getDispatchConfig, type DispatchConfig } from './config.js';
 import { cellsAtRing, toCell } from './h3.js';
 import { locationStore } from './locationStore.js';
 import { shakthiPilotAllowed } from './shakthi.js';
 import type { Candidate, DispatchLogEntry } from './types.js';
+
+type RankConfig = Pick<
+  DispatchConfig,
+  | 'maxPickupDistanceM'
+  | 'rankWeightDistance'
+  | 'rankWeightRating'
+  | 'rankWeightIdle'
+  | 'rankIdleCapMin'
+  | 'rankNeutralRating'
+  | 'rankMinRatings'
+>;
+
+/**
+ * Composite ranking score, ascending (lower is offered first):
+ *   w_d * (distance / maxPickupDistance) - w_r * ((effectiveRating - 3) / 2) - w_i * (min(idleMin, cap) / cap)
+ * A pilot with fewer than `rankMinRatings` ratings counts as `rankNeutralRating`, so a new pilot is neither
+ * favoured nor punished. Distance is the main term; rating and idle time re-order pilots at similar distances.
+ */
+export function rankScore(
+  p: { distanceM: number; ratingAvg?: number; ratingCount?: number; idleSince: number },
+  cfg: RankConfig,
+  now: number,
+): number {
+  const rated = (p.ratingCount ?? 0) >= cfg.rankMinRatings && p.ratingAvg != null;
+  const rating = rated ? (p.ratingAvg as number) : cfg.rankNeutralRating;
+  const cap = Math.max(1, cfg.rankIdleCapMin);
+  const idleMin = Math.max(0, now - p.idleSince) / 60_000;
+  return (
+    cfg.rankWeightDistance * (p.distanceM / Math.max(1, cfg.maxPickupDistanceM)) -
+    cfg.rankWeightRating * ((rating - 3) / 2) -
+    cfg.rankWeightIdle * (Math.min(idleMin, cap) / cap)
+  );
+}
 
 export async function findCandidates(input: {
   pickupLat: number;
@@ -13,6 +46,12 @@ export async function findCandidates(input: {
   shakthiRequested?: boolean;
   riderIsFemale?: boolean;
   now?: number;
+  /**
+   * When set, the chosen pilots are claimed (idle -> offered for this ride) in the SAME synchronous step that
+   * picked them. Nothing awaits between "looked idle" and "claimed", so two searches in one process can never
+   * end up with the same pilot. Only the pilots actually claimed are returned.
+   */
+  claim?: { rideId: string; deadlineMs: number };
 }): Promise<{ candidates: Candidate[]; log: DispatchLogEntry }> {
   const started = Date.now();
   const cfg = await getDispatchConfig();
@@ -60,23 +99,31 @@ export async function findCandidates(input: {
         cell: p.cell,
         distanceM,
         vehicleType: p.vehicleType,
+        score: rankScore({ distanceM, ratingAvg: p.ratingAvg, ratingCount: p.ratingCount, idleSince: p.idleSince }, cfg, now),
       });
     }
 
+    // The whole ring above is scanned before stopping, so pilots in the same ring are compared fairly.
     if (found.length >= cfg.minCandidates) break;
   }
 
-  found.sort((a, b) => a.distanceM - b.distanceM);
+  found.sort((a, b) => (a.score ?? 0) - (b.score ?? 0) || a.distanceM - b.distanceM);
   const limited = found.slice(0, Math.max(cfg.batchSize, cfg.minCandidates));
+  // NO await from the pilot scan above to here: that is what makes the claim atomic.
+  let chosen = limited.slice(0, cfg.batchSize);
+  if (input.claim) {
+    const { rideId, deadlineMs } = input.claim;
+    chosen = chosen.filter((c) => locationStore.claimOffer(c.pilotId, rideId, deadlineMs));
+  }
 
   return {
-    candidates: limited.slice(0, cfg.batchSize),
+    candidates: chosen,
     log: {
       at: new Date().toISOString(),
       event: 'candidate_search',
       cells: cellsSearched,
       candidateCount: limited.length,
-      pilotIds: limited.slice(0, cfg.batchSize).map((c) => c.pilotId),
+      pilotIds: chosen.map((c) => c.pilotId),
       ms: Date.now() - started,
     },
   };

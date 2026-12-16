@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { AppError } from '../../lib/errors.js';
 import { getAgeConfig } from '../app/service.js';
 import { AdminAuditLog } from '../app/model.js';
+import { checkReferralCode, commitReferralCode, getReferralState } from '../referrals/service.js';
 import { Rider } from './model.js';
 import { rideCountsByRider } from './riderRideHistory.js';
 import { ageFromDob, isRiderEligibleForStudentCoupon, type AgeConfig } from './age.js';
@@ -19,6 +20,8 @@ export const riderProfileSchema = z.object({
   name: z.string().trim().min(2, 'Enter your full name').max(80).optional(),
   gender: z.enum(['female', 'male', 'other']).optional(),
   dob: dobString.optional(),
+  /** First-time only: a friend's customer referral code. Blank = none. */
+  referralCode: z.string().trim().max(20).optional().or(z.literal('').transform(() => undefined)),
 });
 
 export const adminDobSchema = z.object({
@@ -78,12 +81,15 @@ export function publicRiderProfile(rider: RiderLean, cfg: AgeConfig) {
 export async function getRiderProfile(riderId: string) {
   const [rider, cfg] = await Promise.all([Rider.findById(riderId).lean(), getAgeConfig()]);
   if (!rider) throw new AppError('NOT_FOUND', 'Rider not found', 404);
-  return publicRiderProfile(rider, cfg);
+  return { ...publicRiderProfile(rider, cfg), ...(await getReferralState('CUSTOMER', riderId)) };
 }
 
 export async function updateRiderProfile(riderId: string, body: z.infer<typeof riderProfileSchema>) {
   const [rider, cfg] = await Promise.all([Rider.findById(riderId), getAgeConfig()]);
   if (!rider) throw new AppError('NOT_FOUND', 'Rider not found', 404);
+
+  // Strict: a bad code rejects the whole update. Re-sending the saved code is a no-op.
+  const referral = body.referralCode ? await checkReferralCode('CUSTOMER', riderId, body.referralCode) : null;
 
   const set: Record<string, unknown> = {};
   if (body.name !== undefined) set.name = body.name;
@@ -126,7 +132,8 @@ export async function updateRiderProfile(riderId: string, body: z.infer<typeof r
   if (set.dob) filter.dobLocked = { $ne: true };
   const updated = await Rider.findOneAndUpdate(filter, { $set: set }, { returnDocument: 'after' }).lean();
   if (!updated) throw new AppError('DOB_LOCKED', 'Date of birth can only be updated via Support.', 400);
-  return publicRiderProfile(updated, cfg);
+  if (referral) await commitReferralCode('CUSTOMER', riderId, referral);
+  return { ...publicRiderProfile(updated, cfg), ...(await getReferralState('CUSTOMER', riderId)) };
 }
 
 /** Admin-only DOB correction (genuine sign-up typos). Stays locked; audited. */

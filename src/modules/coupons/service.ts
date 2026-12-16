@@ -4,6 +4,7 @@ import { getCouponsEnabled, writeAudit } from '../app/service.js';
 import { City } from '../app/model.js';
 import { Rider } from '../auth/model.js';
 import { isRiderEligibleForStudentCoupon, istToday } from '../auth/age.js';
+import { deviceReusedByRiderWithRide } from '../fraud/service.js';
 import { Ride } from '../rides/model.js';
 import { Coupon, CouponRedemption } from './model.js';
 
@@ -42,6 +43,7 @@ type CouponDoc = {
   paymentMethods?: string[] | null;
   isPublic?: boolean | null;
   isActive?: boolean | null;
+  ownerRiderId?: Types.ObjectId | null;
 };
 
 const roundRupee = (paise: number) => Math.round(paise / 100) * 100;
@@ -179,6 +181,10 @@ export async function evaluateCoupon(input: {
   const code = normalizeCode(input.code);
   const coupon = (await Coupon.findOne({ code }).lean()) as CouponDoc | null;
   if (!coupon || !coupon.isActive) return fail('COUPON_INVALID', 'This coupon code is not valid.');
+  // Referral reward coupons are private to one rider; to anyone else the code simply does not exist.
+  if (coupon.ownerRiderId && String(coupon.ownerRiderId) !== input.riderId) {
+    return fail('COUPON_INVALID', 'This coupon code is not valid.');
+  }
   if (coupon.startsAt && coupon.startsAt > now) return fail('COUPON_NOT_STARTED', 'This coupon is not active yet.');
   if (coupon.expiresAt && coupon.expiresAt <= now) return fail('COUPON_EXPIRED', 'This coupon has expired.');
   if (coupon.maxTotalUses != null && (coupon.usedCount ?? 0) >= coupon.maxTotalUses) {
@@ -207,6 +213,9 @@ export async function evaluateCoupon(input: {
     return coupon.audience === 'students'
       ? fail('COUPON_AUDIENCE', 'This coupon is for verified students only.')
       : fail('COUPON_AUDIENCE', 'This coupon is for new users only.');
+  }
+  if (coupon.audience === 'new_users' && (await deviceReusedByRiderWithRide(input.riderId))) {
+    return fail('COUPON_AUDIENCE', 'This offer is only valid on a new device.');
   }
   if (coupon.maxUsesPerUser != null && (await riderUses(coupon._id, input.riderId)) >= coupon.maxUsesPerUser) {
     return fail('COUPON_USER_LIMIT', 'You have already used this coupon.');
@@ -253,6 +262,7 @@ export async function listAvailable(
   const rows = (await Coupon.find({
     isActive: true,
     isPublic: true,
+    ownerRiderId: null,
     $and: [
       { $or: [{ startsAt: null }, { startsAt: { $exists: false } }, { startsAt: { $lte: now } }] },
       { $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }] },
@@ -462,7 +472,7 @@ const isDup = (e: unknown) => !!e && typeof e === 'object' && (e as { code?: num
 
 export async function adminList() {
   const [rows, agg] = await Promise.all([
-    Coupon.find().sort({ isSystemDefault: -1, createdAt: -1 }).limit(500).lean() as unknown as Promise<CouponDoc[]>,
+    Coupon.find({ ownerRiderId: null }).sort({ isSystemDefault: -1, createdAt: -1 }).limit(500).lean() as unknown as Promise<CouponDoc[]>,
     CouponRedemption.aggregate<{ _id: Types.ObjectId; n: number; paise: number }>([
       { $match: { status: 'redeemed' } },
       { $group: { _id: '$couponId', n: { $sum: 1 }, paise: { $sum: '$discountPaise' } } },

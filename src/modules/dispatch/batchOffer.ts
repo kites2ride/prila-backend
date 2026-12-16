@@ -8,6 +8,7 @@ import { findCandidates } from './candidates.js';
 import { getDispatchConfig } from './config.js';
 import { locationStore } from './locationStore.js';
 import { markDirty } from './persistence.js';
+import { dispatchStats } from './stats.js';
 import type { DispatchLogEntry } from './types.js';
 import {
   dataOnlyRideOffersEnabled,
@@ -61,6 +62,9 @@ export async function runBatchOffer(
 
   emitRider(app, String(ride.riderId), 'dispatch:searching', { rideId });
 
+  // The pilots are claimed (idle -> offered for THIS ride) inside findCandidates, in the same synchronous step
+  // that picks them: no await in between, so a parallel search can never be handed the same pilot.
+  const deadline = new Date(Date.now() + cfg.offerTimeoutSec * 1000);
   const { candidates, log } = await findCandidates({
     pickupLat: lat,
     pickupLng: lng,
@@ -68,8 +72,20 @@ export async function runBatchOffer(
     excludePilotIds: exclude,
     shakthiRequested: ride.shakthiRequested === true,
     riderIsFemale: ride.riderGender === 'female',
+    claim: { rideId, deadlineMs: deadline.getTime() },
   });
-  await appendLog(rideId, log);
+  // From here on every early exit must give the claimed pilots back (only ones still offered for this ride).
+  const release = () => {
+    for (const c of candidates) {
+      if (locationStore.releaseOffer(c.pilotId, rideId)) markDirty(c.pilotId);
+    }
+  };
+  try {
+    await appendLog(rideId, log);
+  } catch (err) {
+    release();
+    throw err;
+  }
 
   if (!candidates.length) {
     emitRider(app, String(ride.riderId), 'dispatch:matching', { rideId, waiting: true });
@@ -82,36 +98,28 @@ export async function runBatchOffer(
     return;
   }
 
-  const deadline = new Date(Date.now() + cfg.offerTimeoutSec * 1000);
   const ids = candidates.map((c) => new Types.ObjectId(c.pilotId));
-
-  for (const c of candidates) {
-    locationStore.setStatus(c.pilotId, 'offered', {
-      offerRideId: rideId,
-      offerExpiresAt: deadline.getTime(),
-    });
-    markDirty(c.pilotId);
-  }
+  for (const c of candidates) markDirty(c.pilotId);
 
   // Only if this loop is still the current one and the ride is still searching: otherwise a late loop would
   // overwrite a newer deadline or re-offer a ride someone just accepted.
-  const opened = await Ride.findOneAndUpdate(
-    { _id: rideId, status: 'searching', dispatchGen: gen },
-    {
-      $addToSet: { offeredPilotIds: { $each: ids } },
-      $set: { acceptDeadlineAt: deadline, currentBatchPilotIds: ids },
-      $inc: { matchingAttempt: 1 },
-    },
-  );
+  let opened;
+  try {
+    opened = await Ride.findOneAndUpdate(
+      { _id: rideId, status: 'searching', dispatchGen: gen },
+      {
+        $addToSet: { offeredPilotIds: { $each: ids } },
+        $set: { acceptDeadlineAt: deadline, currentBatchPilotIds: ids },
+        $inc: { matchingAttempt: 1 },
+      },
+    );
+  } catch (err) {
+    release();
+    throw err;
+  }
   if (!opened) {
-    // Superseded or no longer searching: give the pilots we just marked "offered" their lock back.
-    for (const c of candidates) {
-      const live = locationStore.get(c.pilotId);
-      if (live?.status === 'offered' && live.offerRideId === rideId) {
-        locationStore.setStatus(c.pilotId, 'idle');
-        markDirty(c.pilotId);
-      }
-    }
+    // Superseded or no longer searching: give the pilots we just claimed their lock back.
+    release();
     return;
   }
 
@@ -119,19 +127,7 @@ export async function runBatchOffer(
 
   const { estimatePilotNetPaise } = await import('../ledger/service.js');
   const pilotNetPaise = await estimatePilotNetPaise(ride).catch(() => null);
-  const payload = {
-    rideId,
-    serviceType: ride.serviceType,
-    pickup: ride.pickup,
-    drop: ride.drop,
-    distanceM: ride.distanceM,
-    pilotNetPaise,
-    fareTotalPaise: ride.fareTotalPaise,
-    estFarePaise: ride.fareTotalPaise,
-    acceptTimeoutSec: cfg.offerTimeoutSec,
-    acceptDeadlineAt: deadline.toISOString(),
-    expiresAt: deadline.toISOString(),
-  };
+  const payload = buildOfferPayload(ride, deadline, cfg.offerTimeoutSec, pilotNetPaise);
 
   for (const c of candidates) {
     emitPilot(app, c.pilotId, 'ride:offer', payload);
@@ -175,6 +171,49 @@ export async function runBatchOffer(
   }, cfg.offerTimeoutSec * 1000 + 200);
 }
 
+type OfferRide = {
+  serviceType?: unknown;
+  pickup?: unknown;
+  drop?: unknown;
+  distanceM?: unknown;
+  fareTotalPaise?: unknown;
+};
+
+/** The `ride:offer` socket payload; shared by the live batch and the on-reconnect replay. */
+function buildOfferPayload(ride: OfferRide, deadline: Date, offerTimeoutSec: number, pilotNetPaise: number | null) {
+  return {
+    rideId: String((ride as { _id?: unknown })._id ?? ''),
+    serviceType: ride.serviceType,
+    pickup: ride.pickup,
+    drop: ride.drop,
+    distanceM: ride.distanceM,
+    pilotNetPaise,
+    fareTotalPaise: ride.fareTotalPaise,
+    estFarePaise: ride.fareTotalPaise,
+    acceptTimeoutSec: offerTimeoutSec,
+    acceptDeadlineAt: deadline.toISOString(),
+    expiresAt: deadline.toISOString(),
+  };
+}
+
+/**
+ * The offer this pilot can still accept right now (they are in the open batch and its deadline is in the
+ * future), as the `ride:offer` payload; null when there is none. Used to show it at once to a pilot whose
+ * socket reconnects mid-offer.
+ */
+export async function pendingOfferPayload(pilotId: string, now = Date.now()) {
+  const ride = await Ride.findOne({
+    status: 'searching',
+    currentBatchPilotIds: new Types.ObjectId(pilotId),
+    acceptDeadlineAt: { $gt: new Date(now) },
+  });
+  if (!ride?.acceptDeadlineAt) return null;
+  const cfg = await getDispatchConfig();
+  const { estimatePilotNetPaise } = await import('../ledger/service.js');
+  const pilotNetPaise = await estimatePilotNetPaise(ride).catch(() => null);
+  return buildOfferPayload(ride, ride.acceptDeadlineAt, cfg.offerTimeoutSec, pilotNetPaise);
+}
+
 async function onBatchTimeout(
   app: FastifyInstance,
   rideId: string,
@@ -187,11 +226,11 @@ async function onBatchTimeout(
     { $set: { currentBatchPilotIds: [], acceptDeadlineAt: null } },
   );
   if (!closed) return;
+  dispatchStats.recordTimeout();
 
   for (const id of offeredIds) {
-    const live = locationStore.get(id);
-    if (live?.status === 'offered' && live.offerRideId === rideId) {
-      locationStore.setStatus(id, 'idle');
+    // Only a pilot still offered for THIS ride is released; one already on another ride/offer is left alone.
+    if (locationStore.releaseOffer(id, rideId)) {
       markDirty(id);
       emitPilot(app, id, 'ride:offer_cancelled', { rideId, reason: 'timeout' });
     }
@@ -216,11 +255,7 @@ export function releaseOtherOffers(
 ) {
   for (const id of offeredPilotIds) {
     if (id === winnerPilotId) continue;
-    const live = locationStore.get(id);
-    if (live?.status === 'offered' && live.offerRideId === rideId) {
-      locationStore.setStatus(id, 'idle');
-      markDirty(id);
-    }
+    if (locationStore.releaseOffer(id, rideId)) markDirty(id);
     emitPilot(app, id, 'ride:offer_taken', { rideId });
     pushRideRequestDismiss([id], rideId);
   }
@@ -232,9 +267,7 @@ export async function releaseOfferOnCancel(app: FastifyInstance, rideId: string)
   await Ride.updateOne({ _id: rideId }, { $set: { currentBatchPilotIds: [] } });
   for (const id of ride.offeredPilotIds ?? []) {
     const pid = String(id);
-    const live = locationStore.get(pid);
-    if (live?.offerRideId === rideId) {
-      locationStore.setStatus(pid, 'idle');
+    if (locationStore.releaseOffer(pid, rideId)) {
       markDirty(pid);
       emitPilot(app, pid, 'ride:offer_cancelled', { rideId, reason: 'cancelled' });
     }
@@ -261,6 +294,7 @@ async function markNoPilot(rideId: string) {
     },
   );
   if (!moved) return;
+  dispatchStats.recordNoPilot();
   await releaseCouponForRide(rideId).catch(() => undefined);
   void notifyEvent('NO_PILOT_FOUND', String(current.riderId), { rideId });
 }

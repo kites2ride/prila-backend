@@ -33,6 +33,9 @@ async function tickSweep() {
   const cfg = await getDispatchConfig();
   // A pilot on a trip stays in the store through a GPS gap: dropping them would make them look free (idle) again.
   locationStore.sweepStale(cfg.locationTtlSec * 1000, Date.now(), (p) => p.status === 'on_ride');
+  // Safety net: an offer whose deadline passed long ago (its loop crashed) must not keep a pilot unavailable.
+  const freed = locationStore.releaseExpiredOffers();
+  for (const id of freed) markDirty(id);
 }
 
 async function tickPersist() {

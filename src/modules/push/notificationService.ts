@@ -74,9 +74,30 @@ export function buildFcmMessage(spec: PushSpec): Record<string, unknown> {
     case 'urgent_data':
       // No top-level `notification`: Android must wake our background handler (ringtone, overlay).
       android.priority = 'high';
-      apnsHeaders['apns-push-type'] = 'background'; // APNs only allows priority 5 for background pushes
-      apnsHeaders['apns-priority'] = '5';
-      message.apns = { headers: apnsHeaders, payload: { aps: { 'content-available': 1 } } };
+      if (spec.title) {
+        // A NEW ride offer. iOS must alert right away even when the pilot app is backgrounded, and Apple only allows
+        // priority 10 for alert pushes (a `background` push with priority 10 is rejected). So iOS gets a
+        // Time-Sensitive alert (breaks through Focus / scheduled summary); content-available still wakes the app.
+        // The alert lives only under `apns`, so Android stays data-only. Needs the app's Time Sensitive capability.
+        apnsHeaders['apns-push-type'] = 'alert';
+        apnsHeaders['apns-priority'] = '10';
+        message.apns = {
+          headers: apnsHeaders,
+          payload: {
+            aps: {
+              alert: { title: spec.title, body: spec.body ?? '' },
+              sound: spec.sound?.ios ?? 'default',
+              'interruption-level': 'time-sensitive',
+              'content-available': 1,
+            },
+          },
+        };
+      } else {
+        // Silent control pushes (e.g. "stop ringing"): background pushes may only use priority 5.
+        apnsHeaders['apns-push-type'] = 'background';
+        apnsHeaders['apns-priority'] = '5';
+        message.apns = { headers: apnsHeaders, payload: { aps: { 'content-available': 1 } } };
+      }
       break;
     case 'realtime':
     case 'live':
@@ -500,7 +521,13 @@ export function pushIncomingRide(candidates: Array<{ pilotId: string; distanceM?
     void (async () => {
       try {
         const tokens = await tokensForUser('pilot', c.pilotId);
-        await sendToTokens(tokens, { kind: 'urgent_data', ttlMs: 22_000, data: incomingRideData(info, c.distanceM) });
+        await sendToTokens(tokens, {
+          kind: 'urgent_data',
+          ttlMs: 22_000,
+          title: 'New ride request',
+          body: [info.pickupName, info.dropName].filter(Boolean).join(' \u2192 ') || 'Tap to view',
+          data: incomingRideData(info, c.distanceM),
+        });
       } catch {
         /* optional */
       }

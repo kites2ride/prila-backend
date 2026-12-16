@@ -4,6 +4,7 @@ import { AppError } from '../../lib/errors.js';
 import { ConfigSingleton } from '../app/model.js';
 import { Pilot } from '../auth/model.js';
 import { Ride } from '../rides/model.js';
+import { recordFlag } from '../fraud/service.js';
 import { pilotRideCounts } from './pilotRideHistory.js';
 import { istDayBounds } from '../admin/ist.js';
 import { resolveCommission } from './commission.js';
@@ -217,28 +218,81 @@ export async function settleRideCompletion(rideId: string) {
   return { grossPaise, netPaise, commissionPaise: totalPlatform };
 }
 
-async function checkIncentives(pilotId: string, cityId: string) {
+export async function checkIncentives(pilotId: string, cityId: string) {
   const rules = await IncentiveRule.find({ enabled: true }).lean();
   if (!rules.length) return;
 
   const today = new Date();
   const ymd = today.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const { from, to } = istDayBounds(ymd, ymd);
-  const tripsToday = await Ride.countDocuments({
+  const todays = await Ride.find({
     pilotId,
     status: { $in: ['completed', 'paid'] },
     updatedAt: { $gte: from, $lte: to },
-  });
+  })
+    .select('riderId distanceM actualDistanceMeters fareTotalPaise updatedAt')
+    .sort({ updatedAt: 1, _id: 1 }) // stable: which trip is "the extra one" must not depend on insert timing
+    .lean();
 
   for (const rule of rules) {
     if (rule.cityId && String(rule.cityId) !== cityId) continue;
     if (rule.trigger !== 'trips_per_day') continue;
+    const tripsToday = await countEligibleTrips(todays, pilotId, ymd, rule);
     if (tripsToday < (rule.threshold ?? 10)) continue;
     const idem = `incentive:${rule.code}:${pilotId}:${ymd}`;
     const exists = await LedgerEntry.findOne({ idempotencyKey: idem });
     if (exists) continue;
     await creditIncentive(pilotId, rule.amountPaise, idem, rule.code, rule.title);
   }
+}
+
+export const INCENTIVE_DEFAULTS = { minDistanceMeters: 500, minFarePaise: 1500, maxTripsPerPairPerDay: 2 } as const;
+
+type CountedRide = {
+  _id: Types.ObjectId;
+  riderId: Types.ObjectId;
+  distanceM?: number | null;
+  actualDistanceMeters?: number | null;
+  fareTotalPaise?: number | null;
+};
+
+/**
+ * How many of today's completed trips count toward a trips_per_day rule: too-short / too-cheap trips are
+ * ignored, and each (rider, pilot) pair counts at most maxTripsPerPairPerDay. A trip beyond the pair cap is
+ * flagged for review but never touches the trip itself or the pilot's pay.
+ */
+async function countEligibleTrips(
+  rides: CountedRide[],
+  pilotId: string,
+  ymd: string,
+  rule: { minDistanceMeters?: number | null; minFarePaise?: number | null; maxTripsPerPairPerDay?: number | null },
+): Promise<number> {
+  const minDistance = rule.minDistanceMeters ?? INCENTIVE_DEFAULTS.minDistanceMeters;
+  const minFare = rule.minFarePaise ?? INCENTIVE_DEFAULTS.minFarePaise;
+  const pairCap = rule.maxTripsPerPairPerDay ?? INCENTIVE_DEFAULTS.maxTripsPerPairPerDay;
+  const perPair = new Map<string, number>();
+  let counted = 0;
+  for (const r of rides) {
+    const distance = r.actualDistanceMeters ?? r.distanceM ?? 0;
+    if (distance < minDistance) continue;
+    if ((r.fareTotalPaise ?? 0) < minFare) continue;
+    const pair = String(r.riderId);
+    const n = (perPair.get(pair) ?? 0) + 1;
+    perPair.set(pair, n);
+    if (n > pairCap) {
+      await recordFlag({
+        type: 'REPEAT_PAIR_CAP',
+        riderId: r.riderId,
+        pilotId,
+        rideId: r._id,
+        details: { tripsThatDay: n, cap: pairCap, day: ymd },
+        dedupeKey: `repeat_pair:${String(r._id)}`,
+      });
+      continue;
+    }
+    counted += 1;
+  }
+  return counted;
 }
 
 export async function creditIncentive(
@@ -261,6 +315,37 @@ export async function creditIncentive(
     meta: { code, title },
     note: title ?? code,
   });
+}
+
+/**
+ * Referral reward for the REFERRER pilot. Safe to call any number of times: the wallet is only incremented if the
+ * marker `referral:<recordId>` is not yet in its `settledRides` (one atomic update), and the ledger row has a
+ * unique idempotency key. Returns true when this call credited the wallet.
+ */
+export async function creditReferralReward(pilotId: string, recordId: string, amountPaise: number): Promise<boolean> {
+  const key = `referral:${recordId}`;
+  let credited = false;
+  try {
+    const w = await PilotWallet.findOneAndUpdate(
+      { pilotId, settledRides: { $ne: key } },
+      { $inc: { balancePaise: amountPaise }, $push: { settledRides: { $each: [key], $slice: -500 } } },
+      { upsert: true, returnDocument: 'after' },
+    );
+    credited = !!w;
+  } catch (e: unknown) {
+    // Wallet exists and already holds the marker: this reward was credited before.
+    if (!(e && typeof e === 'object' && (e as { code?: number }).code === 11000)) throw e;
+  }
+  await appendLedger({
+    type: 'incentive',
+    party: 'pilot',
+    amountPaise,
+    pilotId,
+    idempotencyKey: key,
+    meta: { code: 'REFERRAL', recordId },
+    note: 'Referral reward',
+  });
+  return credited;
 }
 
 export async function getWallet(pilotId: string) {
@@ -526,12 +611,13 @@ export async function getPilotReviews(pilotId: string, page: number, limit: numb
     pilotRating: { $gte: 1 },
     status: { $in: ['completed', 'paid'] as const },
   };
-  const [items, total, agg] = await Promise.all([
+  const [recent, items, total, agg] = await Promise.all([
+    Ride.find(filter as never).sort({ updatedAt: -1 }).limit(500).select('pilotRating pilotRatingTags').lean(),
     Ride.find(filter as never)
       .sort({ updatedAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
-      .select('pilotRating pilotRatingTags serviceType updatedAt pickup.name drop.name')
+      .select('pilotRating pilotRatingTags serviceType')
       .lean(),
     Ride.countDocuments(filter as never),
     Ride.aggregate([
@@ -546,6 +632,18 @@ export async function getPilotReviews(pilotId: string, page: number, limit: numb
     ]),
   ]);
 
+  // Rolling window: the last 500 rated trips.
+  const breakdown: Record<string, number> = { '5': 0, '4': 0, '3': 0, '2': 0, '1': 0 };
+  const compliments: Record<string, number> = {};
+  const positive = new Set(['polite', 'safe', 'on_time', 'clean_vehicle', 'knew_route']);
+  for (const r of recent as Array<Record<string, unknown>>) {
+    const star = String(Math.min(5, Math.max(1, Math.round(Number(r.pilotRating)))));
+    breakdown[star] = (breakdown[star] ?? 0) + 1;
+    for (const t of (r.pilotRatingTags as string[]) ?? []) {
+      if (positive.has(t)) compliments[t] = (compliments[t] ?? 0) + 1;
+    }
+  }
+
   return {
     average: agg[0]?.avg ? Math.round(agg[0].avg * 10) / 10 : null,
     count: agg[0]?.count ?? 0,
@@ -554,10 +652,10 @@ export async function getPilotReviews(pilotId: string, page: number, limit: numb
       rating: r.pilotRating,
       tags: (r.pilotRatingTags as string[]) ?? [],
       serviceType: r.serviceType,
-      at: r.updatedAt,
-      pickup: (r.pickup as { name?: string } | undefined)?.name,
-      drop: (r.drop as { name?: string } | undefined)?.name,
+      // Privacy: no route or timestamp is exposed, so a rating cannot be traced to a rider.
     })),
+    breakdown,
+    compliments,
     page,
     limit,
     total,

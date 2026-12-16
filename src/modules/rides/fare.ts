@@ -7,6 +7,7 @@ import { Rider } from '../auth/model.js';
 import { isRiderEligibleForStudentCoupon } from '../auth/age.js';
 import { getCustomerOfferConfig } from '../app/service.js';
 import { Ride } from './model.js';
+import { deviceReusedByRiderWithRide } from '../fraud/service.js';
 import { createLogger } from '../../lib/logger.js';
 
 let logger: ReturnType<typeof createLogger> | null = null;
@@ -237,6 +238,9 @@ async function applyCoupon(input: {
 
   if (rule.kind === 'first_ride' && completed > 0) {
     throw new AppError('COUPON_INVALID', 'First-ride coupon only', 400);
+  }
+  if (rule.kind === 'first_ride' && (await deviceReusedByRiderWithRide(String(input.riderId)))) {
+    throw new AppError('COUPON_INVALID', 'This offer is only valid on a new device', 400);
   }
   if (rule.kind === 'ride_milestone') {
     const need = rule.milestoneRideCount ?? 5;

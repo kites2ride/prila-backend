@@ -6,6 +6,7 @@ import { adminGenderSchema, adminSetRiderGender, listRidersForAdmin, adminCorrec
 import { adminLoginSchema, otpRequestSchema, otpVerifySchema, refreshSchema } from './schemas.js';
 import { adminResetRideCode } from './ridePin.js';
 import { adminRiderRideHistory, riderRidesQuery } from './riderRideHistory.js';
+import { deleteRiderAccount } from './riderAccount.js';
 import * as authService from './service.js';
 
 const adminRidersQuery = z.object({
@@ -37,6 +38,10 @@ export async function authRoutes(app: FastifyInstance) {
   app.get('/rider/me', { preHandler: authenticateRider }, async (req, reply) => {
     return reply.send(ok(await getRiderProfile(req.user.sub)));
   });
+  /** Same payload as /rider/me (adds `referredByCode` + `canApplyReferral`). */
+  app.get('/rider/profile', { preHandler: authenticateRider }, async (req, reply) => {
+    return reply.send(ok(await getRiderProfile(req.user.sub)));
+  });
 
   /** Post-OTP profile setup: name, gender, DOB (age gate, locked after first valid save). */
   app.patch('/rider/profile', {
@@ -46,6 +51,13 @@ export async function authRoutes(app: FastifyInstance) {
       const body = riderProfileSchema.parse(req.body);
       return reply.send(ok(await updateRiderProfile(req.user.sub, body)));
     },
+  });
+
+  /** Play-Store account deletion: anonymises the rider and ends every session. 409 while a ride is live. */
+  app.delete('/rider/account', {
+    preHandler: authenticateRider,
+    config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
+    handler: async (req, reply) => reply.send(ok(await deleteRiderAccount(req.user.sub))),
   });
 
   app.get('/admin/riders', { preHandler: authenticateAdmin }, async (req, reply) => {

@@ -20,6 +20,17 @@ export type DispatchConfig = {
   boostStepPaise: number;
   /** Most a rider can add in total (paise). 0 = feature off. */
   boostMaxPaise: number;
+  /** Reject an accept when the rider and the pilot share a phone number (self-ride farming). */
+  blockSelfRides: boolean;
+  /** Candidate ranking weights (lower score wins): distance, rating and idle time. */
+  rankWeightDistance: number;
+  rankWeightRating: number;
+  rankWeightIdle: number;
+  /** Idle time beyond this many minutes earns no extra credit. */
+  rankIdleCapMin: number;
+  /** Rating assumed for a pilot with fewer than rankMinRatings ratings. */
+  rankNeutralRating: number;
+  rankMinRatings: number;
 };
 
 export type SurgeConfig = {
@@ -48,6 +59,13 @@ const dispatchDefaults: DispatchConfig = {
   maxSpeedMps: 55, // ~200 km/h hard gate for spoof / teleport
   boostStepPaise: 1000, // ₹10
   boostMaxPaise: 5000, // ₹50
+  blockSelfRides: true,
+  rankWeightDistance: 0.6,
+  rankWeightRating: 0.2,
+  rankWeightIdle: 0.2,
+  rankIdleCapMin: 30,
+  rankNeutralRating: 4.0,
+  rankMinRatings: 5,
 };
 
 const surgeDefaults: SurgeConfig = {

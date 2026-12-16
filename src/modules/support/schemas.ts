@@ -1,0 +1,52 @@
+import { z } from 'zod';
+import { TICKET_CATEGORIES } from './model.js';
+
+/**
+ * Indian mobile (6-9 start, 10 digits; optional +91 / 91 / 0 prefix) -> "+91XXXXXXXXXX".
+ * Toll-free helplines (1800 / 1860 + 6-7 digits) are kept as plain digits. Returns null when malformed.
+ */
+export function normalizeIndianNumber(raw: string): string | null {
+  const s = raw.replace(/[\s\-().]/g, '');
+  if (!/^\+?\d+$/.test(s)) return null;
+  let digits = s.startsWith('+') ? s.slice(1) : s;
+  if (s.startsWith('+') && !digits.startsWith('91')) return null;
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  if (/^[6-9]\d{9}$/.test(digits)) return `+91${digits}`;
+  if (!s.startsWith('+') && /^1(800|860)\d{6,7}$/.test(s)) return s;
+  return null;
+}
+
+const phoneField = z
+  .string()
+  .trim()
+  .min(1, 'Required')
+  .transform((v, ctx) => {
+    const n = normalizeIndianNumber(v);
+    if (!n) {
+      ctx.addIssue({ code: 'custom', message: 'Enter a valid Indian mobile or helpline number' });
+      return z.NEVER;
+    }
+    return n;
+  });
+
+const hoursField = z.string().trim().min(1, 'Required').max(80);
+
+export const supportConfigUpdateSchema = z
+  .object({
+    pilotSupportPhone: phoneField,
+    pilotSupportWhatsApp: phoneField,
+    customerSupportPhone: phoneField,
+    customerSupportWhatsApp: phoneField,
+    supportHoursEn: hoursField,
+    supportHoursTe: hoursField,
+  })
+  .partial()
+  .refine((o) => Object.keys(o).length > 0, { message: 'Provide at least one field' });
+
+export const ticketCreateSchema = z.object({
+  category: z.enum(TICKET_CATEGORIES),
+  subject: z.string().trim().min(1).max(120),
+  message: z.string().trim().min(1).max(1000),
+  rideId: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid ride id').nullish(),
+});

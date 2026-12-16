@@ -90,9 +90,14 @@ const couponSchema = new Schema(
     /** Public coupons show in the app's offers list; private ones work only when the code is typed. */
     isPublic: { type: Boolean, default: true },
     isActive: { type: Boolean, default: true },
+    /** Referral reward coupons belong to one rider: nobody else can apply them. Absent = open to everyone. */
+    ownerRiderId: { type: Schema.Types.ObjectId, ref: 'Rider', index: true },
+    /** Idempotency key for system-issued coupons, e.g. `referral:<recordId>:<referrer|referred>`. */
+    issueKey: { type: String },
   },
   { timestamps: true },
 );
+couponSchema.index({ issueKey: 1 }, { unique: true, partialFilterExpression: { issueKey: { $type: 'string' } } });
 
 const couponRedemptionSchema = new Schema(
   {

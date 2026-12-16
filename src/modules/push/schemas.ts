@@ -3,6 +3,7 @@ import { z } from 'zod';
 export const pushTokenSchema = z.object({
   pushToken: z.string().min(8).max(512),
   platform: z.enum(['android', 'ios', 'web']),
+  deviceId: z.string().trim().min(8).max(128).optional(),
 });
 
 /** POST /notifications/token: same token model as /devices/push-token plus app version + OS permission. */
@@ -10,6 +11,7 @@ export const notificationTokenSchema = z.object({
   token: z.string().min(8).max(512),
   platform: z.enum(['android', 'ios', 'web']),
   appVersion: z.string().max(40).optional(),
+  deviceId: z.string().trim().min(8).max(128).optional(),
   notificationsEnabled: z.boolean().default(true),
 });
 

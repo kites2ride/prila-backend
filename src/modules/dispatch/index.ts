@@ -8,6 +8,7 @@ export { locationStore } from './locationStore.js';
 export { ingestPilotLocation, markPilotOffline, markPilotOnRide, markPilotIdle } from './intake.js';
 export { runBatchOffer, releaseOtherOffers, releaseOfferOnCancel } from './batchOffer.js';
 export { findCandidates } from './candidates.js';
+export { dispatchStats } from './stats.js';
 export { shakthiPilotAllowed, shakthiMongoFilter, isShakthiDaytime } from './shakthi.js';
 export { getDispatchConfig, getSurgeConfig } from './config.js';
 export { recordDemand, getSurgeMultiplier, getHeatmap } from './surge.js';

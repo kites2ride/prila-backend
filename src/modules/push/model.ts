@@ -12,6 +12,8 @@ const deviceTokenSchema = new Schema(
     token: { type: String, required: true, unique: true },
     platform: { type: String, enum: ['android', 'ios', 'web'], required: true },
     appVersion: { type: String },
+    /** Stable per-install id sent by newer app builds; powers the shared-device fraud check. */
+    deviceId: { type: String, index: true },
     notificationsEnabled: { type: Boolean, default: true },
     promoOptIn: { type: Boolean, default: true },
     lastSeenAt: { type: Date, default: Date.now },

@@ -23,6 +23,7 @@ import { reverse as reverseGeocode, routeForEstimate } from '../maps/service.js'
 import { isRealPlaceName } from '../places/service.js';
 import { assertServiceBookable } from '../services/service.js';
 import { notifyEvent } from '../push/notificationService.js';
+import { maskPhone, normalizePhone, recordFlag } from '../fraud/service.js';
 import { RideSearchSession } from '../nudges/model.js';
 import { haversineM } from './geo.js';
 import { assertPilotInServiceArea, assertTripInServiceArea } from '../zones/service.js';
@@ -40,10 +41,23 @@ import {
   runBatchOffer,
 } from '../dispatch/index.js';
 import { locationStore } from '../dispatch/locationStore.js';
+import { dispatchStats } from '../dispatch/stats.js';
 import { SHAKTHI_MISMATCH_REASON, blockPilotForRider, blockedPilotIds, calculateCancellationFee, isPilotFaultReason } from './cancelPolicy.js';
 import { assertShakthiEligible, pauseAfterIdentityMismatch, recordMaleRiderStrike, shakthiAvailability as shakthiAvailabilityFor, shakthiVisibleTo } from '../shakthi/service.js';
 import { findCandidatePilots, getCustomerFlags, getMatchingConfig } from './matching.js';
-import { Ride, RideQuote, type RideStatus } from './model.js';
+import { BREADCRUMB_MAX, Ride, RideQuote, type RideStatus } from './model.js';
+import { summarizeTrip } from './tripStats.js';
+import {
+  CRUMB_EVERY_MS,
+  CRUMB_HEARTBEAT_MS,
+  CRUMB_MIN_MOVE_M,
+  LOCATION_WRITE_EVERY_MS,
+  forgetRidePing,
+  getActiveTrip,
+  invalidateActiveTrip,
+  pingStateFor,
+} from './activeTrip.js';
+import { invalidatePilotProfile } from '../dispatch/intake.js';
 import {
   ACTIVE_PILOT_STATUSES,
   ACTIVE_RIDER_STATUSES,
@@ -102,23 +116,33 @@ async function transition(
   }
   assertTransition(current.status as RideStatus, next);
 
-  const updated = await Ride.findOneAndUpdate(
-    { _id: rideId, status: { $in: expectedList } },
-    {
-      $set: { status: next, ...patch },
-      $push: {
-        timeline: {
-          at: new Date(),
-          from: current.status,
-          to: next,
-          actor,
-          actorId,
+  let updated;
+  try {
+    updated = await Ride.findOneAndUpdate(
+      { _id: rideId, status: { $in: expectedList } },
+      {
+        $set: { status: next, ...patch },
+        $push: {
+          timeline: {
+            at: new Date(),
+            from: current.status,
+            to: next,
+            actor,
+            actorId,
+          },
         },
       },
-    },
-    { returnDocument: 'after' },
-  );
+      { returnDocument: 'after' },
+    );
+  } catch (err) {
+    // The one-live-ride-per-rider / per-pilot unique index refused this (e.g. reopening an old ride after a new booking).
+    if (isDuplicateKey(err)) throw activeRideConflict(current.pilotId ? 'pilot' : 'rider');
+    throw err;
+  }
   if (!updated) throw new AppError('RIDE_STATE_INVALID', 'Concurrent update — retry', 409);
+  // The pilot's cached trip (status, pickup) is out of date now; the next GPS ping re-reads it once.
+  invalidateActiveTrip(updated.pilotId ? String(updated.pilotId) : current.pilotId ? String(current.pilotId) : null);
+  if (!updated.isActive) forgetRidePing(rideId);
   // The ride will not happen: give the coupon use back (idempotent).
   if (COUPON_RELEASE_STATUSES.includes(next)) await releaseCouponForRide(rideId).catch(() => undefined);
   return updated;
@@ -438,6 +462,9 @@ export async function book(
     if (isDuplicateKey(err)) {
       const sameTap = await Ride.findOne({ riderId, idempotencyKey: body.idempotencyKey });
       if (sameTap) return serializeRide(sameTap, { includeOtp: true });
+      // Not our own retry: the rider already has a live ride (a parallel booking with another key won the race).
+      // The quote and coupon were given back above.
+      throw activeRideConflict('rider');
     }
     throw err;
   }
@@ -466,6 +493,9 @@ export async function book(
     throw err;
   }
 
+  // First ride requested = the rider is no longer a first-time user (idempotent; referral codes close here).
+  await Rider.updateOne({ _id: riderId, onboardingCompleted: { $ne: true } }, { $set: { onboardingCompleted: true } }).catch(() => undefined);
+
   const fresh = await Ride.findById(ride._id);
   return serializeRide(fresh!, { includeOtp: true });
 }
@@ -487,6 +517,13 @@ async function stripRideDiscount(rideId: string) {
 
 function isDuplicateKey(err: unknown): boolean {
   return !!err && typeof err === 'object' && (err as { code?: number }).code === 11000;
+}
+
+/** The unique "one live ride" index fired: say which side is already busy. */
+function activeRideConflict(who: 'pilot' | 'rider') {
+  return who === 'pilot'
+    ? new AppError('PILOT_BUSY', 'You already have an active ride', 409)
+    : new AppError('ACTIVE_RIDE_EXISTS', 'You already have an active ride', 409);
 }
 
 /** Undo a booking that failed after the ride row was created: cancel it, free the quote and the coupon. */
@@ -688,6 +725,28 @@ export async function accept(
     throw new AppError('RIDE_STATE_INVALID', 'Ride not open for accept', 409);
   }
 
+  // Self-ride guard: the same phone as rider and pilot is how promos and trip bonuses get farmed.
+  if ((await getDispatchConfig()).blockSelfRides) {
+    const [riderDoc, pilotDoc] = await Promise.all([
+      Rider.findById(ride.riderId).select('phone').lean(),
+      Pilot.findById(pilotId).select('phone').lean(),
+    ]);
+    const riderPhone = normalizePhone(riderDoc?.phone);
+    if (riderPhone && riderPhone === normalizePhone(pilotDoc?.phone)) {
+      await recordFlag({
+        type: 'SELF_RIDE_BLOCKED',
+        riderId: ride.riderId,
+        pilotId,
+        rideId,
+        details: { phone: maskPhone(riderPhone) },
+        dedupeKey: `self_ride:${rideId}:${pilotId}`,
+      });
+      // Stop offering this ride to that pilot; every other pilot keeps it.
+      await Ride.updateOne({ _id: rideId, status: 'searching' }, { $addToSet: { skippedPilotIds: new Types.ObjectId(pilotId) } });
+      throw new AppError('SELF_RIDE_NOT_ALLOWED', 'You cannot accept a ride booked from your own number.', 403);
+    }
+  }
+
   // Only a pilot in the offer that is open NOW (not one who was offered earlier, skipped or cancelled), and
   // only before its deadline. A missing deadline never counts as "still open".
   const me = new Types.ObjectId(pilotId);
@@ -698,35 +757,44 @@ export async function accept(
   if (!ride.acceptDeadlineAt || ride.acceptDeadlineAt.getTime() <= Date.now()) {
     throw new AppError('OFFER_EXPIRED', 'This offer has expired', 409);
   }
-  const updated = await Ride.findOneAndUpdate(
-    {
-      _id: rideId,
-      status: 'searching',
-      currentBatchPilotIds: me,
-      skippedPilotIds: { $ne: me },
-      acceptDeadlineAt: { $gt: new Date() },
-    },
-    {
-      $set: {
-        status: 'pilot_assigned',
-        pilotId,
-        acceptDeadlineAt: null,
-        currentBatchPilotIds: [],
-        pickupEtaSec: Math.round((ride.distanceM ?? 3000) / 8), // rough
+  let updated;
+  try {
+    updated = await Ride.findOneAndUpdate(
+      {
+        _id: rideId,
+        status: 'searching',
+        currentBatchPilotIds: me,
+        skippedPilotIds: { $ne: me },
+        acceptDeadlineAt: { $gt: new Date() },
       },
-      $push: {
-        timeline: {
-          at: new Date(),
-          from: 'searching',
-          to: 'pilot_assigned',
-          actor: 'pilot',
-          actorId: pilotId,
+      {
+        $set: {
+          status: 'pilot_assigned',
+          pilotId,
+          acceptDeadlineAt: null,
+          currentBatchPilotIds: [],
+          pickupEtaSec: Math.round((ride.distanceM ?? 3000) / 8), // rough
+        },
+        $push: {
+          timeline: {
+            at: new Date(),
+            from: 'searching',
+            to: 'pilot_assigned',
+            actor: 'pilot',
+            actorId: pilotId,
+          },
         },
       },
-    },
-    { returnDocument: 'after' },
-  );
+      { returnDocument: 'after' },
+    );
+  } catch (err) {
+    // The unique "one live ride per pilot" index: this pilot already holds another ride (two accepts raced).
+    if (isDuplicateKey(err)) throw activeRideConflict('pilot');
+    throw err;
+  }
   if (!updated) throw new AppError('RIDE_TAKEN', 'Another pilot accepted', 409);
+  invalidateActiveTrip(pilotId);
+  dispatchStats.recordMatch(Date.now() - new Date(updated.searchStartedAt ?? updated.createdAt ?? Date.now()).getTime());
 
   await Pilot.updateOne({ _id: pilotId }, { $set: { idle: false } });
   markPilotOnRide(pilotId, rideId);
@@ -774,11 +842,7 @@ export async function skip(app: FastifyInstance, pilotId: string, rideId: string
     throw new AppError('OFFER_NOT_FOR_YOU', 'This offer is no longer yours to skip', 409);
   }
   // Release the pilot's offer lock so they can get the next ride straight away.
-  const live = locationStore.get(pilotId);
-  if (live?.status === 'offered' && live.offerRideId === rideId) {
-    locationStore.setStatus(pilotId, 'idle');
-    markDirty(pilotId);
-  }
+  if (locationStore.releaseOffer(pilotId, rideId)) markDirty(pilotId);
   emitToPilot(app, pilotId, 'ride:offer_cleared', { rideId });
   return { ok: true };
 }
@@ -813,7 +877,9 @@ export async function start(
     rideId,
     'pilot_arrived',
     'in_progress',
-    payNow ? { startOtpHint: null, paymentStatus: 'paid', cashCollectedAt: new Date() } : { startOtpHint: null },
+    payNow
+      ? { startOtpHint: null, startedAt: new Date(), paymentStatus: 'paid', cashCollectedAt: new Date() }
+      : { startOtpHint: null, startedAt: new Date() },
     'pilot',
     pilotId,
   );
@@ -839,7 +905,7 @@ export async function complete(
   collectedCash: boolean,
   notCollectedReason?: 'receiver_refused' | 'rider_refused' | 'other',
 ) {
-  const ride = await Ride.findOne({ _id: rideId, pilotId });
+  const ride = await Ride.findOne({ _id: rideId, pilotId }).select('+breadcrumbs');
   if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);
   // Retry after a dropped connection: the trip is already completed, but the earlier call may have stopped
   // before the payment step or the settlement. Finish whatever is missing and answer 200, never 409.
@@ -849,6 +915,18 @@ export async function complete(
   const alreadyPaid = ride.paymentStatus === 'paid'; // parcel paid at pickup
   const paid = alreadyPaid || (collectedCash && ride.paymentMethod === 'cash');
   const cashMissing = !paid && ride.paymentMethod === 'cash';
+  // What was actually driven, next to the quote (the quoted fare / distance / duration are never touched).
+  const endedAt = new Date();
+  const live = locationStore.get(pilotId);
+  const startedAt =
+    ride.startedAt ?? (ride.timeline ?? []).find((t) => t.to === 'in_progress')?.at ?? null;
+  const actuals = summarizeTrip({
+    breadcrumbs: ride.breadcrumbs as number[][] | undefined,
+    finalPoint: live ? { lat: live.lat, lng: live.lng } : null,
+    startedAt: startedAt ? new Date(startedAt) : null,
+    endedAt,
+    quotedDistanceM: ride.distanceM ?? 0,
+  });
   let updated;
   try {
     updated = await transition(
@@ -856,6 +934,8 @@ export async function complete(
     'in_progress',
     'completed',
     {
+      completedAt: endedAt,
+      ...actuals,
       paymentStatus: paid ? 'paid' : 'unpaid',
       ...(paid && !alreadyPaid ? { cashCollectedAt: new Date() } : {}),
       // Ops follow up with the sender / rider (admin -> Rides -> Payment not collected).
@@ -910,6 +990,9 @@ async function finishCompletion(rideId: string, pilotId: string) {
   await redeemCouponForRide(rideId).catch(() => undefined); // the coupon use is final once the trip is done
   const { settleRideCompletion } = await import('../ledger/service.js');
   await settleRideCompletion(rideId);
+  // Referral progress: idempotent per ride, never throws, never blocks completion.
+  const { processRideCompletion } = await import('../referrals/service.js');
+  await processRideCompletion(rideId);
   // Free the pilot only if they have no other live ride.
   const stillBusy = await Ride.exists({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } });
   if (!stillBusy) {
@@ -1063,6 +1146,8 @@ export async function riderCancel(
   await Pilot.updateOne({ _id: pilotId }, { $set: { idle: true } });
   markPilotIdle(pilotId!);
   markDirty(pilotId!);
+  invalidateActiveTrip(pilotId!);
+  forgetRidePing(rideId);
   emitToPilot(app, pilotId!, 'ride:updated', { rideId });
   emitToRider(app, riderId, 'ride:updated', { rideId });
   void notifyEvent('RIDE_CANCELLED_BY_RIDER', pilotId!, { rideId });
@@ -1073,33 +1158,83 @@ export async function riderCancel(
   return serializeRide(fresh ?? updated);
 }
 
+/**
+ * Add one rating to a running average in ONE atomic update (no read-modify-write, no scan of old rides).
+ * ratingSum is the exact total; legacy rows that only have avg/count are folded in on their first new rating.
+ */
+export async function addRating(model: typeof Pilot | typeof Rider, id: unknown, rating: number) {
+  const count = { $ifNull: ['$ratingCount', 0] };
+  const sum = { $ifNull: ['$ratingSum', { $multiply: [{ $ifNull: ['$ratingAvg', 0] }, count] }] };
+  const newSum = { $add: [sum, rating] };
+  const newCount = { $add: [count, 1] };
+  await (model as typeof Pilot).updateOne(
+    { _id: id },
+    [
+      {
+        $set: {
+          ratingSum: newSum,
+          ratingCount: newCount,
+          ratingAvg: { $round: [{ $divide: [newSum, newCount] }, 2] },
+        },
+      },
+    ],
+    { updatePipeline: true },
+  );
+}
+
+/** Copy the pilot's fresh rating into their live dispatch entry, so ranking sees it without waiting for the next profile re-read. */
+async function syncLivePilotRating(pilotId: string) {
+  const live = locationStore.get(pilotId);
+  if (!live) return;
+  const p = await Pilot.findById(pilotId).select('ratingAvg ratingCount').lean();
+  if (!p) return;
+  locationStore.setStatus(pilotId, live.status, { ratingAvg: p.ratingAvg ?? undefined, ratingCount: p.ratingCount ?? 0 });
+}
+
 export async function rate(
   actor: { id: string; role: 'rider' | 'pilot' },
   rideId: string,
   rating: number,
   tags: string[],
 ) {
-  const ride = await Ride.findById(rideId);
-  if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);
-  if (!['completed', 'paid'].includes(ride.status)) {
-    throw new AppError('RIDE_STATE_INVALID', 'Rate after completion', 409);
+  const byRider = actor.role === 'rider';
+  const ratedAtField = byRider ? 'pilotRatedAt' : 'riderRatedAt';
+  // One atomic claim: only the first rating of this kind on a finished ride of this actor goes through, so a
+  // double tap / retry can neither overwrite it nor be counted twice in the average.
+  const updated = await Ride.findOneAndUpdate(
+    {
+      _id: rideId,
+      ...(byRider ? { riderId: actor.id } : { pilotId: actor.id }),
+      status: { $in: ['completed', 'paid'] },
+      [ratedAtField]: null,
+    },
+    {
+      $set: byRider
+        ? { pilotRating: rating, pilotRatingTags: tags, pilotRatedAt: new Date() }
+        : { riderRating: rating, riderRatingTags: tags, riderRatedAt: new Date() },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) {
+    const ride = await Ride.findById(rideId).select('status riderId pilotId pilotRatedAt riderRatedAt').lean();
+    if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);
+    const mine = byRider ? String(ride.riderId) === actor.id : String(ride.pilotId ?? '') === actor.id;
+    if (!mine) throw new AppError('FORBIDDEN', 'Forbidden', 403);
+    if (!['completed', 'paid'].includes(ride.status)) {
+      throw new AppError('RIDE_STATE_INVALID', 'Rate after completion', 409);
+    }
+    throw new AppError('ALREADY_RATED', 'You have already rated this ride', 409);
   }
-  if (actor.role === 'rider') {
-    if (String(ride.riderId) !== actor.id) throw new AppError('FORBIDDEN', 'Forbidden', 403);
-    ride.pilotRating = rating;
-    ride.pilotRatingTags = tags;
-    await ride.save();
-    if (ride.pilotId) {
-      const { refreshPilotRating } = await import('../ledger/service.js');
-      await refreshPilotRating(String(ride.pilotId));
+  // Counted exactly once: only the call that won the claim above gets here.
+  if (byRider) {
+    if (updated.pilotId) {
+      await addRating(Pilot, updated.pilotId, rating);
+      await syncLivePilotRating(String(updated.pilotId));
     }
   } else {
-    if (String(ride.pilotId) !== actor.id) throw new AppError('FORBIDDEN', 'Forbidden', 403);
-    ride.riderRating = rating;
-    ride.riderRatingTags = tags;
-    await ride.save();
+    await addRating(Rider, updated.riderId, rating);
   }
-  return serializeRide(ride);
+  return serializeRide(updated);
 }
 
 /** Admin ride detail: the normal ride plus readable rider / pilot (ids stay for compatibility). */
@@ -1136,8 +1271,14 @@ export async function getRide(rideId: string, viewer: { id: string; role: string
     if (!isAssigned && !offered) throw new AppError('FORBIDDEN', 'Forbidden', 403);
   }
   // admin: allowed
+  const activePickup = PILOT_PHONE_VISIBLE.includes(ride.status);
+  const pilotPhone =
+    viewer.role === 'access' && activePickup && ride.pilotId
+      ? ((await Pilot.findById(ride.pilotId).select('phone').lean())?.phone ?? null)
+      : null;
   return serializeRide(ride, {
-    includeOtp: viewer.role === 'access' && ['pilot_assigned', 'pilot_arriving', 'pilot_arrived'].includes(ride.status),
+    includeOtp: viewer.role === 'access' && activePickup,
+    pilotPhone,
   });
 }
 
@@ -1196,6 +1337,7 @@ export async function setPilotOnline(pilotId: string, online: boolean, loc?: { l
     patch.location = point(loc.lng, loc.lat);
   }
   await Pilot.updateOne({ _id: pilotId }, { $set: patch });
+  invalidatePilotProfile(pilotId); // the next ping re-reads eligibility (and forgets a recent "offline" verdict)
   if (!online) {
     markPilotOffline(pilotId);
   } else if (loc) {
@@ -1219,35 +1361,34 @@ export async function updatePilotLocation(
   },
 ) {
   const result = await ingestPilotLocation(pilotId, loc);
+  // Standing still (inside the GPS jitter deadband): TTL already refreshed. No broadcast, no Mongo write, nothing new.
+  if (result.ok && result.stationary) {
+    return {
+      ok: true,
+      reason: undefined,
+      outsideServiceArea: Boolean(result.state.outsideAreaMessage),
+      message: result.state.outsideAreaMessage ?? null,
+    };
+  }
   if (result.ok) {
     markDirty(pilotId);
   } else {
     app.log.warn({ pilotId, reason: result.reason }, 'pilot location ping rejected');
   }
 
-  // The pilot's active ride is looked up here (never trusted from the client). An offline-toggled
-  // pilot is still on the trip, so the rider keeps seeing the vehicle even though dispatch ignores it.
-  const ride = await Ride.findOne({
-    pilotId,
-    status: { $in: ['pilot_assigned', 'pilot_arriving', 'pilot_arrived', 'in_progress'] },
-  });
+  // The pilot's active trip comes from the in-memory trip cache (never trusted from the client): a routine ping
+  // costs no Mongo read. An offline-toggled pilot is still on the trip, so the rider keeps seeing the vehicle
+  // even though dispatch ignores it.
   const forwardable = result.ok || (!result.ok && result.reason === 'pilot_offline');
-  if (ride && forwardable) {
+  const trip = forwardable ? await getActiveTrip(pilotId) : null;
+  if (trip) {
     const rawHeading = result.ok ? result.state.headingDeg : loc.headingDeg;
     const heading = rawHeading != null ? ((rawHeading % 360) + 360) % 360 : 0;
     const now = new Date();
-    await Ride.updateOne(
-      { _id: ride._id },
-      {
-        $set: {
-          lastPilotLocation: point(loc.lng, loc.lat),
-          lastPilotLocationAt: now,
-          lastPilotHeading: heading,
-        },
-      },
-    );
+    const nowMs = now.getTime();
+    // Live frames to the rider go out on EVERY ping...
     const payload = {
-      rideId: String(ride._id),
+      rideId: trip.rideId,
       pilotId,
       lat: loc.lat,
       lng: loc.lng,
@@ -1256,26 +1397,65 @@ export async function updatePilotLocation(
       at: now.toISOString(),
       updatedAt: now.toISOString(),
     };
-    const room = app.io?.of('/rider').to(`ride:${ride._id}`);
+    const room = app.io?.of('/rider').to(`ride:${trip.rideId}`);
     room?.emit('ride:location', payload); // existing event name, kept for current clients
     room?.emit('pilot:location_update', payload);
+
+    // ...but Mongo is written at most every LOCATION_WRITE_EVERY_MS per ride, in ONE update that also carries the
+    // breadcrumb when one is due (sampled: every CRUMB_EVERY_MS and only after real movement, plus a slow heartbeat).
+    const ps = pingStateFor(trip.rideId);
+    const moved =
+      ps.crumbLat == null || ps.crumbLng == null
+        ? Infinity
+        : haversineM({ lat: ps.crumbLat, lng: ps.crumbLng }, { lat: loc.lat, lng: loc.lng });
+    const crumbDue =
+      trip.status === 'in_progress' &&
+      (ps.crumbAt === 0 ||
+        (nowMs - ps.crumbAt >= CRUMB_EVERY_MS && moved >= CRUMB_MIN_MOVE_M) ||
+        nowMs - ps.crumbAt >= CRUMB_HEARTBEAT_MS);
+    const locDue = nowMs - ps.locAt >= LOCATION_WRITE_EVERY_MS;
+    if (locDue || crumbDue) {
+      ps.locAt = nowMs;
+      if (crumbDue) {
+        ps.crumbAt = nowMs;
+        ps.crumbLat = loc.lat;
+        ps.crumbLng = loc.lng;
+      }
+      const written = await Ride.updateOne(
+        { _id: trip.rideId, pilotId, ...(crumbDue ? { status: 'in_progress' } : {}) },
+        {
+          $set: {
+            lastPilotLocation: point(loc.lng, loc.lat),
+            lastPilotLocationAt: now,
+            lastPilotHeading: heading,
+          },
+          ...(crumbDue
+            ? { $push: { breadcrumbs: { $each: [[loc.lng, loc.lat, nowMs]], $slice: -BREADCRUMB_MAX } } }
+            : {}),
+        },
+      ).catch((err: unknown) => {
+        app.log.warn({ err, rideId: trip.rideId }, 'pilot location write failed');
+        return null;
+      });
+      // Nothing matched: the cached trip was stale (ride ended / changed hands). Re-read it on the next ping.
+      if (written && written.matchedCount === 0) invalidateActiveTrip(pilotId);
+    }
+
     // Once per ride: Captain within ~300 m of the pickup, before the trip starts.
-    const pickup = ride.pickup?.location?.coordinates;
     if (
-      pickup &&
-      !ride.nearbyNotifiedAt &&
-      (ride.status === 'pilot_assigned' || ride.status === 'pilot_arriving') &&
-      haversineM({ lat: loc.lat, lng: loc.lng }, { lat: pickup[1]!, lng: pickup[0]! }) < 300
+      trip.pickup &&
+      !trip.nearbyNotified &&
+      (trip.status === 'pilot_assigned' || trip.status === 'pilot_arriving') &&
+      haversineM({ lat: loc.lat, lng: loc.lng }, { lat: trip.pickup[1], lng: trip.pickup[0] }) < 300
     ) {
+      trip.nearbyNotified = true; // cached object: no second attempt from the next ping
       const claimed = await Ride.updateOne(
-        { _id: ride._id, nearbyNotifiedAt: { $exists: false } },
+        { _id: trip.rideId, nearbyNotifiedAt: { $exists: false } },
         { $set: { nearbyNotifiedAt: now } },
       );
       if (claimed.modifiedCount === 1) {
-        void notifyEvent('RIDE_NEARBY', String(ride.riderId), {
-          rideId: String(ride._id),
-          otp: ride.startOtpHint ?? undefined,
-        });
+        const otp = (await Ride.findById(trip.rideId).select('startOtpHint').lean())?.startOtpHint ?? undefined;
+        void notifyEvent('RIDE_NEARBY', trip.riderId, { rideId: trip.rideId, otp });
       }
     }
   }
@@ -1288,11 +1468,19 @@ export async function updatePilotLocation(
   };
 }
 
+/** Statuses where the rider may call the assigned pilot: from assignment until pickup. */
+const PILOT_PHONE_VISIBLE: RideStatus[] = ['pilot_assigned', 'pilot_arriving', 'pilot_arrived'];
+
 export function serializeRide(
   ride: InstanceType<typeof Ride>,
-  opts?: { includeOtp?: boolean },
+  opts?: { includeOtp?: boolean; pilotPhone?: string | null },
 ) {
   const o = ride.toObject();
+  // Rider-facing only (caller passes opts.pilotPhone), and never after pickup starts.
+  const pilotPhone =
+    o.pilotId && PILOT_PHONE_VISIBLE.includes(o.status) && opts?.pilotPhone
+      ? normalizePhone(opts.pilotPhone) || null
+      : null;
   return {
     id: String(o._id),
     status: o.status,
@@ -1337,6 +1525,15 @@ export function serializeRide(
     cancelReasonCode: o.cancelReasonCode,
     /** Fee (paise) if the rider cancels now for a rider-side reason; pilot-fault reasons are always free. */
     cancelFeePaise: calculateCancellationFee(o, 'PLAN_CHANGED'),
+    /** Fee actually charged when this ride was cancelled (0 = none); null on legacy rows. */
+    cancellationFeePaise: o.cancellationFeePaise ?? null,
+    /** Pilot's number, only while status is pilot_assigned / pilot_arriving / pilot_arrived. */
+    pilotPhone,
+    /** Trip history: when it started / finished and what was actually driven (null until measured). */
+    startedAt: o.startedAt ?? null,
+    completedAt: o.completedAt ?? null,
+    actualDistanceM: o.actualDistanceMeters ?? null,
+    actualDurationSec: o.actualDurationSec ?? null,
     createdAt: o.createdAt,
     updatedAt: o.updatedAt,
   };
@@ -1453,6 +1650,8 @@ export async function pilotCancel(
   if (maleReport) await recordMaleRiderStrike({ rideId, pilotId, riderId: String(updated.riderId) });
   markPilotIdle(pilotId);
   markDirty(pilotId);
+  invalidateActiveTrip(pilotId);
+  forgetRidePing(rideId);
 
   emitToPilot(app, pilotId, 'ride:updated', { rideId });
   emitToRider(app, String(updated.riderId), 'ride:pilot_cancelled', { rideId });

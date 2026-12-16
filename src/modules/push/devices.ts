@@ -1,13 +1,14 @@
 import { Types } from 'mongoose';
 import { Pilot, Rider } from '../auth/model.js';
 import { AppError } from '../../lib/errors.js';
+import { checkSharedDevice } from '../fraud/service.js';
 import { DeviceToken } from './model.js';
 import { sendToTokens, tokensForUser } from './notificationService.js';
 import { sendPush } from './service.js';
 
 type AppTyp = 'access' | 'pilot';
 
-export type DeviceTokenOpts = { appVersion?: string; notificationsEnabled?: boolean };
+export type DeviceTokenOpts = { appVersion?: string; notificationsEnabled?: boolean; deviceId?: string };
 
 /**
  * Registers a token in `device_tokens` (source of truth) and in the legacy embedded `devices[]`.
@@ -30,6 +31,7 @@ export async function registerPushToken(
         platform,
         lastSeenAt: new Date(),
         ...(opts.appVersion ? { appVersion: opts.appVersion } : {}),
+        ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
         notificationsEnabled: opts.notificationsEnabled ?? true,
       },
       $setOnInsert: { promoOptIn: true },
@@ -41,6 +43,9 @@ export async function registerPushToken(
     Rider.updateMany({ _id: { $ne: userId }, 'devices.pushToken': pushToken }, { $pull: { devices: { pushToken } } }),
     Pilot.updateMany({ _id: { $ne: userId }, 'devices.pushToken': pushToken }, { $pull: { devices: { pushToken } } }),
   ]);
+  if (opts.deviceId) {
+    await checkSharedDevice(typ === 'pilot' ? 'pilot' : 'customer', userId, opts.deviceId);
+  }
   return res;
 }
 

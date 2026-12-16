@@ -3,6 +3,8 @@ import { Server } from 'socket.io';
 import { env } from '../../config/env.js';
 import * as rideService from '../rides/service.js';
 import { Ride } from '../rides/model.js';
+import { ACTIVE_PILOT_STATUSES, ACTIVE_RIDER_STATUSES } from '../rides/stateMachine.js';
+import { pendingOfferPayload } from '../dispatch/batchOffer.js';
 import { assertAccountActive, isRefreshToken } from '../../plugins/auth.js';
 
 export type PrilaSocketServer = Server;
@@ -11,6 +13,11 @@ export function attachSocket(app: FastifyInstance): Server {
   const io = new Server(app.server, {
     cors: { origin: env().CORS_ORIGINS, credentials: true },
     path: '/socket.io',
+    // Dead connections (phone in a tunnel / app killed) are noticed within ~20 s instead of the 45 s default.
+    pingInterval: 10_000,
+    pingTimeout: 10_000,
+    // A drop shorter than a minute resumes the same session: rooms are restored and missed events replayed.
+    connectionStateRecovery: { maxDisconnectionDuration: 60_000, skipMiddlewares: true },
   });
 
   const authenticate = async (token: string | undefined) => {
@@ -49,6 +56,25 @@ export function attachSocket(app: FastifyInstance): Server {
       if (nspName === '/rider') {
         void socket.join(`rider:${user.sub}`);
       }
+
+      // Back on the ride room right away: a reconnecting app gets live updates without asking.
+      void (async () => {
+        try {
+          const mine =
+            nspName === '/rider'
+              ? { riderId: user.sub, status: { $in: ACTIVE_RIDER_STATUSES } }
+              : { pilotId: user.sub, status: { $in: ACTIVE_PILOT_STATUSES } };
+          const active = await Ride.findOne(mine).sort({ createdAt: -1 }).select('_id').lean();
+          if (active) await socket.join(`ride:${active._id}`);
+          // A recovered session already gets the events it missed; only a fresh connect needs the offer again.
+          if (nspName === '/pilot' && !socket.recovered) {
+            const offer = await pendingOfferPayload(user.sub);
+            if (offer) socket.emit('ride:offer', offer);
+          }
+        } catch (err) {
+          app.log.warn({ err, nsp: nspName, sub: user.sub }, 'socket reconnect state failed');
+        }
+      })();
 
       // Only the ride's own rider (on /rider) or its assigned pilot (on /pilot) may listen to the ride room,
       // which carries the live pilot location.

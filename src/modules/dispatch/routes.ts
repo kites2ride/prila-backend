@@ -10,6 +10,8 @@ import {
   findNearbyPilots,
 } from './nearby.js';
 import { Ride } from '../rides/model.js';
+import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
+import { dispatchStats } from './stats.js';
 import { getDispatchConfig, getSurgeConfig } from './config.js';
 import { cellBoundary } from './h3.js';
 import { locationStore } from './locationStore.js';
@@ -83,9 +85,15 @@ export async function dispatchRoutes(app: FastifyInstance) {
 
   app.get('/admin/dispatch/metrics', { preHandler: authenticateAdmin }, async (_req, reply) => {
     const online = locationStore.listAll().filter((p) => p.online);
-    const searching = await Ride.countDocuments({ status: 'searching' });
-    const noPilot = await Ride.countDocuments({ status: 'no_pilot_found' });
-    const completed = await Ride.countDocuments({ status: { $in: ['completed', 'paid'] } });
+    // History is bounded to the last 24 h so this page never scans every ride ever taken.
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const [searching, activeRides, noPilot, completed] = await Promise.all([
+      Ride.countDocuments({ status: 'searching' }),
+      Ride.countDocuments({ status: { $in: ACTIVE_PILOT_STATUSES } }), // a pilot is on the trip
+      Ride.countDocuments({ status: 'no_pilot_found', createdAt: { $gte: since } }),
+      Ride.countDocuments({ status: { $in: ['completed', 'paid'] }, createdAt: { $gte: since } }),
+    ]);
+    const stats = dispatchStats.summary();
     return reply.send(
       ok({
         onlinePilots: online.length,
@@ -93,6 +101,14 @@ export async function dispatchRoutes(app: FastifyInstance) {
         offeredPilots: online.filter((p) => p.status === 'offered').length,
         onRidePilots: online.filter((p) => p.status === 'on_ride').length,
         searchingRides: searching,
+        activeRides,
+        avgMatchMs: stats.avgMatchMs,
+        p90MatchMs: stats.p90MatchMs,
+        matchSamples: stats.matchSamples,
+        offerTimeoutsLast1h: stats.offerTimeoutsLast1h,
+        noPilotLast1h: stats.noPilotLast1h,
+        // Last 24 h (not all-time). `noPilotFound` is the same number under its old name.
+        noPilotRides: noPilot,
         noPilotFound: noPilot,
         completedRides: completed,
       }),

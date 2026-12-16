@@ -54,14 +54,28 @@ const riderSchema = new Schema(
     notificationPermission: { type: String, enum: ['granted', 'denied', 'unknown'], default: 'unknown' },
     devices: [deviceSchema],
     status: { type: String, enum: ['active', 'suspended', 'deleted'], default: 'active' },
+    /** Self-service account deletion (soft delete / anonymised; rides and ledger rows stay). */
+    isDeleted: { type: Boolean, default: false },
+    deletedAt: { type: Date, default: null },
     /** Prila Shakthi: pilots cancelled a Shakthi ride because a man boarded. 2 strikes flag the account for ops review. */
     shakthiMismatchStrikes: { type: Number, default: 0 },
     shakthiFlagged: { type: Boolean, default: false },
     /** Set by ops only: this rider can no longer request Shakthi rides. */
     shakthiBlocked: { type: Boolean, default: false },
+    /** Pilots rate riders after a trip; same running-total scheme as the pilot's own rating. */
+    ratingAvg: { type: Number },
+    ratingCount: { type: Number, default: 0 },
+    ratingSum: { type: Number },
+    /** Own referral code (`PRC` + 5 chars). Unique when present; generated on demand. */
+    referralCode: { type: String, uppercase: true, trim: true },
+    /** Code of the friend who referred this rider (first-time only). */
+    referredByCode: { type: String, uppercase: true, trim: true },
+    /** True once the rider requested their first ride. Riders with any ride count as onboarded (lazy check). */
+    onboardingCompleted: { type: Boolean, default: false },
   },
   { timestamps: true },
 );
+riderSchema.index({ referralCode: 1 }, { unique: true, partialFilterExpression: { referralCode: { $type: 'string' } } });
 
 const pilotSchema = new Schema(
   {
@@ -75,7 +89,11 @@ const pilotSchema = new Schema(
     /** UTC midnight of the birth date; the pilot must be 18+. */
     dob: { type: Date },
     /** Optional referral code typed at sign-up. */
-    referredByCode: { type: String },
+    referredByCode: { type: String, uppercase: true, trim: true },
+    /** Own referral code (`PRL` + 5 chars). Unique when present; generated on demand. */
+    referralCode: { type: String, uppercase: true, trim: true },
+    /** True once KYC documents were submitted. Pilots with kycStatus != not_started count as onboarded (lazy check). */
+    onboardingCompleted: { type: Boolean, default: false },
     cityId: { type: Schema.Types.ObjectId, ref: 'City' },
     citySlug: { type: String },
     vehicleType: { type: String, enum: ['bike', 'auto', 'parcel', 'logistics'] },
@@ -98,7 +116,12 @@ const pilotSchema = new Schema(
         backKey: { type: String },
         /** Typed fields (DL number + expiry, RC details, expiry dates, last 4 digits). Validated by kyc/docs.ts. */
         meta: { type: Map, of: String },
-        /** Admin's per-document reason when this one is sent back. */
+        /**
+         * Review state of THIS document: pending (uploaded, awaiting / not yet decided), approved, rejected.
+         * (Not uploaded = no entry.) Old documents without it are derived from the pilot's kycStatus.
+         */
+        status: { type: String, enum: ['pending', 'approved', 'rejected'] },
+        /** Admin's per-document reason when this one is sent back; cleared when the pilot re-uploads it. */
         rejectReason: { type: String },
         uploadedAt: { type: Date, default: Date.now },
       },
@@ -149,12 +172,15 @@ const pilotSchema = new Schema(
     suspendedAt: { type: Date },
     ratingAvg: { type: Number },
     ratingCount: { type: Number, default: 0 },
+    /** Exact running total of ratings: the average is sum / count, so it never drifts from rounding. */
+    ratingSum: { type: Number },
     upiId: { type: String },
   },
   { timestamps: true },
 );
 
 pilotSchema.index({ location: '2dsphere' });
+pilotSchema.index({ referralCode: 1 }, { unique: true, partialFilterExpression: { referralCode: { $type: 'string' } } });
 
 const otpChallengeSchema = new Schema(
   {

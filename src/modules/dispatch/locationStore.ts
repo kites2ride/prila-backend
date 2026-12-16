@@ -3,10 +3,23 @@ import type { PilotDispatchStatus, PilotLiveState } from './types.js';
 export interface LocationStore {
   upsert(state: PilotLiveState): void;
   get(pilotId: string): PilotLiveState | undefined;
+  /** Keep a pilot's entry alive (sweep TTL) without moving them: only `updatedAt` advances. */
+  touch(pilotId: string, at: number): boolean;
   remove(pilotId: string): void;
   setStatus(pilotId: string, status: PilotDispatchStatus, patch?: Partial<PilotLiveState>): boolean;
+  /**
+   * Atomically (one synchronous step) move an idle pilot to `offered` for this ride. False if the pilot is
+   * gone or not idle, so two dispatch loops can never hold the same pilot.
+   */
+  claimOffer(pilotId: string, rideId: string, expiresAt: number): boolean;
+  /** Back to idle, but ONLY if the pilot is still offered for exactly this ride. */
+  releaseOffer(pilotId: string, rideId: string): boolean;
+  /** Frees pilots stuck `offered` past their deadline (a dispatch loop died before it could release them). */
+  releaseExpiredOffers(now?: number, graceMs?: number): string[];
   listByCells(cells: string[]): PilotLiveState[];
   listAll(): PilotLiveState[];
+  /** Pilots currently tracked. */
+  size(): number;
   sweepStale(ttlMs: number, now?: number, keep?: (p: PilotLiveState) => boolean): string[];
 }
 
@@ -28,6 +41,13 @@ export class InMemoryLocationStore implements LocationStore {
     return this.pilots.get(pilotId);
   }
 
+  touch(pilotId: string, at: number): boolean {
+    const cur = this.pilots.get(pilotId);
+    if (!cur) return false;
+    if (at > cur.updatedAt) this.pilots.set(pilotId, { ...cur, updatedAt: at });
+    return true;
+  }
+
   remove(pilotId: string): void {
     const prev = this.pilots.get(pilotId);
     if (!prev) return;
@@ -42,9 +62,39 @@ export class InMemoryLocationStore implements LocationStore {
     if (status === 'idle') {
       delete next.offerRideId;
       delete next.offerExpiresAt;
+      // Became available just now (trip ended / offer dropped): the idle clock restarts.
+      if (cur.status !== 'idle') next.idleSince = Date.now();
     }
     this.pilots.set(pilotId, next);
     return true;
+  }
+
+  claimOffer(pilotId: string, rideId: string, expiresAt: number): boolean {
+    const cur = this.pilots.get(pilotId);
+    if (!cur || cur.status !== 'idle') return false;
+    this.pilots.set(pilotId, { ...cur, status: 'offered', offerRideId: rideId, offerExpiresAt: expiresAt });
+    return true;
+  }
+
+  releaseOffer(pilotId: string, rideId: string): boolean {
+    const cur = this.pilots.get(pilotId);
+    if (!cur || cur.status !== 'offered' || cur.offerRideId !== rideId) return false;
+    const next: PilotLiveState = { ...cur, status: 'idle', idleSince: Date.now() };
+    delete next.offerRideId;
+    delete next.offerExpiresAt;
+    this.pilots.set(pilotId, next);
+    return true;
+  }
+
+  releaseExpiredOffers(now = Date.now(), graceMs = 5_000): string[] {
+    const freed: string[] = [];
+    for (const [id, p] of this.pilots) {
+      if (p.status === 'offered' && p.offerExpiresAt != null && now > p.offerExpiresAt + graceMs) {
+        this.releaseOffer(id, p.offerRideId ?? '');
+        freed.push(id);
+      }
+    }
+    return freed;
   }
 
   listByCells(cells: string[]): PilotLiveState[] {
@@ -65,6 +115,10 @@ export class InMemoryLocationStore implements LocationStore {
 
   listAll(): PilotLiveState[] {
     return [...this.pilots.values()];
+  }
+
+  size(): number {
+    return this.pilots.size;
   }
 
   sweepStale(ttlMs: number, now = Date.now(), keep?: (p: PilotLiveState) => boolean): string[] {

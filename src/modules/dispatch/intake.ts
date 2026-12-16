@@ -21,11 +21,33 @@ export const pilotLocationSchema = z.object({
 });
 
 const CITY_RECHECK_M = 2000;
+/**
+ * GPS jitter deadband: a pilot who is idle / on a trip, moved less than this from their stored point and is slower than
+ * STATIONARY_MAX_SPEED_MPS is standing still (stand, traffic light). Their entry is only kept alive; nothing else runs.
+ */
+export const STATIONARY_DEADBAND_M = 8;
+export const STATIONARY_MAX_SPEED_MPS = 1;
+/**
+ * A pilot's eligibility (active, KYC approved, not paused, vehicle, gender...) is re-read from Mongo at most this
+ * often; between reads the live entry answers, so a 4 s GPS ping costs no database read. Ops changes (suspend,
+ * KYC, safety pause) call invalidatePilotProfile() to apply at the very next ping.
+ */
+export const PROFILE_CACHE_MS = 60_000;
+/** Pilots rejected as offline / not eligible are remembered briefly so a stuck app's pings don't hit Mongo either. */
+const REJECT_CACHE_MS = 15_000;
+const rejected = new Map<string, { reason: string; until: number }>();
+
+/** Force the next ping of this pilot to re-read their profile (go online, suspend, KYC / safety change). */
+export function invalidatePilotProfile(pilotId: string) {
+  rejected.delete(pilotId);
+  const cur = locationStore.get(pilotId);
+  if (cur) locationStore.setStatus(pilotId, cur.status, { profileCheckedAt: 0 });
+}
 
 export type PilotLocationPing =z.infer<typeof pilotLocationSchema>;
 
 export type IntakeResult =
-  | { ok: true; state: PilotLiveState }
+  | { ok: true; state: PilotLiveState; /** Within the jitter deadband: only the TTL was refreshed. */ stationary?: boolean }
   | { ok: false; reason: string };
 
 /**
@@ -75,13 +97,68 @@ export async function ingestPilotLocation(
     }
   }
 
-  const pilot = await Pilot.findById(pilotId).lean();
-  if (!pilot) return { ok: false, reason: 'pilot_not_found' };
-  if (pilot.status !== 'active' || pilot.kycStatus !== 'approved' || pilot.safetyPaused === true) {
-    return { ok: false, reason: 'pilot_not_eligible' };
+  // Eligibility: from the live entry while fresh (no Mongo read), otherwise from the pilot's document.
+  const recentReject = rejected.get(pilotId);
+  if (recentReject && recentReject.until > Date.now() && !opts?.forceOnline) {
+    return { ok: false, reason: recentReject.reason };
   }
-  const online = opts?.forceOnline ?? pilot.online === true;
-  if (!online) return { ok: false, reason: 'pilot_offline' };
+  const fresh =
+    existing && existing.profileCheckedAt != null && Date.now() - existing.profileCheckedAt < PROFILE_CACHE_MS;
+  let pilot: Awaited<ReturnType<typeof loadPilot>> = null;
+  if (!fresh) {
+    pilot = await loadPilot(pilotId);
+    const reason = !pilot
+      ? 'pilot_not_found'
+      : pilot.status !== 'active' || pilot.kycStatus !== 'approved' || pilot.safetyPaused === true
+        ? 'pilot_not_eligible'
+        : !(opts?.forceOnline ?? pilot.online === true)
+          ? 'pilot_offline'
+          : null;
+    if (reason) {
+      rejected.set(pilotId, { reason, until: Date.now() + REJECT_CACHE_MS });
+      // A pilot who just became ineligible must also stop being offered rides right now.
+      if (existing && existing.status !== 'on_ride') locationStore.remove(pilotId);
+      return { ok: false, reason };
+    }
+    rejected.delete(pilotId);
+  }
+
+  // Stationary: refresh the TTL (updatedAt) only. The stored coordinate stays as the anchor, so slow drift still
+  // accumulates against it and breaks out of the deadband once the pilot really moves.
+  if (
+    existing &&
+    (existing.status === 'idle' || existing.status === 'on_ride') &&
+    (body.speedMps ?? 0) < STATIONARY_MAX_SPEED_MPS &&
+    haversineM({ lat: existing.lat, lng: existing.lng }, { lat: body.lat, lng: body.lng }) < STATIONARY_DEADBAND_M
+  ) {
+    locationStore.touch(pilotId, recordedAt);
+    return { ok: true, state: locationStore.get(pilotId)!, stationary: true };
+  }
+  const profile = pilot
+    ? {
+        vehicleType: pilot.vehicleType ?? undefined,
+        gender: pilot.gender ?? undefined,
+        shakthiOnlyMode: pilot.shakthiOnlyMode === true,
+        shakthiAllowDaytimeParcels: pilot.shakthiAllowDaytimeParcels === true,
+        kycStatus: pilot.kycStatus,
+        safetyPaused: false,
+        dbCityId: String(pilot.cityId ?? ''),
+        ratingAvg: pilot.ratingAvg ?? undefined,
+        ratingCount: pilot.ratingCount ?? 0,
+        checkedAt: Date.now(),
+      }
+    : {
+        vehicleType: existing!.vehicleType,
+        gender: existing!.gender,
+        shakthiOnlyMode: existing!.shakthiOnlyMode === true,
+        shakthiAllowDaytimeParcels: existing!.shakthiAllowDaytimeParcels === true,
+        kycStatus: existing!.kycStatus,
+        safetyPaused: false,
+        dbCityId: String(existing!.cityId ?? ''),
+        ratingAvg: existing!.ratingAvg,
+        ratingCount: existing!.ratingCount,
+        checkedAt: existing!.profileCheckedAt ?? Date.now(),
+      };
 
   // A pilot's city is never set by hand and is not permanent: it follows where they
   // are now (zone rules), so a pilot who drives from Warangal to Hyderabad is matched
@@ -102,7 +179,7 @@ export async function ingestPilotLocation(
       // Zones not enforced (or no zone city): fall back to the nearest enabled city.
       cityId = area.cityId ?? (await resolveCity(body.lat, body.lng).then((c) => (c ? String(c._id) : undefined)));
     }
-    if (String(pilot.cityId ?? '') !== (cityId ?? '')) {
+    if (profile.dbCityId !== (cityId ?? '')) {
       await Pilot.updateOne({ _id: pilotId }, cityId ? { $set: { cityId } } : { $unset: { cityId: '' } });
     }
   }
@@ -112,7 +189,9 @@ export async function ingestPilotLocation(
   let activeRideId = existing?.offerRideId;
   // No live entry (first ping after a restart, or the pilot was swept during a GPS gap): the database knows if
   // they are on a trip. A pilot on an active ride is NEVER put back to idle, or they would be offered a second ride.
-  if (!existing || prevStatus === 'idle') {
+  // With a live entry the status is kept in step by the ride lifecycle (accept / complete / cancel), so routine
+  // pings of a known pilot never query rides.
+  if (!existing) {
     const onTrip = await Ride.findOne({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } }).select('_id').lean();
     if (onTrip) {
       prevStatus = 'on_ride';
@@ -134,23 +213,36 @@ export async function ingestPilotLocation(
     status,
     offerRideId: activeRideId,
     offerExpiresAt: existing?.offerExpiresAt,
-    serviceTypes: pilot.vehicleType ? [pilot.vehicleType] : [],
-    vehicleType: pilot.vehicleType ?? undefined,
+    serviceTypes: profile.vehicleType ? [profile.vehicleType] : [],
+    vehicleType: profile.vehicleType,
     cityId,
     outsideAreaMessage,
-    gender: pilot.gender ?? undefined,
-    shakthiOnlyMode: pilot.shakthiOnlyMode === true,
-    shakthiAllowDaytimeParcels: pilot.shakthiAllowDaytimeParcels === true,
-    kycStatus: pilot.kycStatus,
+    gender: profile.gender,
+    shakthiOnlyMode: profile.shakthiOnlyMode,
+    shakthiAllowDaytimeParcels: profile.shakthiAllowDaytimeParcels,
+    kycStatus: profile.kycStatus,
+    safetyPaused: profile.safetyPaused,
     online: true,
+    ratingAvg: profile.ratingAvg,
+    ratingCount: profile.ratingCount,
+    // First entry for this pilot (went online / first ping after a restart): the idle clock starts now.
+    idleSince: existing?.idleSince ?? Date.now(),
     flaggedMocked: false,
+    profileCheckedAt: profile.checkedAt,
   };
 
   locationStore.upsert(state);
   return { ok: true, state };
 }
 
+async function loadPilot(pilotId: string) {
+  return Pilot.findById(pilotId)
+    .select('status kycStatus safetyPaused online vehicleType gender shakthiOnlyMode shakthiAllowDaytimeParcels cityId ratingAvg ratingCount')
+    .lean();
+}
+
 export function markPilotOffline(pilotId: string) {
+  rejected.delete(pilotId);
   locationStore.remove(pilotId);
 }
 
