@@ -50,6 +50,30 @@ export async function processAndStoreCreative(input: Buffer, slot: AdSlot, origi
   return { imageUrl, aspectRatio, width: out!.info.width, height: out!.info.height };
 }
 
+/** Home-promo image: any ratio, downsized to <=1280px wide, WebP (<=250 KB). Returns the hosted URL. */
+export async function processAndStorePromoImage(input: Buffer, origin: string) {
+  let meta: Metadata;
+  try {
+    meta = await sharp(input).metadata();
+  } catch {
+    throw new AppError('INVALID_IMAGE', 'File is not a readable image (PNG, JPG or WEBP only)', 400);
+  }
+  if (!meta.width || !meta.height || !['jpeg', 'png', 'webp'].includes(meta.format ?? '')) {
+    throw new AppError('INVALID_IMAGE', 'Unsupported image (PNG, JPG or WEBP only)', 400);
+  }
+  let out: { data: Buffer; info: OutputInfo } | null = null;
+  for (const quality of [80, 70, 60, 50]) {
+    out = await sharp(input)
+      .rotate()
+      .resize({ width: MAX_WIDTH, withoutEnlargement: true })
+      .webp({ quality })
+      .toBuffer({ resolveWithObject: true });
+    if (out.data.length <= MAX_BYTES) break;
+  }
+  const imageUrl = await storeAdImage(out!.data, origin, 'promos');
+  return { imageUrl, width: out!.info.width, height: out!.info.height };
+}
+
 /* ───────────── Admin CRUD ───────────── */
 
 export function serialize(d: object) {

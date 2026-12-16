@@ -38,6 +38,29 @@ export async function adsRoutes(app: FastifyInstance) {
     });
   });
 
+  // Home-promo image upload (any ratio; server resizes + converts to WebP).
+  await app.register(async (up) => {
+    await up.register(multipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 2 } });
+    up.post('/admin/promo/upload', { preHandler: authenticateAdmin }, async (req, reply) => {
+      if (!req.isMultipart()) throw new AppError('VALIDATION_ERROR', 'Expected multipart/form-data', 400);
+      let file: Buffer | null = null;
+      let mime = '';
+      for await (const part of req.parts()) {
+        if (part.type === 'file') {
+          if (part.fieldname !== 'file' || file) {
+            part.file.resume();
+            continue;
+          }
+          mime = part.mimetype;
+          file = await part.toBuffer();
+        }
+      }
+      if (!file || file.length === 0) throw new AppError('VALIDATION_ERROR', 'Missing "file" field', 400);
+      if (!ALLOWED_MIME.has(mime)) throw new AppError('INVALID_IMAGE', 'Only PNG, JPG or WEBP files are allowed', 400);
+      return reply.send(ok(await svc.processAndStorePromoImage(file, `${req.protocol}://${req.host}`)));
+    });
+  });
+
   app.get('/admin/ads', { preHandler: authenticateAdmin }, async (req, reply) =>
     reply.send(ok(await svc.adminList(adListQuerySchema.parse(req.query)))),
   );

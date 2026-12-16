@@ -18,11 +18,11 @@ function r2Ready(): boolean {
  * R2 when fully configured (incl. R2_PUBLIC_BASE_URL), otherwise `<UPLOADS_DIR>/ads/<uuid>.webp`
  * served at `/uploads/ads/<uuid>.webp`.
  */
-export async function storeAdImage(buf: Buffer, origin: string): Promise<string> {
+export async function storeAdImage(buf: Buffer, origin: string, folder = 'ads'): Promise<string> {
   const e = env();
   const name = `${randomUUID()}.webp`;
   if (r2Ready()) {
-    const key = `ads/${name}`;
+    const key = `${folder}/${name}`;
     const s3 = new S3Client({
       region: 'auto',
       endpoint: `https://${e.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
@@ -39,9 +39,9 @@ export async function storeAdImage(buf: Buffer, origin: string): Promise<string>
     );
     return `${e.R2_PUBLIC_BASE_URL.replace(/\/$/, '')}/${key}`;
   }
-  const dir = path.join(uploadsRoot(), 'ads');
+  const dir = path.join(uploadsRoot(), folder);
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, name), buf);
   const base = (e.PUBLIC_BASE_URL || origin).replace(/\/$/, '');
-  return `${base}/uploads/ads/${name}`;
+  return `${base}/uploads/${folder}/${name}`;
 }
