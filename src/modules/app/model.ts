@@ -98,7 +98,12 @@ const fareRuleSchema = new Schema(
     minimumFarePaise: { type: Number, required: true },
     nightMultiplier: { type: Number, default: 1 },
     surgeMultiplier: { type: Number, default: 1 },
-    waitingPerMinutePaise: { type: Number, default: 0 },
+    /** Paid pickup waiting: rate per minute after the free grace, capped by maxWaitingPaise. */
+    waitingPerMinutePaise: { type: Number, default: 100 },
+    /** Free waiting at pickup (seconds) before the waiting charge starts. */
+    freeWaitSeconds: { type: Number, default: 180 },
+    /** Cap on the waiting charge per ride (paise). */
+    maxWaitingPaise: { type: Number, default: 3000 },
     cancellationFeePaise: { type: Number, default: 0 },
     platformFeePaise: { type: Number, default: 0 },
   },

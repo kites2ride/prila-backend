@@ -1,7 +1,7 @@
 import { Types } from 'mongoose';
 import { readCityPricing } from '../rides/pricing.js';
 import { priceTrip } from '../rides/fare.js';
-import { ensureDefaultFareRules } from '../rides/fareDefaults.js';
+import { ensureDefaultFareRules, WAITING_DEFAULTS } from '../rides/fareDefaults.js';
 import { AppError } from '../../lib/errors.js';
 import { configCache } from '../../lib/cache.js';
 import {
@@ -446,7 +446,9 @@ export async function listFareRules(cityId?: string) {
     minimumFarePaise: r.minimumFarePaise,
     nightMultiplier: r.nightMultiplier,
     surgeMultiplier: r.surgeMultiplier,
-    waitingPerMinutePaise: r.waitingPerMinutePaise,
+    waitingPerMinutePaise: r.waitingPerMinutePaise ?? WAITING_DEFAULTS.waitingPerMinutePaise,
+    freeWaitSeconds: r.freeWaitSeconds ?? WAITING_DEFAULTS.freeWaitSeconds,
+    maxWaitingPaise: r.maxWaitingPaise ?? WAITING_DEFAULTS.maxWaitingPaise,
     cancellationFeePaise: r.cancellationFeePaise,
     platformFeePaise: r.platformFeePaise,
   }));
@@ -497,10 +499,11 @@ export async function previewFare(body: z.infer<typeof farePreviewSchema>) {
   const pricing = readCityPricing(city?.pricing);
 
   // Same maths as the rider estimate (rides/fare.ts), incl. the city's price cap.
-  const priced = priceTrip(rule, {
+  const priced = priceTrip({ ...rule, waitingPerMinutePaise: rule.waitingPerMinutePaise ?? WAITING_DEFAULTS.waitingPerMinutePaise }, {
     distanceM: body.distanceM,
     durationSec: body.durationSec,
     waitingSec: body.waitingSec,
+    maxWaitingPaise: rule.maxWaitingPaise ?? WAITING_DEFAULTS.maxWaitingPaise,
     nightMultiplier: body.isNight ? rule.nightMultiplier : 1,
     rushMultiplier: body.rushMultiplier,
     demandMultiplier: body.applySurge ? rule.surgeMultiplier : 1,

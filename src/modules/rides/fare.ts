@@ -37,6 +37,8 @@ type FareRuleLean = {
   perKmPaise: number;
   perMinutePaise: number;
   waitingPerMinutePaise: number;
+  freeWaitSeconds?: number;
+  maxWaitingPaise?: number;
   nightMultiplier: number;
   surgeMultiplier: number;
   minimumFarePaise: number;
@@ -68,6 +70,8 @@ export function priceTrip(
     durationSec: number;
     normalDurationSec?: number;
     waitingSec?: number;
+    /** Cap on the waiting charge; no cap when omitted (calculateFare never passes waiting). */
+    maxWaitingPaise?: number;
     nightMultiplier: number;
     rushMultiplier: number;
     demandMultiplier: number;
@@ -78,7 +82,8 @@ export function priceTrip(
   const timePaise = Math.round(rule.perMinutePaise * (p.durationSec / 60));
   const normalDurationSec = Math.min(p.normalDurationSec ?? p.durationSec, p.durationSec);
   const normalTimePaise = Math.round(rule.perMinutePaise * (normalDurationSec / 60));
-  const waitingPaise = Math.round((rule.waitingPerMinutePaise ?? 0) * ((p.waitingSec ?? 0) / 60));
+  const rawWaitingPaise = Math.round((rule.waitingPerMinutePaise ?? 0) * ((p.waitingSec ?? 0) / 60));
+  const waitingPaise = p.maxWaitingPaise == null ? rawWaitingPaise : Math.min(Math.max(0, p.maxWaitingPaise), rawWaitingPaise);
 
   const normalPaise = rule.baseFarePaise + distancePaise + normalTimePaise + waitingPaise;
   const withTrafficPaise = rule.baseFarePaise + distancePaise + timePaise + waitingPaise;
@@ -112,6 +117,27 @@ export function priceTrip(
     capped: raw > ceiling,
     reasons,
   };
+}
+
+/**
+ * Pickup waiting charge, added AFTER the trip fare is final (never surged, never discounted, no commission).
+ * elapsed = arrived -> started; the free grace comes off first; the result is capped.
+ */
+export function computeWaitingCharge(p: {
+  arrivedAt?: Date | null;
+  startedAt: Date;
+  freeWaitSeconds: number;
+  waitingPerMinutePaise: number;
+  maxWaitingPaise: number;
+}) {
+  if (!p.arrivedAt) return { elapsedSec: 0, billableSec: 0, waitingPaise: 0 };
+  const elapsedSec = Math.max(0, Math.floor((p.startedAt.getTime() - p.arrivedAt.getTime()) / 1000));
+  const billableSec = Math.max(0, elapsedSec - Math.max(0, p.freeWaitSeconds));
+  const waitingPaise = Math.min(
+    Math.max(0, p.maxWaitingPaise),
+    Math.round(Math.max(0, p.waitingPerMinutePaise) * (billableSec / 60)),
+  );
+  return { elapsedSec, billableSec, waitingPaise };
 }
 
 const UNAVAILABLE_LABEL: Record<string, (city: string) => string> = {

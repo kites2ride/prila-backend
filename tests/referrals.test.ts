@@ -312,7 +312,7 @@ describe('customer referral: 1 trip -> QUALIFIED -> CREDITED with two private co
       expect(c.code).toMatch(/^REF[A-Z0-9]{8}$/);
       expect(c.expiresAt!.getTime()).toBeGreaterThan(Date.now() + 29 * 86_400_000);
     }
-    // The referrer's coupon works for the referrer, never for another rider, and is not listed publicly.
+    // The referrer's coupon works for the referrer, never for another rider, and is listed only for its owner.
     const mine = coupons.find((c) => String(c.ownerRiderId) === referrer.id)!;
     const validate = (token: string) =>
       call(token, 'POST', '/coupons/validate', { code: mine.code, serviceType: 'bike', farePaise: 10000, paymentMethod: 'cash', cityId: String(city._id) });
@@ -322,7 +322,9 @@ describe('customer referral: 1 trip -> QUALIFIED -> CREDITED with two private co
     expect(denied.statusCode).toBe(400);
     expect(denied.json().error.code).toBe('COUPON_INVALID');
     const avail = await call(referrer.token, 'GET', `/coupons/available?serviceType=bike&cityId=${city._id}`);
-    expect(JSON.stringify(avail.json())).not.toContain(mine.code);
+    expect(JSON.stringify(avail.json())).toContain(mine.code); // the owner sees it at checkout
+    const strangerAvail = await call(stranger.token, 'GET', `/coupons/available?serviceType=bike&cityId=${city._id}`);
+    expect(JSON.stringify(strangerAvail.json())).not.toContain(mine.code);
 
     // Referrer's /me: qualified, earned.
     const me = (await call(referrer.token, 'GET', '/rider/referrals/me')).json().data;

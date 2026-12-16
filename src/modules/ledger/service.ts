@@ -62,15 +62,22 @@ export async function estimatePilotNetPaise(ride: {
   fareTotalPaise?: number | null;
   boostPaise?: number | null;
   discountPaise?: number | null;
-  fare?: { totalPaise?: number | null; platformFeePaise?: number | null; discountPaise?: number | null } | null;
+  fare?: {
+    totalPaise?: number | null;
+    platformFeePaise?: number | null;
+    discountPaise?: number | null;
+    waitingPaise?: number | null;
+  } | null;
 }): Promise<number> {
   // Pilot pay is on the PRE-discount fare: Prila absorbs any coupon discount.
   const gross = (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) + discountOf(ride);
   const boost = Math.min(ride.boostPaise ?? 0, gross);
+  // Pickup waiting (already inside the fare total) is commission-free too, like the boost.
+  const waiting = Math.min(Math.max(0, ride.fare?.waitingPaise ?? 0), gross - boost);
   const commission = await resolveCommission({
     cityId: String(ride.cityId),
     serviceType: ride.serviceType ?? 'bike',
-    grossPaise: gross - boost,
+    grossPaise: gross - boost - waiting,
   });
   return Math.max(0, gross - (commission.commissionPaise + (ride.fare?.platformFeePaise ?? 0)));
 }
@@ -116,10 +123,12 @@ export async function settleRideCompletion(rideId: string) {
   const cityId = String(ride.cityId);
   // A rider's fare boost goes to the pilot in full: commission is taken on the fare WITHOUT it.
   const boostPaise = Math.min(ride.boostPaise ?? 0, grossPaise);
+  // Pickup waiting is paid to the pilot in full as well: it sits inside fareTotalPaise (so inside gross) but not in the commission base.
+  const waitingPaise = Math.min(Math.max(0, ride.fare?.waitingPaise ?? 0), grossPaise - boostPaise);
   const commission = await resolveCommission({
     cityId,
     serviceType: ride.serviceType ?? 'bike',
-    grossPaise: grossPaise - boostPaise,
+    grossPaise: grossPaise - boostPaise - waitingPaise,
   });
   const platformFeePaise = ride.fare?.platformFeePaise ?? 0;
   const totalPlatform = commission.commissionPaise + platformFeePaise;

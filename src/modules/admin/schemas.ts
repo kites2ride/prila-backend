@@ -77,7 +77,9 @@ export const fareUpsertSchema = z.object({
   minimumFarePaise: z.number().int().min(0).max(200_000), // ≤ ₹2,000
   nightMultiplier: z.number().min(0.5).max(3).default(1),
   surgeMultiplier: z.number().min(0.5).max(5).default(1),
-  waitingPerMinutePaise: z.number().int().min(0).max(5_000).default(0),
+  waitingPerMinutePaise: z.number().int().min(0).max(5_000).default(100), // ≤ ₹50 / min
+  freeWaitSeconds: z.number().int().min(0).max(900).default(180), // free grace at pickup, ≤ 15 min
+  maxWaitingPaise: z.number().int().min(0).max(50_000).default(3000), // cap per ride, ≤ ₹500
   cancellationFeePaise: z.number().int().min(0).max(50_000).default(0), // ≤ ₹500
   platformFeePaise: z.number().int().min(0).max(50_000).default(0), // ≤ ₹500
   /** Optimistic lock: the version the editor loaded. */
@@ -89,6 +91,7 @@ export const farePreviewSchema = z.object({
   serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics']),
   distanceM: z.number().nonnegative(),
   durationSec: z.number().nonnegative(),
+  /** BILLABLE waiting seconds (the grace is already subtracted by the caller). */
   waitingSec: z.number().nonnegative().default(0),
   isNight: z.boolean().default(false),
   rushMultiplier: z.number().min(1).max(1.5).default(1),

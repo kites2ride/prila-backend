@@ -25,6 +25,8 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
   HOST: z.string().default('0.0.0.0'),
+  /** A pilot may mark "arrived" only within this many metres of the pickup point. */
+  PICKUP_ARRIVAL_GEOFENCE_METERS: z.coerce.number().int().min(10).max(5000).default(150),
   LOG_LEVEL: z.string().default('info'),
   MONGODB_URI: z.string().min(1),
   JWT_SECRET: z.string().min(16),

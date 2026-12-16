@@ -97,6 +97,14 @@ const rideSchema = new Schema(
     fareTotalPaise: { type: Number, default: 0 },
     /** Rider's fare boost (paise), included in fareTotalPaise. Goes 100% to the pilot. */
     boostPaise: { type: Number, default: 0 },
+    /** When the pilot marked "arrived" at pickup. Starts the free-wait clock; null on legacy rides (no waiting charge). */
+    arrivedAt: { type: Date },
+    /** Pickup waiting seconds (arrived -> started), set once at start. */
+    waitingSeconds: { type: Number },
+    /** Waiting terms snapshotted at arrival so later fare rule edits never change an in-flight ride. */
+    freeWaitSeconds: { type: Number },
+    waitingPerMinutePaise: { type: Number },
+    maxWaitingPaise: { type: Number },
     /**
      * Admin coupon snapshot (set at booking). Pilot pay is computed on originalFarePaise: Prila absorbs
      * discountPaise (ledger/service.ts). fareTotalPaise = what the rider pays (final + any boost).

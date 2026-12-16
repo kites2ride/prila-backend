@@ -17,6 +17,7 @@ import {
   pilotCancelSchema,
   resolvePaymentIssueSchema,
   boostSchema,
+  arrivedSchema,
 } from './schemas.js';
 import * as rideService from './service.js';
 import { pageSchema } from '../admin/schemas.js';
@@ -161,10 +162,25 @@ export async function rideRoutes(app: FastifyInstance) {
     return reply.send(ok(data));
   });
 
-  app.post('/pilot/rides/:id/arrived', { preHandler: authenticatePilot }, async (req, reply) => {
-    const id = (req.params as { id: string }).id;
-    const data = await rideService.arrived(app, req.user.sub, id);
-    return reply.send(ok(data));
+  // Own scope: an empty body with content-type application/json is treated as {} instead of a 400.
+  await app.register(async (sub) => {
+    sub.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+      const text = String(body ?? '').trim();
+      if (!text) return done(null, {});
+      try {
+        done(null, JSON.parse(text));
+      } catch {
+        const err = new Error('Invalid JSON body') as Error & { statusCode: number };
+        err.statusCode = 400;
+        done(err, undefined);
+      }
+    });
+    sub.post('/pilot/rides/:id/arrived', { preHandler: authenticatePilot }, async (req, reply) => {
+      const id = (req.params as { id: string }).id;
+      const body = arrivedSchema.parse(req.body ?? {});
+      const data = await rideService.arrived(app, req.user.sub, id, body.lat != null && body.lng != null ? { lat: body.lat, lng: body.lng } : undefined);
+      return reply.send(ok(data));
+    });
   });
 
   app.post('/pilot/rides/:id/start', { preHandler: authenticatePilot }, async (req, reply) => {

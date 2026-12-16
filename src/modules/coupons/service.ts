@@ -259,18 +259,25 @@ export async function listAvailable(
   await assertCouponsEnabled();
   const now = new Date();
   const slug = await citySlugFor(q);
-  const rows = (await Coupon.find({
+  const live = {
     isActive: true,
-    isPublic: true,
-    ownerRiderId: null,
     $and: [
       { $or: [{ startsAt: null }, { startsAt: { $exists: false } }, { startsAt: { $lte: now } }] },
       { $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }] },
     ],
-  })
+  };
+  // Private coupons issued to THIS rider (e.g. referral rewards) come first; queried separately so the public
+  // `.limit(100)` can never push them out. Matching is strictly on this rider's id, never another rider's.
+  const owned = (await Coupon.find({ ...live, ownerRiderId: new Types.ObjectId(riderId) })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean()) as CouponDoc[];
+  const publicRows = (await Coupon.find({ ...live, isPublic: true, ownerRiderId: null })
     .sort({ createdAt: -1 })
     .limit(100)
     .lean()) as CouponDoc[];
+  const ownedIds = new Set(owned.map((c) => String(c._id)));
+  const rows = [...owned, ...publicRows];
 
   const facts = await riderFacts(riderId);
   const mine = await CouponRedemption.aggregate<{ _id: Types.ObjectId; n: number }>([
@@ -304,6 +311,7 @@ export async function listAvailable(
       code: c.code,
       title: c.title,
       description: c.description ?? '',
+      isPrivate: ownedIds.has(String(c._id)),
       discountType: c.discountType,
       discountValue: c.discountValue,
       maxDiscountPaise: c.maxDiscountPaise ?? null,

@@ -11,6 +11,9 @@ export const FARE_DEFAULTS: Record<(typeof FARE_SERVICE_TYPES)[number], { base: 
   logistics: { base: 5000, perKm: 1500, perMin: 200, min: 8000 },
 };
 
+/** Pickup-waiting defaults, also used as read-time fallbacks for fare rules saved before these fields existed. */
+export const WAITING_DEFAULTS = { waitingPerMinutePaise: 100, freeWaitSeconds: 180, maxWaitingPaise: 3000 } as const;
+
 /** Insert default fare rules for every service the city is missing. Never overwrites an existing rule. */
 export async function ensureDefaultFareRules(cityId: Types.ObjectId | string) {
   for (const type of FARE_SERVICE_TYPES) {
@@ -29,6 +32,8 @@ export async function ensureDefaultFareRules(cityId: Types.ObjectId | string) {
           nightMultiplier: 1.2,
           surgeMultiplier: 1,
           waitingPerMinutePaise: 100,
+          freeWaitSeconds: WAITING_DEFAULTS.freeWaitSeconds,
+          maxWaitingPaise: WAITING_DEFAULTS.maxWaitingPaise,
           cancellationFeePaise: 2000,
           platformFeePaise: 500,
         },
@@ -36,4 +41,17 @@ export async function ensureDefaultFareRules(cityId: Types.ObjectId | string) {
       { upsert: true },
     );
   }
+  await backfillWaitingFields(cityId);
 }
+
+/** Idempotent: fill the waiting fields on rules that predate them. Never touches a rule that already has them. */
+export async function backfillWaitingFields(cityId?: Types.ObjectId | string) {
+  const scope = cityId ? { cityId } : {};
+  for (const field of ['waitingPerMinutePaise', 'freeWaitSeconds', 'maxWaitingPaise'] as const) {
+    await FareRule.updateMany(
+      { ...scope, [field]: { $exists: false } },
+      { $set: { [field]: WAITING_DEFAULTS[field] } },
+    );
+  }
+}
+

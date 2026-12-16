@@ -575,3 +575,28 @@ describe('coupons off, caps and payout stay intact', () => {
     await rejects(evalAt('STUDENT10', s.rider.userId, new Date()), 'COUPONS_DISABLED');
   });
 });
+
+describe('GET /coupons/available with rider-owned private coupons', () => {
+  it('shows a referral coupon first to its owner only; excludes used/expired owned ones; keeps public ones', async () => {
+    await setCouponsEnabled(true);
+    const owner = await login('9000000031', 'customer');
+    const other = await login('9000000032', 'customer');
+    await mk({ code: 'PUBLIC1', title: 'Public' });
+    await mk({ code: 'REFOWN01', title: 'Referral Reward - ₹30 Off', discountValue: 3000, isPublic: false,
+      ownerRiderId: owner.userId, maxTotalUses: 1, issueKey: 'referral:test:1' });
+    await mk({ code: 'REFUSED1', title: 'Used', isPublic: false, ownerRiderId: owner.userId, maxTotalUses: 1,
+      usedCount: 1, issueKey: 'referral:test:2' });
+    await mk({ code: 'REFEXP01', title: 'Expired', isPublic: false, ownerRiderId: owner.userId, maxTotalUses: 1,
+      expiresAt: new Date(Date.now() - 60_000), issueKey: 'referral:test:3' });
+
+    const ownerRes = await app.inject({ method: 'GET', url: '/api/v1/coupons/available', headers: auth(owner.token) });
+    expect(ownerRes.statusCode, ownerRes.body).toBe(200);
+    const ownerItems = ownerRes.json().data.items as { code: string; isPrivate: boolean }[];
+    expect(ownerItems.map((i) => i.code)).toEqual(['REFOWN01', 'PUBLIC1']);
+    expect(ownerItems[0]!.isPrivate).toBe(true);
+    expect(ownerItems[1]!.isPrivate).toBe(false);
+
+    const otherRes = await app.inject({ method: 'GET', url: '/api/v1/coupons/available', headers: auth(other.token) });
+    expect((otherRes.json().data.items as { code: string }[]).map((i) => i.code)).toEqual(['PUBLIC1']);
+  });
+});

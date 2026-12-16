@@ -77,6 +77,14 @@ export const skipSchema = z.object({
   idempotencyKey: z.string().min(8).max(64).optional(),
 });
 
+/** Optional: the pilot's GPS at the moment of tapping Arrived. Both or neither. */
+export const arrivedSchema = z
+  .object({
+    lat: z.number().min(-90).max(90).optional(),
+    lng: z.number().min(-180).max(180).optional(),
+  })
+  .refine((b) => (b.lat == null) === (b.lng == null), { message: 'lat and lng go together' });
+
 export const startSchema = z.object({
   otp: z.string().regex(/^\d{4}$/),
   idempotencyKey: z.string().min(8).max(64),

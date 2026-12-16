@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify';
 import { Types } from 'mongoose';
 import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
-import { City } from '../app/model.js';
+import { City, FareRule } from '../app/model.js';
 import { Pilot, Rider } from '../auth/model.js';
 import { isCustomerProfileComplete } from '../auth/riderProfile.js';
 import { generateRideCode, getOrCreateUserRidePin } from '../auth/ridePin.js';
@@ -18,7 +18,8 @@ import {
   reserveCoupon,
   type CouponEvaluation,
 } from '../coupons/service.js';
-import { calculateFare } from './fare.js';
+import { calculateFare, computeWaitingCharge } from './fare.js';
+import { WAITING_DEFAULTS } from './fareDefaults.js';
 import { reverse as reverseGeocode, routeForEstimate } from '../maps/service.js';
 import { isRealPlaceName } from '../places/service.js';
 import { assertServiceBookable } from '../services/service.js';
@@ -107,6 +108,8 @@ async function transition(
   patch: Record<string, unknown>,
   actor: 'rider' | 'pilot' | 'system' | 'admin',
   actorId?: string,
+  /** Optional `$inc` applied in the SAME atomic update as the status change (so a retry can never add twice). */
+  inc?: Record<string, number>,
 ) {
   const expectedList = Array.isArray(expected) ? expected : [expected];
   const current = await Ride.findById(rideId);
@@ -122,6 +125,7 @@ async function transition(
       { _id: rideId, status: { $in: expectedList } },
       {
         $set: { status: next, ...patch },
+        ...(inc ? { $inc: inc } : {}),
         $push: {
           timeline: {
             at: new Date(),
@@ -847,10 +851,74 @@ export async function skip(app: FastifyInstance, pilotId: string, rideId: string
   return { ok: true };
 }
 
-export async function arrived(app: FastifyInstance, pilotId: string, rideId: string) {
+/** A live GPS fix older than this is not trusted for the arrival check. */
+const ARRIVAL_LOCATION_MAX_AGE_MS = 120_000;
+
+export async function arrived(
+  app: FastifyInstance,
+  pilotId: string,
+  rideId: string,
+  at?: { lat: number; lng: number },
+) {
   const ride = await Ride.findOne({ _id: rideId, pilotId });
   if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);
-  const updated = await transition(rideId, ['pilot_assigned', 'pilot_arriving'], 'pilot_arrived', {}, 'pilot', pilotId);
+  // Double tap / retry: already arrived, so answer with the stored state. arrivedAt never moves.
+  if (ride.status === 'pilot_arrived') return serializeRide(ride);
+  if (ride.status !== 'pilot_assigned' && ride.status !== 'pilot_arriving') {
+    throw new AppError('RIDE_STATE_INVALID', `Expected pilot_assigned|pilot_arriving, got ${ride.status}`, 409);
+  }
+
+  // Where is the pilot? Body first, then their latest live location (in-memory store, then the ride's last ping).
+  let where = at ? { lat: at.lat, lng: at.lng } : null;
+  if (!where) {
+    const live = locationStore.get(pilotId);
+    if (live && Date.now() - live.updatedAt <= ARRIVAL_LOCATION_MAX_AGE_MS) where = { lat: live.lat, lng: live.lng };
+  }
+  const lastCoords = ride.lastPilotLocation?.coordinates;
+  if (!where && lastCoords && lastCoords.length === 2 && ride.lastPilotLocationAt) {
+    if (Date.now() - new Date(ride.lastPilotLocationAt).getTime() <= ARRIVAL_LOCATION_MAX_AGE_MS) {
+      where = { lat: Number(lastCoords[1]), lng: Number(lastCoords[0]) };
+    }
+  }
+  if (!where) {
+    throw new AppError('LOCATION_UNAVAILABLE', 'Turn on location so we can confirm you are at the pickup point', 400);
+  }
+  const pickupCoords = ride.pickup?.location?.coordinates ?? [];
+  const distM = haversineM(where, { lat: Number(pickupCoords[1]), lng: Number(pickupCoords[0]) });
+  if (distM > env().PICKUP_ARRIVAL_GEOFENCE_METERS) {
+    throw new AppError('PILOT_TOO_FAR_FROM_PICKUP', 'Move closer to the pickup point to mark arrived', 400);
+  }
+
+  // Snapshot the waiting terms now, so a later fare rule edit cannot change this ride.
+  const rule = ride.cityId
+    ? await FareRule.findOne({ cityId: ride.cityId, serviceType: ride.serviceType })
+        .select('waitingPerMinutePaise freeWaitSeconds maxWaitingPaise')
+        .lean()
+    : null;
+  const arrivedAt = new Date();
+  let updated;
+  try {
+    updated = await transition(
+      rideId,
+      ['pilot_assigned', 'pilot_arriving'],
+      'pilot_arrived',
+      {
+        arrivedAt,
+        freeWaitSeconds: rule?.freeWaitSeconds ?? WAITING_DEFAULTS.freeWaitSeconds,
+        waitingPerMinutePaise: rule?.waitingPerMinutePaise ?? WAITING_DEFAULTS.waitingPerMinutePaise,
+        maxWaitingPaise: rule?.maxWaitingPaise ?? WAITING_DEFAULTS.maxWaitingPaise,
+      },
+      'pilot',
+      pilotId,
+    );
+  } catch (e) {
+    // A parallel tap won the race: the ride is arrived with the winner's arrivedAt.
+    if (e instanceof AppError && e.code === 'RIDE_STATE_INVALID') {
+      const now = await Ride.findOne({ _id: rideId, pilotId });
+      if (now?.status === 'pilot_arrived') return serializeRide(now);
+    }
+    throw e;
+  }
   emitToRider(app, String(updated.riderId), 'ride:updated', { rideId });
   void notifyEvent('RIDE_ARRIVED', String(updated.riderId), { rideId, otp: updated.startOtpHint ?? undefined });
   return serializeRide(updated);
@@ -873,15 +941,32 @@ export async function start(
   if (payNow && cashCollected !== true) {
     throw new AppError('CASH_FIRST', 'Collect the parcel fare from the sender before starting', 400);
   }
+  const startedAt = new Date();
+  // Pickup waiting: arrived -> started, less the free grace, capped, from the terms snapshotted at arrival.
+  // Added after the trip fare is final (not surged, not discounted). A parcel already paid at pickup is not charged:
+  // nobody would collect the extra cash.
+  const waiting = computeWaitingCharge({
+    arrivedAt: ride.arrivedAt,
+    startedAt,
+    freeWaitSeconds: ride.freeWaitSeconds ?? WAITING_DEFAULTS.freeWaitSeconds,
+    waitingPerMinutePaise: ride.waitingPerMinutePaise ?? WAITING_DEFAULTS.waitingPerMinutePaise,
+    maxWaitingPaise: ride.maxWaitingPaise ?? WAITING_DEFAULTS.maxWaitingPaise,
+  });
+  const waitingPaise = payNow ? 0 : waiting.waitingPaise;
+  // The $inc rides in the same atomic update as the pilot_arrived -> in_progress flip, so a retried start can never add twice.
   const updated = await transition(
     rideId,
     'pilot_arrived',
     'in_progress',
-    payNow
-      ? { startOtpHint: null, startedAt: new Date(), paymentStatus: 'paid', cashCollectedAt: new Date() }
-      : { startOtpHint: null, startedAt: new Date() },
+    {
+      startOtpHint: null,
+      startedAt,
+      ...(ride.arrivedAt ? { waitingSeconds: waiting.elapsedSec, 'fare.waitingPaise': waitingPaise } : {}),
+      ...(payNow ? { paymentStatus: 'paid', cashCollectedAt: new Date() } : {}),
+    },
     'pilot',
     pilotId,
+    waitingPaise > 0 ? { fareTotalPaise: waitingPaise, 'fare.totalPaise': waitingPaise } : undefined,
   );
   emitToRider(app, String(updated.riderId), 'ride:updated', { rideId });
   void notifyEvent(updated.serviceType === 'parcel' ? 'PARCEL_PICKED_UP' : 'RIDE_STARTED', String(updated.riderId), {
@@ -1501,6 +1586,11 @@ export function serializeRide(
     finalFarePaise: o.finalFarePaise ?? null,
     /** What the rider added to attract a pilot; already inside fareTotalPaise. */
     boostPaise: o.boostPaise ?? 0,
+    /** Pickup waiting: set at arrival (arrivedAt + terms); waitingSeconds and fare.waitingPaise once the trip starts. */
+    arrivedAt: o.arrivedAt ?? null,
+    waitingSeconds: o.waitingSeconds ?? null,
+    freeWaitSeconds: o.freeWaitSeconds ?? null,
+    waitingPerMinutePaise: o.waitingPerMinutePaise ?? null,
     pilotNetPaise: o.pilotNetPaise,
     commissionPaise: o.commissionPaise,
     paymentMethod: o.paymentMethod,
