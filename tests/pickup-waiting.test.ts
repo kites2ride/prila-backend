@@ -5,6 +5,7 @@ import { City, FareRule } from '../src/modules/app/model.js';
 import { Ride } from '../src/modules/rides/model.js';
 import { PilotWallet } from '../src/modules/ledger/model.js';
 import { locationStore } from '../src/modules/dispatch/locationStore.js';
+import { ingestPilotLocation } from '../src/modules/dispatch/intake.js';
 import { computeWaitingCharge } from '../src/modules/rides/fare.js';
 import { backfillWaitingFields } from '../src/modules/rides/fareDefaults.js';
 
@@ -89,8 +90,17 @@ async function assignedRide(n: number, rule: Record<string, number> = {}) {
   return { rider, pilot, rideId };
 }
 
-const arrive = (t: { pilot: { token: string }; rideId: string }, payload?: unknown) =>
-  app.inject({ method: 'POST', url: `/api/v1/pilot/rides/${t.rideId}/arrived`, headers: auth(t.pilot.token), payload: payload as never });
+/**
+ * "Arrived" trusts only the SERVER-tracked location, so `where` is set through the real GPS ingest (not the request
+ * body). With no `where`, whatever the server already knows is used.
+ */
+const arrive = async (t: { pilot: { token: string; id: string }; rideId: string }, where?: { lat: number; lng: number }) => {
+  if (where) {
+    locationStore.remove(t.pilot.id);
+    expect((await ingestPilotLocation(t.pilot.id, { lat: where.lat, lng: where.lng }, { forceOnline: true })).ok).toBe(true);
+  }
+  return app.inject({ method: 'POST', url: `/api/v1/pilot/rides/${t.rideId}/arrived`, headers: auth(t.pilot.token) });
+};
 
 async function startRide(t: Awaited<ReturnType<typeof assignedRide>>) {
   const view = await app.inject({ method: 'GET', url: `/api/v1/rides/${t.rideId}`, headers: auth(t.rider.token) });
@@ -149,7 +159,7 @@ describe('arrival geofence', () => {
     locationStore.remove?.(t.pilot.id);
     const none = await arrive(t);
     expect(none.statusCode).toBe(400);
-    expect(none.json().error.code).toBe('LOCATION_UNAVAILABLE');
+    expect(none.json().error.code).toBe('PILOT_LOCATION_STALE');
 
     await Ride.updateOne({ _id: t.rideId }, { $set: { lastPilotLocation: { type: 'Point', coordinates: [FAR.lng, FAR.lat] }, lastPilotLocationAt: new Date() } });
     expect((await arrive(t)).json().error.code).toBe('PILOT_TOO_FAR_FROM_PICKUP');

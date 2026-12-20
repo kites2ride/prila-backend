@@ -375,8 +375,10 @@ async function ridePairsReferralParties(
 
 /** A completed (paid) ride counts once for the rider's and the pilot's pending referral records. */
 export async function processRideCompletion(rideId: string) {
-  const ride = await Ride.findById(rideId).select('riderId pilotId status').lean();
+  const ride = await Ride.findById(rideId).select('riderId pilotId status suspiciousTrip').lean();
   if (!ride || !['completed', 'paid'].includes(ride.status)) return;
+  // A trip flagged as fake (no real movement / far too short) never counts toward a referral reward.
+  const suspicious = ride.suspiciousTrip === true;
   const parties: Array<[ReferralKind, Types.ObjectId | null | undefined]> = [
     ['CUSTOMER', ride.riderId as Types.ObjectId],
     ['PILOT', ride.pilotId as Types.ObjectId | null | undefined],
@@ -388,7 +390,9 @@ export async function processRideCompletion(rideId: string) {
         .select('_id userType referrerUserId referredUserId')
         .lean();
       if (!rec) continue;
-      if (await ridePairsReferralParties(rec as never, ride as never)) {
+      if (suspicious) {
+        createLogger().warn({ rideId, userType }, 'referral ride not counted: suspicious trip');
+      } else if (await ridePairsReferralParties(rec as never, ride as never)) {
         // Not counted, but still advance below so a half-finished payout is resumed.
         createLogger().warn({ rideId, userType }, 'referral ride not counted: referrer and referred user on the same ride');
       } else {

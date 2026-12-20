@@ -83,6 +83,21 @@ export async function buildApp(opts?: { logger?: boolean }) {
 
   await registerJwt(app);
 
+  // One shared guard for Mongo ids in the path: a malformed id is a client error (400), never a Mongoose CastError (500).
+  // Route params that are NOT ObjectIds are listed explicitly; any other param named `id` / `*Id` must be a 24-hex id.
+  const NON_OBJECT_ID_PARAMS = new Set(['docId', 'label', 'type', 'key', 'serviceKey', 'token']);
+  app.addHook('preValidation', async (req) => {
+    const params = req.params as Record<string, unknown> | undefined;
+    if (!params) return;
+    for (const [name, value] of Object.entries(params)) {
+      if (NON_OBJECT_ID_PARAMS.has(name)) continue;
+      if (name !== 'id' && !name.endsWith('Id')) continue;
+      if (typeof value !== 'string' || !/^[a-f\d]{24}$/i.test(value)) {
+        throw new AppError('VALIDATION_ERROR', `Invalid ${name}`, 400);
+      }
+    }
+  });
+
   // Locally stored ad creatives (when R2 is not configured). Immutable UUID names => long cache.
   mkdirSync(uploadsRoot(), { recursive: true });
   await app.register(fastifyStatic, {

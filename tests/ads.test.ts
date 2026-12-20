@@ -192,6 +192,65 @@ describe('GET /ads/active + tracking', () => {
     await app.inject({ method: 'POST', url: `/api/v1/ads/${id}/click` });
     const doc = await AdCampaign.findById(id).lean();
     expect(doc).toMatchObject({ impressionsCount: 10, clicksCount: 1 });
-    expect((await app.inject({ method: 'POST', url: '/api/v1/ads/nope/click' })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'POST', url: '/api/v1/ads/nope/click' })).statusCode).toBe(400);
+  });
+});
+
+describe('ad schedule window (optional start/end)', () => {
+  const S = '2030-01-01T10:00:00.000Z';
+  const E = '2030-02-01T10:00:00.000Z';
+  // Signed directly: earlier tests in this file already used up the admin login rate limit.
+  const token = async () => app.jwt.sign({ sub: 'ops@prila.local', typ: 'admin' });
+
+  it('create: blank / "" / start-only / end-only are valid; end <= start is 400 with the exact message', async () => {
+    const t = await token();
+    const ok = async (over: Record<string, unknown>) => {
+      const res = await create(t, over);
+      expect(res.statusCode, res.body).toBe(200);
+      return res.json().data;
+    };
+    expect(await ok({})).toMatchObject({ startAt: null, endAt: null });
+    expect(await ok({ startAt: '', endAt: '' })).toMatchObject({ startAt: null, endAt: null });
+    expect(await ok({ startAt: '  ', endAt: null })).toMatchObject({ startAt: null, endAt: null });
+    expect((await ok({ startAt: S })).endAt).toBeNull();
+    expect((await ok({ startAt: S, endAt: '' })).startAt).toBe(S);
+    expect((await ok({ endAt: E })).startAt).toBeNull();
+    expect((await ok({ startAt: S, endAt: E })).endAt).toBe(E);
+    for (const over of [{ startAt: E, endAt: S }, { startAt: S, endAt: S }]) {
+      const res = await create(t, over);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION_ERROR');
+      expect(res.json().error.message).toBe('End date must be after start date');
+    }
+    const bad = await create(t, { startAt: 'not-a-date' });
+    expect(bad.statusCode).toBe(400);
+  });
+
+  it('update: null clears a stored date, "" is treated as clear, omitted leaves it, and the stored other bound is still checked', async () => {
+    const t = await token();
+    const h = { authorization: `Bearer ${t}` };
+    const id = (await create(t, { startAt: S, endAt: E })).json().data.id;
+    const patch = (payload: Record<string, unknown>) => app.inject({ method: 'PATCH', url: `/api/v1/admin/ads/${id}`, headers: h, payload });
+    const a = await patch({ title: 'renamed' });
+    expect(a.json().data).toMatchObject({ startAt: S, endAt: E });
+    const b = await patch({ endAt: null });
+    expect(b.statusCode, b.body).toBe(200);
+    expect(b.json().data).toMatchObject({ startAt: S, endAt: null });
+    const c = await patch({ startAt: '' });
+    expect(c.statusCode).toBe(200);
+    expect(c.json().data).toMatchObject({ startAt: null, endAt: null });
+    expect((await patch({ endAt: E })).statusCode).toBe(200); // end only, no start
+    const bad = await patch({ startAt: '2030-03-01T00:00:00.000Z' });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().error.message).toBe('End date must be after start date');
+  });
+
+  it('serving treats null start/end as unbounded', async () => {
+    const t = await token();
+    const oe = await create(t, { title: 'open-ended', slot: 'POST_RIDE', startAt: '', endAt: '' });
+    expect(oe.statusCode, oe.body).toBe(200);
+    await create(t, { title: 'future', slot: 'POST_RIDE', startAt: S });
+    const res = await app.inject({ method: 'GET', url: '/api/v1/ads/active?slot=POST_RIDE' });
+    expect(res.json().data.map((a: { title: string }) => a.title)).toEqual(['open-ended']);
   });
 });

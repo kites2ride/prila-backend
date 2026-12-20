@@ -1,12 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { ok } from '../../lib/envelope.js';
-import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
+import { authenticateAdmin, authenticateRider, verifyRequestJwt } from '../../plugins/auth.js';
 import { z } from 'zod';
 import { adminGenderSchema, adminSetRiderGender, listRidersForAdmin, adminCorrectRiderDob, adminDobSchema, getRiderProfile, riderProfileSchema, updateRiderProfile } from './riderProfile.js';
-import { adminLoginSchema, otpRequestSchema, otpVerifySchema, refreshSchema } from './schemas.js';
-import { adminResetRideCode } from './ridePin.js';
+import { adminLoginSchema, logoutSchema, otpRequestSchema, otpVerifySchema, refreshSchema } from './schemas.js';
+import { adminResetRideCode, getRiderRidePin, regenerateRiderRidePin } from './ridePin.js';
 import { adminRiderRideHistory, riderRidesQuery } from './riderRideHistory.js';
 import { deleteRiderAccount } from './riderAccount.js';
+import { emitToRider } from '../rides/service.js';
 import * as authService from './service.js';
 
 const adminRidersQuery = z.object({
@@ -50,6 +51,26 @@ export async function authRoutes(app: FastifyInstance) {
     handler: async (req, reply) => {
       const body = riderProfileSchema.parse(req.body);
       return reply.send(ok(await updateRiderProfile(req.user.sub, body)));
+    },
+  });
+
+  /** The rider's own fixed ride PIN (decrypted for its owner only; created on first read). */
+  app.get('/rider/ride-pin', { preHandler: authenticateRider }, async (req, reply) => {
+    return reply.send(ok({ ridePin: await getRiderRidePin(req.user.sub) }));
+  });
+
+  /**
+   * Rider rotates their own fixed ride-start PIN on demand (e.g. Shakthi safety). Returns the new PIN. A ride that has not
+   * started yet is re-keyed too (old PIN stops working, failed-attempt counter reset), which also unlocks a locked ride.
+   * Rate limit is per IP (many riders share one mobile-carrier IP), so it stays generous.
+   */
+  app.post('/rider/ride-pin/regenerate', {
+    preHandler: authenticateRider,
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const data = await regenerateRiderRidePin(req.user.sub);
+      if (data.rideId) emitToRider(app, req.user.sub, 'ride:updated', { rideId: data.rideId });
+      return reply.send(ok({ ridePin: data.ridePin, rideUpdated: data.rideUpdated }));
     },
   });
 
@@ -98,6 +119,27 @@ export async function authRoutes(app: FastifyInstance) {
       const body = refreshSchema.parse(req.body);
       const data = await authService.refreshTokens(app, body.refreshToken);
       return reply.send(ok(data));
+    },
+  });
+
+  /**
+   * Revokes the given refresh token. Public (the app may hold only an expired access token) and idempotent: always
+   * `{ loggedOut: true }`. If a valid access token is also sent, the refresh token must belong to the same user.
+   */
+  app.post('/auth/logout', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const body = logoutSchema.parse(req.body);
+      let accessUser: { sub: string; typ: string } | undefined;
+      if (req.headers.authorization) {
+        try {
+          await verifyRequestJwt(req);
+          if (!req.user.jti) accessUser = { sub: req.user.sub, typ: req.user.typ };
+        } catch {
+          /* expired / invalid access token: logout still works on the refresh token alone */
+        }
+      }
+      return reply.send(ok(await authService.logout(app, body.refreshToken, accessUser)));
     },
   });
 

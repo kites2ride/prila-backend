@@ -11,6 +11,10 @@ const supportConfigSchema = new Schema(
     pilotSupportWhatsApp: { type: String, default: '' },
     customerSupportPhone: { type: String, default: '' },
     customerSupportWhatsApp: { type: String, default: '' },
+    /** National emergency number shown on the rider SOS sheet. Digits only; never empty (falls back to 112). */
+    emergencyNumber: { type: String, default: '112' },
+    /** Optional ops phone to alert on a live SOS (+91…). Empty = none. */
+    sosNotifyPhone: { type: String, default: '' },
     supportHoursEn: { type: String, default: '8:00 AM – 10:00 PM' },
     supportHoursTe: { type: String, default: 'ఉదయం 8:00 – రాత్రి 10:00' },
     updatedByAdminId: { type: String, default: null },

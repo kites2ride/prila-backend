@@ -58,7 +58,7 @@ describe('admin: pilot ride history', () => {
     expect(list.find((p) => p.id === String(otherPilot._id))!.rideCount).toBe(1);
 
     expect((await app.inject({ method: 'GET', url: '/api/v1/admin/pilots/000000000000000000000000/rides', headers })).statusCode).toBe(404);
-    expect((await app.inject({ method: 'GET', url: '/api/v1/admin/pilots/not-an-id/rides', headers })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/admin/pilots/not-an-id/rides', headers })).statusCode).toBe(400);
   });
 
   it('rejects non-admin callers', async () => {

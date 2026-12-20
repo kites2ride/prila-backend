@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
 import { getLiveOnlinePilotIds } from '../dispatch/liveOnline.js';
 import { AppError } from '../../lib/errors.js';
@@ -35,6 +36,7 @@ async function appendLedger(input: {
   note?: string;
   balanceAfterPaise?: number;
   duesAfterPaise?: number;
+  status?: 'posted' | 'pending' | 'disputed' | 'resolved';
 }) {
   try {
     return await LedgerEntry.create(input as never);
@@ -117,7 +119,8 @@ export async function settleRideCompletion(rideId: string) {
   }
 
   // What the rider paid + what Prila absorbed (coupon). Pilot pay and commission use this PRE-discount fare.
-  const discountPaise = discountOf(ride);
+  // A trip flagged as suspicious (fake / zero movement) gets NO coupon subsidy from Prila: pilot pay is on what the rider paid.
+  const discountPaise = ride.suspiciousTrip ? 0 : discountOf(ride);
   const riderPaidPaise = ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0;
   const grossPaise = riderPaidPaise + discountPaise;
   const cityId = String(ride.cityId);
@@ -145,16 +148,27 @@ export async function settleRideCompletion(rideId: string) {
     lifetimeCommissionPaise: totalPlatform,
     lifetimeTrips: 1,
   };
+  // Cash the pilot reported as NOT collected: the commission is NOT skipped, it is held as a disputed liability
+  // against the pilot until an admin resolves the payment issue (collected -> dues, waived -> cleared).
+  let disputedPaise = 0;
+  // Online ride whose payment is not verified server-side: the net is held as a receivable, never withdrawable.
+  let pendingPaise = 0;
   if (ride.paymentMethod === 'cash') {
-    // Pilot holds cash; owes platform cut. If the cash was NOT collected (e.g. parcel
-    // receiver refused), the pilot holds nothing, so no dues — ops follow up with the sender.
     if (ride.paymentStatus === 'paid') {
+      // Pilot holds cash; owes platform cut.
       if (cashDuesPaise >= 0) inc.duesPaise = cashDuesPaise;
       else inc.balancePaise = -cashDuesPaise;
+    } else if (cashDuesPaise > 0) {
+      disputedPaise = cashDuesPaise;
+      inc.disputedDuesPaise = disputedPaise;
     }
-  } else {
-    // Online: net lands in withdrawable balance
+  } else if (ride.paymentStatus === 'paid') {
+    // Online AND verified paid: net lands in withdrawable balance
     inc.balancePaise = netPaise;
+  } else {
+    // Nothing in this system can verify an online payment yet: never create withdrawable balance from it.
+    pendingPaise = netPaise;
+    if (pendingPaise > 0) inc.pendingBalancePaise = pendingPaise;
   }
   const credited = await PilotWallet.findOneAndUpdate(
     { pilotId: ride.pilotId, settledRides: { $ne: rideId } },
@@ -173,6 +187,20 @@ export async function settleRideCompletion(rideId: string) {
     idempotencyKey: `${key}:gross`,
     meta: { paymentMethod: ride.paymentMethod, ...(discountPaise > 0 ? { riderPaidPaise, discountPaise } : {}) },
   });
+  if (disputedPaise > 0) {
+    await appendLedger({
+      type: 'disputed_dues',
+      party: 'pilot',
+      amountPaise: disputedPaise,
+      pilotId: String(ride.pilotId),
+      riderId: String(ride.riderId),
+      rideId,
+      idempotencyKey: `${key}:disputed`,
+      status: 'disputed',
+      meta: { reason: ride.paymentIssue?.code ?? 'cash_not_collected' },
+      note: 'Cash reported not collected; platform dues held as disputed until ops resolves it',
+    });
+  }
   if (discountPaise > 0) {
     await appendLedger({
       type: 'coupon_subsidy',
@@ -204,8 +232,16 @@ export async function settleRideCompletion(rideId: string) {
     idempotencyKey: key,
     balanceAfterPaise: wallet?.balancePaise,
     duesAfterPaise: wallet?.duesPaise,
-    meta: { cash: ride.paymentMethod === 'cash' },
-    note: ride.paymentMethod === 'cash' ? 'Cash collected by pilot; commission added to dues' : 'Net credited to wallet',
+    status: pendingPaise > 0 ? 'pending' : disputedPaise > 0 ? 'disputed' : 'posted',
+    meta: { cash: ride.paymentMethod === 'cash', paymentStatus: ride.paymentStatus },
+    note:
+      ride.paymentMethod === 'cash'
+        ? disputedPaise > 0 || ride.paymentStatus !== 'paid'
+          ? 'Cash not collected; nothing credited, commission held as disputed dues'
+          : 'Cash collected by pilot; commission added to dues'
+        : pendingPaise > 0
+          ? 'Online payment not verified; net held as pending, not withdrawable'
+          : 'Net credited to wallet',
   });
 
   // Guarded on "not settled yet" so a re-run (takeover) cannot add the platform revenue a second time.
@@ -227,6 +263,47 @@ export async function settleRideCompletion(rideId: string) {
   return { grossPaise, netPaise, commissionPaise: totalPlatform };
 }
 
+/**
+ * Admin outcome for a cash ride the pilot reported as "not collected" (see settleRideCompletion):
+ *  - 'collected': ops confirmed the money was paid -> the disputed commission becomes real `duesPaise` the pilot owes.
+ *  - 'waived': ops accepted the refusal -> the disputed liability is cleared (audited, no dues).
+ * Idempotent: the wallet move is conditioned on a per-ride marker and on the disputed amount still being there.
+ * Returns the paise moved (0 if there was nothing disputed for the ride).
+ */
+export async function resolveDisputedDues(actor: string, rideId: string, outcome: 'collected' | 'waived', note?: string): Promise<number> {
+  const ride = await Ride.findById(rideId).select('pilotId riderId');
+  if (!ride?.pilotId) return 0;
+  // Make sure the settlement ran (it records the disputed amount); idempotent.
+  await settleRideCompletion(rideId);
+  const entry = await LedgerEntry.findOne({ idempotencyKey: `settle:${rideId}:disputed` }).lean();
+  const amt = entry?.amountPaise ?? 0;
+  if (!entry || amt <= 0) return 0;
+  const marker = `dispute:${rideId}`;
+  const inc: Record<string, number> = { disputedDuesPaise: -amt };
+  if (outcome === 'collected') inc.duesPaise = amt;
+  const wallet = await PilotWallet.findOneAndUpdate(
+    { pilotId: ride.pilotId, settledRides: { $ne: marker }, disputedDuesPaise: { $gte: amt } },
+    { $inc: inc, $push: { settledRides: { $each: [marker], $slice: -500 } } },
+    { returnDocument: 'after' },
+  );
+  if (!wallet) return 0; // already resolved (or never held)
+  await LedgerEntry.updateOne({ _id: entry._id }, { $set: { status: 'resolved' } });
+  await appendLedger({
+    type: 'dues_dispute_resolution',
+    party: 'platform',
+    amountPaise: amt,
+    pilotId: String(ride.pilotId),
+    riderId: String(ride.riderId),
+    rideId,
+    idempotencyKey: `dispute_resolution:${rideId}`,
+    duesAfterPaise: wallet.duesPaise,
+    status: 'resolved',
+    meta: { outcome, actor },
+    note: note ?? (outcome === 'collected' ? 'Disputed cash confirmed collected: commission added to dues' : 'Disputed cash waived by ops'),
+  });
+  return amt;
+}
+
 export async function checkIncentives(pilotId: string, cityId: string) {
   const rules = await IncentiveRule.find({ enabled: true }).lean();
   if (!rules.length) return;
@@ -238,6 +315,7 @@ export async function checkIncentives(pilotId: string, cityId: string) {
     pilotId,
     status: { $in: ['completed', 'paid'] },
     updatedAt: { $gte: from, $lte: to },
+    suspiciousTrip: { $ne: true }, // fake / zero-movement trips never count toward incentives
   })
     .select('riderId distanceM actualDistanceMeters fareTotalPaise updatedAt')
     .sort({ updatedAt: 1, _id: 1 }) // stable: which trip is "the extra one" must not depend on insert timing
@@ -311,19 +389,26 @@ export async function creditIncentive(
   code: string,
   title?: string,
 ) {
-  const wallet = await ensureWallet(pilotId);
-  wallet.balancePaise += amountPaise;
-  await wallet.save();
+  // ONE atomic `$inc`, conditioned on this idempotency key not being in the wallet's marker list: N parallel calls
+  // with the same key credit exactly once, and nothing is ever read-modified-saved (no lost updates).
+  const marker = `incentive:${idempotencyKey}`;
+  await ensureWallet(pilotId); // race-safe create; the credit below is then a plain conditional update (no upsert race)
+  const credited: { balancePaise?: number } | null = await PilotWallet.findOneAndUpdate(
+    { pilotId, settledRides: { $ne: marker } },
+    { $inc: { balancePaise: amountPaise }, $push: { settledRides: { $each: [marker], $slice: -500 } } },
+    { returnDocument: 'after' },
+  );
   await appendLedger({
     type: 'incentive',
     party: 'pilot',
     amountPaise,
     pilotId,
     idempotencyKey,
-    balanceAfterPaise: wallet.balancePaise,
+    ...(credited ? { balanceAfterPaise: credited.balancePaise } : {}),
     meta: { code, title },
     note: title ?? code,
   });
+  return !!credited;
 }
 
 /**
@@ -362,6 +447,11 @@ export async function getWallet(pilotId: string) {
   return {
     balancePaise: wallet.balancePaise,
     duesPaise: wallet.duesPaise,
+    /** Commission on cash rides reported "not collected", under ops review. Counts toward the dues cap. */
+    disputedDuesPaise: wallet.disputedDuesPaise ?? 0,
+    /** Online-ride net not yet verified as paid. Never withdrawable. */
+    pendingBalancePaise: wallet.pendingBalancePaise ?? 0,
+    maxCashDuesPaise: (await getQualityConfig()).maxCashDuesPaise,
     lifetimeGrossPaise: wallet.lifetimeGrossPaise,
     lifetimeNetPaise: wallet.lifetimeNetPaise,
     lifetimeCommissionPaise: wallet.lifetimeCommissionPaise,
@@ -465,16 +555,36 @@ export async function getLedgerPage(pilotId: string, page: number, limit: number
   };
 }
 
-export async function requestPayout(
-  pilotId: string,
-  amountPaise: number,
-  method: 'upi' | 'bank' | 'manual',
-  upiId?: string,
-) {
-  if (amountPaise <= 0) throw new AppError('VALIDATION_ERROR', 'Invalid amount', 400);
+/** Same strict UPI format as the KYC payout form (kyc/payout.ts). */
+const UPI_RE = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/;
+
+/**
+ * Payout request. The destination is NEVER taken from the request: money is paid to the pilot's saved KYC payout
+ * destination (UPI id or bank account), snapshotted onto the request (account numbers are never copied, only last 4).
+ *
+ * Dues rule (choice): cash dues + disputed dues are netted against the wallet. A payout may only take
+ * `balance - dues`; asking for more is rejected with DUES_OUTSTANDING. The admin "pay" step re-checks the same rule.
+ */
+export async function requestPayout(pilotId: string, amountPaise: number) {
+  if (!Number.isInteger(amountPaise) || amountPaise <= 0) throw new AppError('VALIDATION_ERROR', 'Invalid amount', 400);
+  const saved = await Pilot.findById(pilotId).select('payout').lean();
+  const dest = saved?.payout;
+  const destOk =
+    dest?.method === 'upi' ? !!dest.upiId && UPI_RE.test(dest.upiId) : dest?.method === 'bank' ? !!dest.accountEnc && !!dest.ifsc : false;
+  if (!destOk) {
+    throw new AppError('PAYOUT_DESTINATION_MISSING', 'Add your UPI ID or bank account before requesting a payout.', 400);
+  }
   const wallet = await ensureWallet(pilotId);
   if (amountPaise > wallet.balancePaise) {
     throw new AppError('INSUFFICIENT_BALANCE', 'Not enough wallet balance', 400);
+  }
+  const outstanding = (wallet.duesPaise ?? 0) + (wallet.disputedDuesPaise ?? 0);
+  if (outstanding > 0 && amountPaise > wallet.balancePaise - outstanding) {
+    throw new AppError('DUES_OUTSTANDING', `Clear your platform dues (₹${(outstanding / 100).toFixed(2)}) before withdrawing.`, 400, {
+      duesPaise: wallet.duesPaise ?? 0,
+      disputedDuesPaise: wallet.disputedDuesPaise ?? 0,
+      maxPayoutPaise: Math.max(0, wallet.balancePaise - outstanding),
+    });
   }
   const pending = await PayoutRequest.findOne({
     pilotId,
@@ -487,8 +597,10 @@ export async function requestPayout(
     payout = await PayoutRequest.create({
       pilotId,
       amountPaise,
-      method,
-      upiId,
+      method: dest!.method ?? 'upi',
+      ...(dest!.method === 'upi'
+        ? { upiId: dest!.upiId, holderName: dest!.holderName ?? undefined }
+        : { holderName: dest!.holderName ?? undefined, accountLast4: dest!.accountLast4 ?? undefined, ifsc: dest!.ifsc ?? undefined }),
       status: 'requested',
       isOpen: true,
     });
@@ -564,12 +676,21 @@ export async function processPayout(
     throw new AppError('INVALID_STATE', 'Cannot pay', 409);
   }
   await ensureWallet(String(payout.pilotId));
+  // The balance must also still cover the pilot's platform dues after this payout (dues grow after the request).
   const wallet = await PilotWallet.findOneAndUpdate(
-    { pilotId: payout.pilotId, balancePaise: { $gte: payout.amountPaise } },
+    {
+      pilotId: payout.pilotId,
+      $expr: {
+        $gte: [
+          '$balancePaise',
+          { $add: [payout.amountPaise, { $ifNull: ['$duesPaise', 0] }, { $ifNull: ['$disputedDuesPaise', 0] }] },
+        ],
+      },
+    },
     { $inc: { balancePaise: -payout.amountPaise } },
     { returnDocument: 'after' },
   );
-  if (!wallet) throw new AppError('INSUFFICIENT_BALANCE', 'Pilot balance too low', 400);
+  if (!wallet) throw new AppError('INSUFFICIENT_BALANCE', 'Pilot balance too low after platform dues', 400);
   const claimed = await PayoutRequest.findOneAndUpdate(
     { _id: payoutId, status: { $in: ['requested', 'approved'] } },
     { $set: { status: 'paid', adminNote, processedBy: actor, processedAt: new Date(), isOpen: false } },
@@ -595,23 +716,47 @@ export async function processPayout(
   return serializePayout(claimed);
 }
 
-export async function settleDues(actor: string, pilotId: string, amountPaise: number, note?: string) {
-  const wallet = await ensureWallet(pilotId);
-  const amt = Math.min(amountPaise, wallet.duesPaise);
-  if (amt <= 0) throw new AppError('VALIDATION_ERROR', 'Nothing to settle', 400);
-  wallet.duesPaise -= amt;
-  await wallet.save();
-  await appendLedger({
-    type: 'dues_settlement',
-    party: 'platform',
-    amountPaise: amt,
-    pilotId,
-    idempotencyKey: `dues:${pilotId}:${Date.now()}`,
-    duesAfterPaise: wallet.duesPaise,
-    note: note ?? `Settled by ${actor}`,
-    meta: { actor },
-  });
-  return getWallet(pilotId);
+/**
+ * Admin records that the pilot paid (part of) their cash dues. One atomic `$inc`:
+ *  - guarded on `duesPaise >= amt` so the balance can never go negative,
+ *  - guarded on the request marker so a retry with the same `idempotencyKey` applies once (replays return the wallet).
+ * Without a client key every call is its own request (random token), still atomic and never over-settles.
+ */
+export async function settleDues(actor: string, pilotId: string, amountPaise: number, note?: string, idempotencyKey?: string) {
+  await ensureWallet(pilotId);
+  const token = idempotencyKey?.trim() || randomUUID();
+  const ledgerKey = `dues:${pilotId}:${token}`;
+  const marker = `dues:${token}`;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const current = await PilotWallet.findOne({ pilotId }).select('duesPaise');
+    const amt = Math.min(amountPaise, current?.duesPaise ?? 0);
+    if (amt <= 0) {
+      // A replay of an already-applied request finds nothing left to settle: answer with the wallet, not an error.
+      if (idempotencyKey && (await PilotWallet.exists({ pilotId, settledRides: marker }))) return getWallet(pilotId);
+      throw new AppError('VALIDATION_ERROR', 'Nothing to settle', 400);
+    }
+    const updated = await PilotWallet.findOneAndUpdate(
+      { pilotId, duesPaise: { $gte: amt }, settledRides: { $ne: marker } },
+      { $inc: { duesPaise: -amt }, $push: { settledRides: { $each: [marker], $slice: -500 } } },
+      { returnDocument: 'after' },
+    );
+    if (updated) {
+      await appendLedger({
+        type: 'dues_settlement',
+        party: 'platform',
+        amountPaise: amt,
+        pilotId,
+        idempotencyKey: ledgerKey,
+        duesAfterPaise: updated.duesPaise,
+        note: note ?? `Settled by ${actor}`,
+        meta: { actor },
+      });
+      return getWallet(pilotId);
+    }
+    // No match: either this request was already applied (replay) or the dues changed under us (retry).
+    if (idempotencyKey && (await PilotWallet.exists({ pilotId, settledRides: marker }))) return getWallet(pilotId);
+  }
+  throw new AppError('CONFLICT', 'Dues changed while settling. Try again.', 409);
 }
 
 export async function getPilotReviews(pilotId: string, page: number, limit: number) {
@@ -695,7 +840,23 @@ export async function getQualityConfig() {
     maxCancelRate7d: (v.maxCancelRate7d as number) ?? 0.5,
     minTripsForCancelRate: (v.minTripsForCancelRate as number) ?? 5,
     autoSuspendEnabled: v.autoSuspendEnabled === true,
+    /** Cash dues (+ disputed dues) above this block going online / accepting rides. Default ₹300. */
+    maxCashDuesPaise: typeof v.maxCashDuesPaise === 'number' ? (v.maxCashDuesPaise as number) : 30000,
   };
+}
+
+/** Blocks a pilot whose unpaid platform dues (cash + disputed) exceed the configured cap. */
+export async function assertDuesWithinCap(pilotId: string) {
+  const [cfg, wallet] = await Promise.all([getQualityConfig(), PilotWallet.findOne({ pilotId }).select('duesPaise disputedDuesPaise').lean()]);
+  const owed = (wallet?.duesPaise ?? 0) + (wallet?.disputedDuesPaise ?? 0);
+  if (owed > cfg.maxCashDuesPaise) {
+    throw new AppError(
+      'DUES_LIMIT_EXCEEDED',
+      `Pay your platform dues of ₹${(owed / 100).toFixed(2)} to continue taking rides.`,
+      403,
+      { duesPaise: wallet?.duesPaise ?? 0, disputedDuesPaise: wallet?.disputedDuesPaise ?? 0, owedPaise: owed, maxCashDuesPaise: cfg.maxCashDuesPaise },
+    );
+  }
 }
 
 export async function assertPilotCanGoOnline(pilotId: string) {
@@ -717,6 +878,7 @@ export async function assertPilotCanGoOnline(pilotId: string) {
       );
     }
   }
+  await assertDuesWithinCap(pilotId);
   return true;
 }
 
@@ -805,7 +967,7 @@ export async function listPilots(status: string | undefined, page: number, limit
   };
 }
 
-export async function suspendPilot(actor: string, pilotId: string, reason: string) {
+export async function suspendPilot(actor: string, pilotId: string, reason: string, app?: { io?: unknown }) {
   await Pilot.updateOne(
     { _id: pilotId },
     {
@@ -825,6 +987,11 @@ export async function suspendPilot(actor: string, pilotId: string, reason: strin
   await revokeAllRefreshTokens(pilotId);
   const { forgetAccountStatus } = await import('../../plugins/auth.js');
   forgetAccountStatus(pilotId);
+  // Kick live sockets too, so a suspended pilot stops receiving offers / ride events immediately.
+  if (app?.io) {
+    const { disconnectUserSockets } = await import('../socket/index.js');
+    disconnectUserSockets(app.io as Parameters<typeof disconnectUserSockets>[0], 'pilot', pilotId);
+  }
   return { id: pilotId, status: 'suspended', reason, by: actor };
 }
 
@@ -845,6 +1012,9 @@ function serializePayout(p: { toObject: () => Record<string, unknown> }) {
     status: o.status as string,
     method: o.method as string | undefined,
     upiId: o.upiId as string | undefined,
+    holderName: o.holderName as string | undefined,
+    accountLast4: o.accountLast4 as string | undefined,
+    ifsc: o.ifsc as string | undefined,
     note: o.note as string | undefined,
     adminNote: o.adminNote as string | undefined,
     processedAt: o.processedAt,

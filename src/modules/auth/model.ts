@@ -164,6 +164,10 @@ const pilotSchema = new Schema(
     lastLocationAt: { type: Date },
     h3Cell: { type: String },
     locationMockFlagged: { type: Boolean, default: false },
+    /** Pings the phone itself marked as mocked / fake GPS (rejected). Fraud visibility. */
+    mockLocationCount: { type: Number, default: 0 },
+    /** Cash rides this pilot completed with "cash NOT collected" (commission held as disputed dues). Fraud visibility. */
+    cashNotCollectedCount: { type: Number, default: 0 },
     locationPermission: { type: String, enum: ['denied', 'whileInUse', 'always', 'unknown'], default: 'unknown' },
     notificationPermission: { type: String, enum: ['granted', 'denied', 'unknown'], default: 'unknown' },
     devices: [deviceSchema],
@@ -203,8 +207,11 @@ const refreshTokenSchema = new Schema(
     jti: { type: String, required: true, unique: true },
     userId: { type: Schema.Types.ObjectId, required: true, index: true },
     typ: { type: String, enum: ['access', 'pilot'], required: true },
+    /** One family per login; rotation keeps it. Presenting an already-revoked token revokes the whole family. */
+    familyId: { type: String, index: true },
     expiresAt: { type: Date, required: true },
     revokedAt: { type: Date },
+    revokedBy: { type: String, enum: ['rotation', 'logout', 'reuse', 'admin'] },
   },
   { timestamps: true },
 );

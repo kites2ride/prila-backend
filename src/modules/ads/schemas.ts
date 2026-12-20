@@ -21,24 +21,40 @@ const districtsSchema = z
   .max(100)
   .transform((a) => [...new Set(a.map((d) => d.toLowerCase()))]);
 
-const dateOrNull = z.union([z.coerce.date(), z.null()]);
+/** Blank / whitespace / null -> null (no bound). Anything else must parse as a real date. */
+const dateOrNull = z.preprocess(
+  (v) => (v === undefined || v === null || (typeof v === 'string' && v.trim() === '') ? null : v),
+  z.union([z.null(), z.coerce.date({ error: 'Enter a valid date' })]),
+);
 
-export const adBodySchema = z.object({
+const adFields = {
   title: z.string().trim().min(1).max(120),
   advertiserName: z.string().trim().min(1).max(120),
   slot: slotSchema,
   imageUrlEn: urlSchema,
   imageUrlTe: urlSchema.nullish().transform((v) => v ?? null),
-  ctaType: z.enum(AD_CTA_TYPES).default('NONE'),
+  ctaType: z.enum(AD_CTA_TYPES),
   ctaValue: z.string().trim().max(2048).nullish().transform((v) => v || null),
-  targetDistricts: districtsSchema.default([]),
-  priority: z.number().int().min(0).max(1000).default(1),
-  isActive: z.boolean().default(true),
-  startAt: dateOrNull.default(null),
-  endAt: dateOrNull.default(null),
+  targetDistricts: districtsSchema,
+  priority: z.number().int().min(0).max(1000),
+  isActive: z.boolean(),
+  startAt: dateOrNull,
+  endAt: dateOrNull,
+};
+
+export const adBodySchema = z.object({
+  ...adFields,
+  ctaType: adFields.ctaType.default('NONE'),
+  targetDistricts: adFields.targetDistricts.default([]),
+  priority: adFields.priority.default(1),
+  isActive: adFields.isActive.default(true),
+  startAt: adFields.startAt.default(null),
+  endAt: adFields.endAt.default(null),
 });
 
-export const adPatchSchema = adBodySchema
+/** Built from the default-less fields: an omitted field must stay omitted (unchanged), never reset to its create default. */
+export const adPatchSchema = z
+  .object(adFields)
   .partial()
   .strict()
   .refine((o) => Object.keys(o).length > 0, 'Nothing to update');

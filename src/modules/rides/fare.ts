@@ -230,7 +230,7 @@ export async function calculateFare(input: FareInput) {
   };
 }
 
-async function applyCoupon(input: {
+export async function applyCoupon(input: {
   code: string;
   riderId: string;
   farePaise: number;

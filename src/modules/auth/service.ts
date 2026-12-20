@@ -10,6 +10,8 @@ import type { FastifyInstance } from 'fastify';
 import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
 import { OtpChallenge, Pilot, RefreshToken, Rider } from './model.js';
+import { assertAdminNotLocked, clearAdminLoginFailures, recordAdminLoginFailure } from './adminLockout.js';
+import { assertTokenClaims } from '../../plugins/auth.js';
 import { sendOtpSms } from './sms.js';
 import { isCustomerProfileComplete } from './riderProfile.js';
 import { generateCode } from '../referrals/service.js';
@@ -141,10 +143,11 @@ export async function verifyOtp(
 
 async function issueUserTokens(
   app: FastifyInstance,
-  claims: { userId: string; typ: 'access' | 'pilot' },
+  claims: { userId: string; typ: 'access' | 'pilot'; familyId?: string },
 ) {
   const e = env();
   const jti = randomUUID();
+  const familyId = claims.familyId ?? randomUUID();
   const accessToken = await app.jwt.sign(
     { sub: claims.userId, typ: claims.typ },
     { expiresIn: e.JWT_ACCESS_TTL },
@@ -159,6 +162,7 @@ async function issueUserTokens(
     jti,
     userId: claims.userId,
     typ: claims.typ,
+    familyId,
     expiresAt: new Date(Date.now() + refreshMs),
   });
 
@@ -175,7 +179,8 @@ async function issueUserTokens(
 export async function refreshTokens(app: FastifyInstance, refreshToken: string) {
   let decoded: { sub: string; typ: string; jti?: string };
   try {
-    decoded = await app.jwt.verify<{ sub: string; typ: string; jti?: string }>(refreshToken);
+    decoded = await app.jwt.verify<{ sub: string; typ: string; jti?: string; iss?: string; aud?: string | string[] }>(refreshToken);
+    assertTokenClaims(decoded);
   } catch {
     throw new AppError('UNAUTHORIZED', 'Invalid refresh token', 401);
   }
@@ -185,6 +190,15 @@ export async function refreshTokens(app: FastifyInstance, refreshToken: string) 
   }
 
   const stored = await RefreshToken.findOne({ jti: decoded.jti });
+  if (stored?.revokedAt && stored.revokedBy === 'rotation' && Date.now() - stored.revokedAt.getTime() > REUSE_GRACE_MS) {
+    // An already-rotated token is being replayed: it was stolen (or the client is broken). Kill every live session
+    // of this user in this app so the thief's freshly rotated token dies too; the real user simply logs in again.
+    await RefreshToken.updateMany(
+      { userId: stored.userId, typ: stored.typ, revokedAt: { $exists: false } },
+      { $set: { revokedAt: new Date(), revokedBy: 'reuse' } },
+    );
+    throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
+  }
   if (!stored || stored.revokedAt || stored.expiresAt.getTime() < Date.now()) {
     throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
   }
@@ -198,16 +212,40 @@ export async function refreshTokens(app: FastifyInstance, refreshToken: string) 
   if (account.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
 
   // Atomic rotation: of two parallel refreshes with the same token only one wins.
-  const rotated = await RefreshToken.updateOne({ jti: decoded.jti, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date() } });
+  const rotated = await RefreshToken.updateOne({ jti: decoded.jti, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date(), revokedBy: 'rotation' } });
   if (rotated.modifiedCount !== 1) throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
 
   return issueUserTokens(app, {
     userId: decoded.sub,
     typ: decoded.typ as 'access' | 'pilot',
+    familyId: stored.familyId ?? undefined,
   });
 }
 
+/** A rotated token replayed within this window is treated as a client race, not theft. */
+const REUSE_GRACE_MS = 10_000;
+
+/** Logout: revokes the presented refresh token. Idempotent: unknown / invalid / already-revoked tokens still succeed. */
+export async function logout(app: FastifyInstance, refreshToken: string, accessUser?: { sub: string; typ: string }) {
+  try {
+    const decoded = await app.jwt.verify<{ sub: string; typ: string; jti?: string; iss?: string; aud?: string | string[] }>(refreshToken);
+    assertTokenClaims(decoded);
+    if (decoded.jti && (decoded.typ === 'access' || decoded.typ === 'pilot')) {
+      // When called with an access token, only that user's own refresh token may be revoked.
+      if (accessUser && accessUser.sub !== decoded.sub) return { loggedOut: true };
+      await RefreshToken.updateOne(
+        { jti: decoded.jti, revokedAt: { $exists: false } },
+        { $set: { revokedAt: new Date(), revokedBy: 'logout' } },
+      );
+    }
+  } catch {
+    /* invalid / expired token: nothing to revoke */
+  }
+  return { loggedOut: true };
+}
+
 export async function adminLogin(app: FastifyInstance, email: string, password: string) {
+  await assertAdminNotLocked(email);
   const logins = env().ADMIN_LOGINS;
   const expected = logins[email.toLowerCase()] ?? logins[email];
   // Always run one full hash check (a dummy for unknown emails) so timing does not reveal valid emails.
@@ -217,8 +255,10 @@ export async function adminLogin(app: FastifyInstance, email: string, password: 
     : // Plaintext values are accepted outside production only (env validation rejects them there).
       expected !== undefined && safeEqual(password, expected);
   if (!expected || !valid) {
+    await recordAdminLoginFailure(email);
     throw new AppError('UNAUTHORIZED', 'Invalid credentials', 401);
   }
+  await clearAdminLoginFailures(email);
 
   const accessToken = await app.jwt.sign(
     { sub: email.toLowerCase(), typ: 'admin' },
@@ -256,6 +296,6 @@ export function parseDurationMs(ttl: string): number {
 
 /** Revoke every refresh token of a rider / pilot (call when suspending or deleting the account). */
 export async function revokeAllRefreshTokens(userId: string): Promise<number> {
-  const res = await RefreshToken.updateMany({ userId, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date() } });
+  const res = await RefreshToken.updateMany({ userId, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date(), revokedBy: 'admin' } });
   return res.modifiedCount;
 }

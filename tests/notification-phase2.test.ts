@@ -236,7 +236,7 @@ describe('scheduled broadcasts', () => {
     const sentOne = await campaign({ status: 'sent' });
     expect((await cancel(String(sentOne._id))).statusCode).toBe(409);
     expect((await cancel('5f0000000000000000000009')).statusCode).toBe(404);
-    expect((await cancel('not-an-id')).statusCode).toBe(404);
+    expect((await cancel('not-an-id')).statusCode).toBe(400);
   });
 });
 

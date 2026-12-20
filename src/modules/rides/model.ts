@@ -132,11 +132,17 @@ const rideSchema = new Schema(
           resolvedAt: { type: Date },
           resolvedBy: { type: String },
           resolutionNote: { type: String },
+          /** Admin outcome for the disputed commission: collected -> pilot dues, waived -> cleared. */
+          outcome: { type: String, enum: ['collected', 'waived'] },
+          disputedPaise: { type: Number },
         },
         { _id: false },
       ),
       default: null,
     },
+    /** Trip-integrity check at completion found no real movement / far too short: rewards and subsidies are skipped. */
+    suspiciousTrip: { type: Boolean, default: false },
+    suspiciousReasons: { type: [String], default: undefined },
     /** Pilots who cancelled after accepting; the ride went back to searching each time. */
     pilotCancellations: {
       type: [
@@ -157,6 +163,8 @@ const rideSchema = new Schema(
     senderContactViews: { type: Number, default: 0 },
     startOtpHash: { type: String },
     startOtpHint: { type: String }, // never return full OTP after assign except to rider once
+    /** Wrong start-PIN guesses so far; the start endpoint locks at MAX_START_PIN_ATTEMPTS. Reset when the rider rotates the PIN. */
+    startOtpAttempts: { type: Number, default: 0 },
     /** Every pilot this ride was ever offered to (history; also the "do not offer again" list). */
     offeredPilotIds: [{ type: Schema.Types.ObjectId, ref: 'Pilot' }],
     /** Only the pilots in the offer that is open RIGHT NOW. accept / skip / the offers list check this, not the history. */

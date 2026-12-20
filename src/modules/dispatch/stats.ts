@@ -48,6 +48,8 @@ export class DispatchStats {
   private next = 0;
   private readonly timeouts = new RollingCounter();
   private readonly noPilot = new RollingCounter();
+  private readonly clockSkew = new RollingCounter();
+  private readonly mockRejected = new RollingCounter();
 
   /** A pilot accepted: `ms` is accept time minus the moment the search started. */
   recordMatch(ms: number) {
@@ -63,6 +65,21 @@ export class DispatchStats {
 
   recordNoPilot(now = Date.now()) {
     this.noPilot.record(now);
+  }
+
+  /** A GPS ping whose phone clock was off by more than the tolerance (stamped with server time instead). */
+  recordClockSkew(now = Date.now()) {
+    this.clockSkew.record(now);
+  }
+
+  /** A GPS ping rejected because the phone flagged it as a mock / fake location. */
+  recordMockRejected(now = Date.now()) {
+    this.mockRejected.record(now);
+  }
+
+  /** Spoof-protection counters (last hour). Kept out of summary() so that shape stays stable. */
+  spoofCounters(now = Date.now()) {
+    return { clockSkewLast1h: this.clockSkew.count(now), mockRejectedLast1h: this.mockRejected.count(now) };
   }
 
   summary(now = Date.now()): DispatchStatsSummary {
@@ -89,6 +106,8 @@ export class DispatchStats {
     this.next = 0;
     this.timeouts.clear();
     this.noPilot.clear();
+    this.clockSkew.clear();
+    this.mockRejected.clear();
   }
 }
 

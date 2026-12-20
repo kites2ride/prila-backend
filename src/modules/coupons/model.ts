@@ -38,6 +38,8 @@ const legacyCouponRedemptionSchema = new Schema(
 );
 
 legacyCouponRedemptionSchema.index({ couponCode: 1, riderId: 1 });
+/** A ride redeems a legacy coupon at most once (retries / races cannot double-insert). */
+legacyCouponRedemptionSchema.index({ riderId: 1, couponCode: 1, rideId: 1 }, { unique: true, sparse: true });
 
 export const CouponRule = model('CouponRule', couponRuleSchema);
 export const LegacyCouponRedemption = model(

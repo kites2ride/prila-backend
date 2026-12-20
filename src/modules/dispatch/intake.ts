@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { Pilot } from '../auth/model.js';
+import { recordFlag } from '../fraud/service.js';
+import { dispatchStats } from './stats.js';
 import { resolveCity } from '../app/service.js';
 import { serviceAreaFor } from '../zones/service.js';
 import { haversineM } from '../rides/geo.js';
@@ -21,6 +23,23 @@ export const pilotLocationSchema = z.object({
 });
 
 const CITY_RECHECK_M = 2000;
+/** A recordedAt this far ahead of the server clock is never plausible (not just clock drift): reject it. */
+const FAR_FUTURE_MS = 10 * 60_000;
+
+/**
+ * Evidence that a pilot's phone reported a mocked location: counter on the pilot + one fraud flag per pilot per hour
+ * (so a stuck spoofing app cannot flood the review queue). Never throws.
+ */
+export async function flagMockLocation(pilotId: string, details: Record<string, unknown> = {}) {
+  dispatchStats.recordMockRejected();
+  try {
+    await Pilot.updateOne({ _id: pilotId }, { $set: { locationMockFlagged: true }, $inc: { mockLocationCount: 1 } });
+  } catch {
+    /* evidence only */
+  }
+  const hour = new Date().toISOString().slice(0, 13);
+  await recordFlag({ type: 'MOCK_LOCATION', pilotId, details, dedupeKey: `mock_location:${pilotId}:${hour}` });
+}
 /**
  * GPS jitter deadband: a pilot who is idle / on a trip, moved less than this from their stored point and is slower than
  * STATIONARY_MAX_SPEED_MPS is standing still (stand, traffic light). Their entry is only kept alive; nothing else runs.
@@ -64,12 +83,20 @@ export async function ingestPilotLocation(
 
   const body = parsed.data;
   const cfg = await getDispatchConfig();
-  const recordedAt = body.recordedAt
+  // The phone's clock is not trusted: a timestamp further than the tolerance from server time is replaced by
+  // server time (counted as clock skew); one far in the future is rejected outright.
+  const nowMs = Date.now();
+  let recordedAt = body.recordedAt
     ? typeof body.recordedAt === 'number'
       ? body.recordedAt
       : Date.parse(body.recordedAt)
-    : Date.now();
+    : nowMs;
   if (Number.isNaN(recordedAt)) return { ok: false, reason: 'bad_timestamp' };
+  if (recordedAt > nowMs + FAR_FUTURE_MS) return { ok: false, reason: 'bad_timestamp' };
+  if (Math.abs(recordedAt - nowMs) > cfg.clockSkewToleranceSec * 1000) {
+    dispatchStats.recordClockSkew(nowMs);
+    recordedAt = nowMs;
+  }
 
   const existing = locationStore.get(pilotId);
   if (existing && recordedAt < existing.updatedAt) {
@@ -80,10 +107,11 @@ export async function ingestPilotLocation(
     return { ok: false, reason: 'accuracy_too_low' };
   }
 
-  if (body.isMocked) {
-    await Pilot.updateOne({ _id: pilotId }, { $set: { locationMockFlagged: true } });
+  // Mock-GPS defence: a ping the phone itself marks as mocked never moves the pilot. It is counted and flagged.
+  if (body.isMocked === true) {
+    await flagMockLocation(pilotId, { lat: body.lat, lng: body.lng, accuracyM: body.accuracyM });
     if (existing) locationStore.setStatus(pilotId, existing.status, { flaggedMocked: true });
-    return { ok: false, reason: 'mocked_location' };
+    return { ok: false, reason: 'mock_location' };
   }
 
   if (existing) {

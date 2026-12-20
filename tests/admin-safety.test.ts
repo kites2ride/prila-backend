@@ -1,3 +1,4 @@
+import { decryptRidePin } from '../src/modules/auth/ridePin.js';
 import { describe, expect, it } from 'vitest';
 import { AdminAuditLog, City, ServiceType, Zone } from '../src/modules/app/model.js';
 import { Types } from 'mongoose';
@@ -247,8 +248,9 @@ describe('ops: reset a rider ride PIN', () => {
     const res = await admin('POST', `/admin/riders/${rider._id}/reset-ride-pin`);
     expect(res.statusCode).toBe(200);
     const after = (await Rider.findById(rider._id).lean())!;
-    expect(after.ridePin).toMatch(/^\d{4}$/);
-    expect(after.ridePin).not.toBe('4821');
+    const pin = decryptRidePin(after.ridePin);
+    expect(pin).toMatch(/^\d{4}$/);
+    expect(pin).not.toBe('4821');
     expect(await AdminAuditLog.exists({ action: 'rider.ride_pin_reset' })).toBeTruthy();
     expect((await admin('POST', '/admin/riders/000000000000000000000000/reset-ride-pin')).statusCode).toBe(404);
     const token = app.jwt.sign({ sub: String(rider._id), typ: 'access' });

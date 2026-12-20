@@ -5,7 +5,9 @@ import * as rideService from '../rides/service.js';
 import { Ride } from '../rides/model.js';
 import { ACTIVE_PILOT_STATUSES, ACTIVE_RIDER_STATUSES } from '../rides/stateMachine.js';
 import { pendingOfferPayload } from '../dispatch/batchOffer.js';
-import { assertAccountActive, isRefreshToken } from '../../plugins/auth.js';
+import { assertAccountActive, assertAdminStillListed, assertTokenClaims, isRefreshToken } from '../../plugins/auth.js';
+
+import { ADMIN_ROOM } from './admin.js';
 
 export type PrilaSocketServer = Server;
 
@@ -16,14 +18,16 @@ export function attachSocket(app: FastifyInstance): Server {
     // Dead connections (phone in a tunnel / app killed) are noticed within ~20 s instead of the 45 s default.
     pingInterval: 10_000,
     pingTimeout: 10_000,
-    // A drop shorter than a minute resumes the same session: rooms are restored and missed events replayed.
-    connectionStateRecovery: { maxDisconnectionDuration: 60_000, skipMiddlewares: true },
+    // No connectionStateRecovery: it would let a reconnect skip the auth middleware, so a suspended pilot / removed admin
+    // could keep a session alive. Every (re)connect now re-runs the JWT + account-active (+ admin allow-list) checks;
+    // the apps already refetch state on connect (see the reconnect block below).
   });
 
   const authenticate = async (token: string | undefined) => {
     if (!token) throw new Error('missing token');
     const bare = token.startsWith('Bearer ') ? token.slice(7) : token;
-    const user = app.jwt.verify<{ sub: string; typ: string; jti?: string }>(bare);
+    const user = app.jwt.verify<{ sub: string; typ: string; jti?: string; iss?: string; aud?: string | string[] }>(bare);
+    assertTokenClaims(user);
     if (isRefreshToken(user)) throw new Error('refresh token not accepted');
     return user;
   };
@@ -92,17 +96,24 @@ export function attachSocket(app: FastifyInstance): Server {
       if (nspName === '/pilot') {
         void socket.join(`pilot:${user.sub}`);
         const onLocation = (payload: unknown) => {
-          void rideService.updatePilotLocation(app, user.sub, payload as {
-            lat: number;
-            lng: number;
-            accuracyM?: number;
-            headingDeg?: number;
-            speedMps?: number;
-            recordedAt?: string | number;
-            isMocked?: boolean;
-          }).then((res) => {
-            socket.emit('location:ack', { ok: res.ok, reason: res.reason, at: Date.now() });
-          });
+          void (async () => {
+            try {
+              const res = await rideService.updatePilotLocation(app, user.sub, payload as {
+                lat: number;
+                lng: number;
+                accuracyM?: number;
+                headingDeg?: number;
+                speedMps?: number;
+                recordedAt?: string | number;
+                isMocked?: boolean;
+              });
+              socket.emit('location:ack', { ok: res.ok, reason: res.reason, at: Date.now() });
+            } catch (err) {
+              // A throwing handler must never become an unhandled rejection (it would take the process down).
+              app.log.warn({ err, nsp: nspName, sub: user.sub }, 'pilot:location handler failed');
+              socket.emit('location:ack', { ok: false, reason: 'error', at: Date.now() });
+            }
+          })();
         };
         socket.on('pilot:location', onLocation);
         socket.on('location', onLocation); // legacy alias
@@ -118,9 +129,47 @@ export function attachSocket(app: FastifyInstance): Server {
     });
   }
 
+  // Admin panel: receives ops alerts (admin:sos_alert, admin:sos_location_update). Admin token only, listen-only.
+  const adminNsp = io.of('/admin');
+  adminNsp.use(async (socket, next) => {
+    try {
+      const token =
+        (socket.handshake.auth?.token as string | undefined) ??
+        (socket.handshake.headers.authorization as string | undefined);
+      const user = await authenticate(token);
+      if (user.typ !== 'admin') return next(new Error('forbidden'));
+      assertAdminStillListed(user.sub);
+      socket.data.user = user;
+      next();
+    } catch {
+      next(new Error('unauthorized'));
+    }
+  });
+  adminNsp.on('connection', (socket) => {
+    void socket.join(ADMIN_ROOM);
+  });
+
   // Fastify 5 forbids decorate after ready/listen; assign for Socket.io after server exists.
   Object.assign(app, { io });
   return io;
+}
+
+/** Force-disconnect every socket of one rider / pilot (e.g. on suspension). They cannot silently reconnect: the handshake re-checks status. */
+export function disconnectUserSockets(io: Server, role: 'rider' | 'pilot', id: string): void {
+  try {
+    io.of(role === 'rider' ? '/rider' : '/pilot').in(`${role}:${id}`).disconnectSockets(true);
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Remove a pilot's sockets from the ride room (after reassignment / cancel) so they stop receiving that ride's live events. */
+export function leaveRideRoom(io: Server, rideId: string, pilotId: string): void {
+  try {
+    io.of('/pilot').in(`pilot:${pilotId}`).socketsLeave(`ride:${rideId}`);
+  } catch {
+    /* best effort */
+  }
 }
 
 declare module 'fastify' {

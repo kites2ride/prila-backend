@@ -13,9 +13,18 @@ import { ensureDefaultCoupons } from './modules/coupons/service.js';
 
 async function main() {
   const e = loadEnv();
+  // Registered once the app logger exists (below). Until then fall back to stderr.
+  let log: { error: (obj: unknown, msg?: string) => void } = {
+    error: (obj, msg) => console.error(msg ?? 'unhandledRejection', obj),
+  };
+  process.on('unhandledRejection', (reason) => {
+    // Log loudly with context; the process keeps serving (a single bad socket event must not drop every ride).
+    log.error({ err: reason }, 'unhandledRejection');
+  });
   await connectDb();
   await seedServiceConfigs();
   const app = await buildApp();
+  log = app.log;
   await app.ready();
   await ensureReferralSettings();
   await ensureDefaultCoupons(app.log);

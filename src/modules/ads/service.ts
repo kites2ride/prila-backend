@@ -92,7 +92,7 @@ function checkCta(type: Parameters<typeof normaliseCta>[0], value: string | null
 
 function checkWindow(startAt: Date | null | undefined, endAt: Date | null | undefined) {
   if (startAt && endAt && endAt <= startAt) {
-    throw new AppError('VALIDATION_ERROR', 'endAt must be after startAt', 400);
+    throw new AppError('VALIDATION_ERROR', 'End date must be after start date', 400);
   }
 }
 

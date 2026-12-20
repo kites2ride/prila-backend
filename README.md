@@ -23,7 +23,10 @@ The pipeline's **Config check** stage validates it against the new image before 
 |----------|--------|
 | `NODE_ENV` | `production` (set by the Dockerfile) |
 | `MONGODB_URI` | non-empty |
-| `JWT_SECRET` | at least 16 chars |
+| `JWT_SECRET` | at least 32 random chars, not a placeholder (`change-me…`, `secret`, `changeme`, `dev-secret`) |
+| `SHARE_TOKEN_SECRET` | at least 32 random chars, different from `JWT_SECRET` (signs public share links) |
+| `QUOTE_TOKEN_SECRET` | at least 32 random chars, different from the other two (signs fare quotes) |
+| `R2_PRIVATE_BUCKET` | required when R2 is configured; private bucket for KYC / student IDs, different from `R2_BUCKET` |
 | `ADMIN_LOGINS` | JSON map `{"email":"scrypt$N$r$p$salt$key"}`; every value a hash from `npm run hash-password -- "<password>"`. Docker Compose: write each `$` as `$$`. Verify with `docker compose config \| grep ADMIN_LOGINS` |
 | `PAYOUT_ENC_KEY` | base64 of 32 random bytes (`openssl rand -base64 32`). Do not rotate without re-encrypting stored bank data |
 

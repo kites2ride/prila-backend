@@ -30,6 +30,34 @@ const phoneField = z
     return n;
   });
 
+/** Digits only, 3-15 (112, 100, 1091 ...). Empty -> '112'. */
+const emergencyField = z
+  .string()
+  .trim()
+  .transform((v) => v.replace(/[\s\-]/g, ''))
+  .transform((v, ctx) => {
+    if (v === '') return '112';
+    if (!/^\d{3,15}$/.test(v)) {
+      ctx.addIssue({ code: 'custom', message: 'Digits only, 3 to 15 digits' });
+      return z.NEVER;
+    }
+    return v;
+  });
+
+/** Optional ops alert number: '' clears it, otherwise the same Indian phone rules as the other numbers. */
+const optionalPhoneField = z
+  .string()
+  .trim()
+  .transform((v, ctx) => {
+    if (v === '') return '';
+    const n = normalizeIndianNumber(v);
+    if (!n) {
+      ctx.addIssue({ code: 'custom', message: 'Enter a valid Indian mobile or helpline number' });
+      return z.NEVER;
+    }
+    return n;
+  });
+
 const hoursField = z.string().trim().min(1, 'Required').max(80);
 
 export const supportConfigUpdateSchema = z
@@ -38,6 +66,8 @@ export const supportConfigUpdateSchema = z
     pilotSupportWhatsApp: phoneField,
     customerSupportPhone: phoneField,
     customerSupportWhatsApp: phoneField,
+    emergencyNumber: emergencyField,
+    sosNotifyPhone: optionalPhoneField,
     supportHoursEn: hoursField,
     supportHoursTe: hoursField,
   })

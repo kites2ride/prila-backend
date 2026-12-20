@@ -45,7 +45,7 @@ export async function ledgerRoutes(app: FastifyInstance) {
 
   app.post('/pilot/payouts', { preHandler: authenticatePilot }, async (req, reply) => {
     const body = payoutRequestSchema.parse(req.body);
-    const data = await ledger.requestPayout(req.user.sub, body.amountPaise, body.method, body.upiId);
+    const data = await ledger.requestPayout(req.user.sub, body.amountPaise); // method / upiId in the body are ignored on purpose
     return reply.send(ok(data));
   });
 
@@ -93,14 +93,14 @@ export async function ledgerRoutes(app: FastifyInstance) {
   app.post('/admin/pilots/:id/dues/settle', { preHandler: authenticateAdmin }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = duesSettleSchema.parse(req.body);
-    const data = await ledger.settleDues(req.user.sub, id, body.amountPaise, body.note);
+    const data = await ledger.settleDues(req.user.sub, id, body.amountPaise, body.note, body.idempotencyKey);
     return reply.send(ok(data));
   });
 
   app.post('/admin/pilots/:id/suspend', { preHandler: authenticateAdmin }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = suspendSchema.parse(req.body);
-    const data = await ledger.suspendPilot(req.user.sub, id, body.reason);
+    const data = await ledger.suspendPilot(req.user.sub, id, body.reason, app);
     return reply.send(ok(data));
   });
 

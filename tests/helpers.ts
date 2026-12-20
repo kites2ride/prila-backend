@@ -56,7 +56,9 @@ export async function seedMinimal() {
     { key: 'app_update' as const, value: defaultAppUpdate },
     { key: 'home_promo' as const, value: defaultHomePromo },
     { key: 'matching' as const, value: defaultMatching },
-    { key: 'dispatch' as const, value: defaultDispatch },
+    // Fake-trip checks (min duration / movement) are OFF for the legacy suites, whose rides complete instantly without
+    // moving; tests/trip-integrity.test.ts switches them on explicitly.
+    { key: 'dispatch' as const, value: { ...defaultDispatch, minTripDurationSec: 0, minTripMovementM: 0 } },
     { key: 'surge' as const, value: defaultSurge },
     { key: 'pilot_quality' as const, value: defaultPilotQuality },
     { key: 'support' as const, value: defaultSupport },

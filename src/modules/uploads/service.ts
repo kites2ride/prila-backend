@@ -3,6 +3,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { randomUUID } from 'node:crypto';
 import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
+import { MAX_UPLOAD_BYTES } from './schemas.js';
 
 function r2Configured(): boolean {
   const e = env();
@@ -19,6 +20,14 @@ function client(): S3Client {
       secretAccessKey: e.R2_SECRET_ACCESS_KEY,
     },
   });
+}
+
+/** KYC + student-ID objects live in the private bucket; everything else (admin banners, branding) in the public one. */
+const PRIVATE_PREFIXES = ['kyc/', 'student/'];
+
+export function bucketForKey(key: string): string {
+  const e = env();
+  return PRIVATE_PREFIXES.some((p) => key.startsWith(p)) ? e.R2_PRIVATE_BUCKET : e.R2_BUCKET;
 }
 
 const KYC_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
@@ -41,7 +50,7 @@ const ADMIN_FOLDERS = new Set(['uploads', 'branding', 'banners']);
  * the old behaviour.
  */
 export async function createPresignedUpload(
-  input: { folder: string; contentType: string; extension?: string },
+  input: { folder: string; contentType: string; extension?: string; sizeBytes?: number },
   user?: { sub: string; typ: string },
 ) {
   if (!SAFE_FOLDER.test(input.folder)) {
@@ -68,6 +77,12 @@ export async function createPresignedUpload(
       throw new AppError('VALIDATION_ERROR', 'Upload a photo (JPG / PNG / WEBP)', 400);
     }
   }
+  if (input.sizeBytes !== undefined && input.sizeBytes > MAX_UPLOAD_BYTES) {
+    throw new AppError('VALIDATION_ERROR', `File too large (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MB)`, 400);
+  }
+  if ((isKyc || isStudent) && env().UPLOAD_REQUIRE_SIZE && input.sizeBytes === undefined) {
+    throw new AppError('VALIDATION_ERROR', 'sizeBytes is required', 400);
+  }
   if (!r2Configured()) {
     throw new AppError('UPLOADS_DISABLED', 'R2 is not configured', 503);
   }
@@ -76,9 +91,11 @@ export async function createPresignedUpload(
   const folder = isKyc ? `kyc/${user!.sub}` : isStudent ? `student/${user!.sub}` : input.folder.replace(/\/$/, '');
   const key = `${folder}/${randomUUID()}.${ext}`;
   const command = new PutObjectCommand({
-    Bucket: e.R2_BUCKET,
+    Bucket: bucketForKey(key),
     Key: key,
     ContentType: input.contentType,
+    // Signed Content-Length: the upload only succeeds with a body of exactly this size.
+    ...(input.sizeBytes !== undefined ? { ContentLength: input.sizeBytes } : {}),
   });
   const uploadUrl = await getSignedUrl(client(), command, { expiresIn: 600 });
   const publicUrl =
@@ -89,6 +106,6 @@ export async function createPresignedUpload(
 /** Short-lived download link for a private object (KYC documents, pilot photo). */
 export async function signedGetUrl(key: string, expiresInSec = 300): Promise<string | null> {
   if (!r2Configured() || !key) return null;
-  const command = new GetObjectCommand({ Bucket: env().R2_BUCKET, Key: key });
+  const command = new GetObjectCommand({ Bucket: bucketForKey(key), Key: key });
   return getSignedUrl(client(), command, { expiresIn: expiresInSec });
 }

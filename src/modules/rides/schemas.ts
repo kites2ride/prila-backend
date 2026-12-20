@@ -52,6 +52,12 @@ export const pilotCancelSchema = z
 
 export const resolvePaymentIssueSchema = z.object({
   note: z.string().trim().min(3).max(300),
+  /**
+   * What happened to the disputed cash: 'collected' = ops confirmed it was paid -> the commission becomes real
+   * dues the pilot owes (default, so an older admin panel never silently forgives a liability);
+   * 'waived' = ops accepted the refusal -> the held commission is cleared.
+   */
+  outcome: z.enum(['collected', 'waived']).default('collected'),
 });
 
 export const cancelSchema = z.object({
@@ -106,7 +112,7 @@ export const boostSchema = z.object({
 
 export const rateSchema = z.object({
   rating: z.number().int().min(1).max(5),
-  tags: z.array(z.string()).default([]),
+  tags: z.array(z.string().max(40)).max(10).default([]),
 });
 
 export const locationSchema = z.object({
@@ -116,6 +122,13 @@ export const locationSchema = z.object({
   heading: z.number().optional(),
   headingDeg: z.number().min(0).max(360).optional(),
   speedMps: z.number().nonnegative().optional(),
+  /** Mock-GPS defence: the phone's own "this fix is mocked" flag. A mocked ping is rejected (reason mock_location) and flagged. */
+  isMocked: z.boolean().optional(),
+  /** GPS accuracy radius in metres (either name). */
+  accuracy: z.number().min(0).max(100_000).optional(),
+  accuracyM: z.number().min(0).max(100_000).optional(),
+  /** When the fix was taken: ISO-8601 (UTC) or epoch ms. Server clamps it to server time +/- the tolerance. */
+  recordedAt: z.union([z.string().datetime({ offset: true }), z.number().int().positive()]).optional(),
 });
 
 export const pilotOnlineSchema = locationSchema.extend({

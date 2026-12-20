@@ -97,6 +97,10 @@ export const DISPATCH_FIELDS: FieldSpec[] = [
   int('rankIdleCapMin', 'Ranking: idle cap', 'Idle time beyond this earns no extra credit.', 'Candidate ranking', 30, 1, 240, 'min'),
   num('rankNeutralRating', 'Ranking: rating for new pilots', 'Rating assumed for a pilot with too few ratings, so a new pilot is neither favoured nor punished.', 'Candidate ranking', 4, 1, 5, 0.1),
   int('rankMinRatings', 'Ranking: minimum ratings', 'A pilot needs at least this many ratings before their own average is used.', 'Candidate ranking', 5, 0, 100, 'ratings'),
+  int('arrivalLocationMaxAgeSec', 'Arrival: max location age', 'Marking "Arrived" uses the pilot\'s last server-tracked GPS fix (never coordinates from the request). A fix older than this is rejected with PILOT_LOCATION_STALE.', 'Trip integrity', 60, 10, 600, 's', { risk: 'pilots' }),
+  int('minTripDurationSec', 'Fake-trip check: minimum duration', 'A trip completed faster than this is flagged suspicious: it still completes for the rider, but referral rewards, incentives and coupon subsidies are skipped. 0 turns the duration check off.', 'Trip integrity', 60, 0, 3600, 's', { risk: 'pilots' }),
+  int('minTripMovementM', 'Fake-trip check: minimum movement', 'A trip where the pilot moved less than this between pickup and the last tracked position is flagged suspicious (same consequences). 0 turns the movement check off.', 'Trip integrity', 100, 0, 5000, 'm', { risk: 'pilots' }),
+  int('clockSkewToleranceSec', 'Phone clock tolerance', 'A GPS ping whose phone timestamp differs from server time by more than this is stamped with server time instead (and counted as clock skew).', 'Spoof protection', 30, 5, 300, 's'),
   num('maxSpeedMps', 'Max plausible speed', 'Jumps faster than this are rejected as GPS spoofing. 55 m/s is about 200 km/h.', 'Spoof protection', 55, 5, 120, 1, 'm/s'),
 ];
 
@@ -117,6 +121,7 @@ export const PILOT_QUALITY_FIELDS: FieldSpec[] = [
   num('minRatingToGoOnline', 'Minimum rating to go online', 'Pilots rated below this cannot go online.', 'Go-online gate', 3, 1, 5, 0.1, '★', { risk: 'pilots' }),
   num('maxCancelRate7d', 'Maximum 7-day cancel rate', 'Fraction of trips cancelled by the pilot (0.5 = 50%).', 'Go-online gate', 0.5, 0, 1, 0.05, undefined, { risk: 'pilots' }),
   int('minTripsForCancelRate', 'Minimum trips before cancel rate counts', 'Avoids penalising new pilots on a few trips.', 'Go-online gate', 5, 1, 100, 'trips'),
+  int('maxCashDuesPaise', 'Max unpaid cash dues', 'A pilot owing the platform more than this (cash commission + disputed cash) cannot go online or accept rides, and payouts are offset by dues. 30000 = ₹300.', 'Dues', 30000, 0, 1000000, 'paise', { risk: 'money' }),
   bool('autoSuspendEnabled', 'Auto-suspend', 'Automatically suspend pilots who breach the limits. OFF = suspension is a manual admin action.', 'Enforcement', false, { risk: 'pilots' }),
 ];
 

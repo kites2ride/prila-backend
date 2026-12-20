@@ -13,14 +13,14 @@ async function adminToken() {
 describe('GET /health and /admin/dispatch/metrics', () => {
   beforeEach(() => dispatchStats.reset());
 
-  it('health reports socket and tracking gauges', async () => {
+  it('health is public and exposes no socket / tracking gauges', async () => {
     locationStore.upsert({
       pilotId: 'p1', lat: 17.9, lng: 79.5, cell: 'c', updatedAt: Date.now(), idleSince: Date.now(),
       status: 'idle', serviceTypes: ['bike'], online: true,
     });
     const res = await app.inject({ method: 'GET', url: '/api/v1/health' });
     const data = res.json().data;
-    expect(data).toMatchObject({ pilotSockets: 0, riderSockets: 0, trackedPilots: 1 });
+    expect(Object.keys(data).sort()).toEqual(['db', 'status', 'uptimeSec']);
   });
 
   it('metrics include in-memory match stats and 24 h bounded DB counts', async () => {

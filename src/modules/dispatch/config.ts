@@ -31,6 +31,14 @@ export type DispatchConfig = {
   /** Rating assumed for a pilot with fewer than rankMinRatings ratings. */
   rankNeutralRating: number;
   rankMinRatings: number;
+  /** Pilot's server-tracked location must be fresher than this for the "Arrived" geofence check. */
+  arrivalLocationMaxAgeSec: number;
+  /** Trip-integrity: completed faster than this => suspicious (0 = off). */
+  minTripDurationSec: number;
+  /** Trip-integrity: pilot moved less than this between pickup and end => suspicious (0 = off). */
+  minTripMovementM: number;
+  /** Phone-supplied GPS timestamps further than this from server time are replaced by server time. */
+  clockSkewToleranceSec: number;
 };
 
 export type SurgeConfig = {
@@ -66,6 +74,10 @@ const dispatchDefaults: DispatchConfig = {
   rankIdleCapMin: 30,
   rankNeutralRating: 4.0,
   rankMinRatings: 5,
+  arrivalLocationMaxAgeSec: 60,
+  minTripDurationSec: 60,
+  minTripMovementM: 100,
+  clockSkewToleranceSec: 30,
 };
 
 const surgeDefaults: SurgeConfig = {

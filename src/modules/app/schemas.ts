@@ -304,6 +304,10 @@ export const dispatchValueSchema = z
     rankIdleCapMin: z.number().int().min(1).max(240).default(30),
     rankNeutralRating: z.number().min(1).max(5).default(4),
     rankMinRatings: z.number().int().min(0).max(100).default(5),
+    arrivalLocationMaxAgeSec: z.number().int().min(10).max(600).default(60),
+    minTripDurationSec: z.number().int().min(0).max(3600).default(60),
+    minTripMovementM: z.number().int().min(0).max(5000).default(100),
+    clockSkewToleranceSec: z.number().int().min(5).max(300).default(30),
   })
   .refine((v) => v.offerTimeoutSec < v.maxSearchSec, {
     path: ['maxSearchSec'],
@@ -357,6 +361,7 @@ export const pilotQualityValueSchema = z.object({
   maxCancelRate7d: z.number().min(0).max(1).default(0.5),
   minTripsForCancelRate: z.number().int().min(1).max(100).default(5),
   autoSuspendEnabled: z.boolean().default(false),
+  maxCashDuesPaise: z.number().int().min(0).max(1000000).default(30000),
 });
 
 const phoneOrEmpty = z

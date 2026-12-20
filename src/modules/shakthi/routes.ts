@@ -40,7 +40,7 @@ export async function shakthiRoutes(app: FastifyInstance) {
   app.post('/admin/pilots/:id/shakthi-suspend', { preHandler: authenticateAdmin }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = suspendSchema.parse(req.body ?? {});
-    return reply.send(ok(await shakthi.suspendPilotFromAlert(req.user.sub, id, body.reason)));
+    return reply.send(ok(await shakthi.suspendPilotFromAlert(req.user.sub, id, body.reason, app)));
   });
 
   app.post('/admin/riders/:id/shakthi/clear-flag', { preHandler: authenticateAdmin }, async (req, reply) => {

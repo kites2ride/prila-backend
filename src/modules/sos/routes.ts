@@ -2,88 +2,98 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ok } from '../../lib/envelope.js';
 import { AppError } from '../../lib/errors.js';
-import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
-import { sendPush } from '../push/service.js';
-import { notifyEvent } from '../push/notificationService.js';
-import { SosAlert } from './model.js';
-import { Ride } from '../rides/model.js';
+import { authenticateAdmin, authenticateAppUser } from '../../plugins/auth.js';
+import type { SosStatus } from './model.js';
+import * as svc from './service.js';
 
-const createSchema = z.object({
-  rideId: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid ride id').optional(),
+const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid id');
+
+/** Legacy `POST /sos` body (rider app builds before the live pipeline). */
+const legacySchema = z.object({
+  rideId: objectId.optional(),
   lat: z.number().optional(),
   lng: z.number().optional(),
   note: z.string().max(500).optional(),
+  emergencyContact: z.unknown().optional(),
+});
+
+const lat = z.number().min(-90).max(90);
+const lng = z.number().min(-180).max(180);
+const accuracyMeters = z.number().min(0).max(100_000).optional();
+
+// emergencyContact is validated leniently in the service: a bad contact is dropped, never a reason to fail an SOS.
+const triggerSchema = z.object({ rideId: objectId.optional(), lat, lng, accuracyMeters, emergencyContact: z.unknown().optional() });
+const pingSchema = z.object({ lat, lng, accuracyMeters });
+
+/** Accepts the current statuses and the legacy lowercase ones the older admin page still sends. */
+const statusFilter = z
+  .string()
+  .transform((v) => v.trim().toLowerCase())
+  .pipe(z.enum(['open', 'acknowledged', 'ack', 'resolved', 'closed']))
+  .transform((v): SosStatus => (v === 'open' ? 'OPEN' : v === 'acknowledged' || v === 'ack' ? 'ACKNOWLEDGED' : 'RESOLVED'));
+
+const reviewSchema = z.object({
+  status: z.enum(['ACKNOWLEDGED', 'RESOLVED']),
+  note: z.string().trim().max(1000).optional(),
 });
 
 export async function sosRoutes(app: FastifyInstance) {
-  app.post('/sos', { preHandler: authenticateRider }, async (req, reply) => {
-    const body = createSchema.parse(req.body ?? {});
-    // An SOS may only point at the rider's own ride (it also pings the ops team).
-    if (body.rideId && !(await Ride.exists({ _id: body.rideId, riderId: req.user.sub }))) {
-      throw new AppError('NOT_FOUND', 'Ride not found', 404);
+  // Legacy rider SOS (kept working for older app builds). Creates the same alert record as /sos/trigger.
+  app.post('/sos', { preHandler: authenticateAppUser }, async (req, reply) => {
+    // Pilots use POST /sos/trigger; say so clearly instead of a generic token error.
+    if (req.user.typ !== 'access') {
+      throw new AppError('SOS_TRIGGER_REQUIRED', 'Pilots must use POST /sos/trigger', 403);
     }
-    const doc = await SosAlert.create({
-      riderId: req.user.sub,
-      rideId: body.rideId,
-      lat: body.lat,
-      lng: body.lng,
-      note: body.note,
-    } as never);
-    void sendPush({
-      topic: 'ops_sos',
-      title: 'SOS alert',
-      body: `Rider SOS${body.rideId ? ` ride ${body.rideId}` : ''}`,
-      data: { sosId: String(doc._id), rideId: body.rideId ?? '' },
-    });
-    void notifyEvent('SOS_CONFIRMED', req.user.sub, { rideId: body.rideId });
-    return reply.send(ok({ id: String(doc._id), status: doc.status }));
+    const body = legacySchema.parse(req.body ?? {});
+    const doc = await svc.legacyRiderSos(app, req.user.sub, body);
+    return reply.send(ok({ id: String(doc._id), status: svc.normalizeStatus(doc.status) }));
+  });
+
+  // Live SOS: rider or pilot. Rate-limited per route; a double tap reuses the open alert.
+  app.post('/sos/trigger', {
+    preHandler: authenticateAppUser,
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const body = triggerSchema.parse(req.body ?? {});
+      const { created, alert } = await svc.triggerSos(app, req.user as { sub: string; typ: 'access' | 'pilot' }, body);
+      return reply.code(created ? 201 : 200).send(ok(alert));
+    },
+  });
+
+  app.patch('/sos/:id/location', {
+    preHandler: authenticateAppUser,
+    // One ping per 15 s is expected; leave headroom for retries.
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const body = pingSchema.parse(req.body ?? {});
+      return reply.send(ok(await svc.recordPing(app, id, req.user.sub, body)));
+    },
   });
 
   app.get('/admin/sos', { preHandler: authenticateAdmin }, async (req, reply) => {
     const q = z
       .object({
         page: z.coerce.number().int().positive().default(1),
-        limit: z.coerce.number().int().positive().max(50).default(20),
-        status: z.enum(['open', 'ack', 'closed']).optional(),
+        limit: z.coerce.number().int().positive().max(50).default(50),
+        status: statusFilter.optional(),
       })
       .parse(req.query);
-    const filter: Record<string, unknown> = {};
-    if (q.status) filter.status = q.status;
-    const [items, total] = await Promise.all([
-      SosAlert.find(filter as never)
-        .sort({ createdAt: -1 })
-        .skip((q.page - 1) * q.limit)
-        .limit(q.limit)
-        .lean(),
-      SosAlert.countDocuments(filter as never),
-    ]);
-    return reply.send(
-      ok({
-        items: items.map((s) => ({
-          id: String(s._id),
-          riderId: String(s.riderId),
-          rideId: s.rideId ? String(s.rideId) : null,
-          lat: s.lat,
-          lng: s.lng,
-          note: s.note,
-          status: s.status,
-          createdAt: s.createdAt,
-        })),
-        page: q.page,
-        limit: q.limit,
-        total,
-      }),
-    );
+    return reply.send(ok(await svc.listSos(q)));
   });
 
+  app.get('/admin/sos/:id', { preHandler: authenticateAdmin }, async (req, reply) =>
+    reply.send(ok(await svc.getSos((req.params as { id: string }).id))),
+  );
+
+  app.patch('/admin/sos/:id', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const body = reviewSchema.parse(req.body ?? {});
+    return reply.send(ok(await svc.reviewSos(app, req.user.sub, (req.params as { id: string }).id, body)));
+  });
+
+  // Legacy acknowledge endpoint used by the older admin page.
   app.post('/admin/sos/:id/ack', { preHandler: authenticateAdmin }, async (req, reply) => {
-    const id = (req.params as { id: string }).id;
-    const doc = await SosAlert.findByIdAndUpdate(
-      id,
-      { $set: { status: 'ack', ackBy: req.user.sub, ackAt: new Date() } },
-      { new: true },
-    );
-    if (!doc) throw new AppError('NOT_FOUND', 'SOS not found', 404);
-    return reply.send(ok({ id: String(doc._id), status: doc.status }));
+    const alert = await svc.reviewSos(app, req.user.sub, (req.params as { id: string }).id, { status: 'ACKNOWLEDGED' });
+    return reply.send(ok({ id: alert.id, status: alert.status }));
   });
 }

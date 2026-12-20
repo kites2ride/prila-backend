@@ -17,10 +17,19 @@ const ledgerEntrySchema = new Schema(
         'adjustment',
         'cancellation_fee',
         'coupon_subsidy',
+        /** Commission owed on a cash ride whose cash the pilot reported NOT collected (status 'disputed'). */
+        'disputed_dues',
+        /** Admin outcome of a disputed cash ride: 'collected' moves it to dues, 'waived' clears it. */
+        'dues_dispute_resolution',
       ],
       required: true,
       index: true,
     },
+    /**
+     * posted (default) = money really moved. pending = non-cash net held until payment is verified (never withdrawable).
+     * disputed = cash commission liability under review.
+     */
+    status: { type: String, enum: ['posted', 'pending', 'disputed', 'resolved'], default: 'posted' },
     party: { type: String, enum: ['pilot', 'platform', 'rider'], required: true, index: true },
     pilotId: { type: Schema.Types.ObjectId, ref: 'Pilot', index: true },
     riderId: { type: Schema.Types.ObjectId, ref: 'Rider', index: true },
@@ -47,6 +56,10 @@ const pilotWalletSchema = new Schema(
     balancePaise: { type: Number, default: 0 },
     /** Commission owed to platform on cash rides (paise). */
     duesPaise: { type: Number, default: 0 },
+    /** Commission on cash rides reported "cash not collected": under admin review, counts toward the dues cap. */
+    disputedDuesPaise: { type: Number, default: 0 },
+    /** Net of online (non-cash) rides whose payment is not verified server-side. NEVER withdrawable. */
+    pendingBalancePaise: { type: Number, default: 0 },
     lifetimeGrossPaise: { type: Number, default: 0 },
     lifetimeNetPaise: { type: Number, default: 0 },
     lifetimeCommissionPaise: { type: Number, default: 0 },
@@ -83,6 +96,10 @@ const payoutRequestSchema = new Schema(
     },
     method: { type: String, enum: ['upi', 'bank', 'manual'], default: 'upi' },
     upiId: { type: String },
+    /** Saved KYC destination snapshot at request time (never the full account number). */
+    holderName: { type: String },
+    accountLast4: { type: String },
+    ifsc: { type: String },
     note: { type: String },
     adminNote: { type: String },
     processedAt: { type: Date },

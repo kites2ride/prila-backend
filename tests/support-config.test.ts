@@ -21,9 +21,13 @@ describe('support config', () => {
     expect(res.headers['cache-control']).toBe('public, max-age=300');
     const d = res.json().data;
     expect(Object.keys(d).sort()).toEqual([
-      'customerSupportPhone', 'customerSupportWhatsApp', 'pilotSupportPhone', 'pilotSupportWhatsApp', 'supportHoursEn', 'supportHoursTe',
+      'customerSupportPhone', 'customerSupportWhatsApp', 'emergencyNumber', 'pilotSupportPhone', 'pilotSupportWhatsApp', 'supportHoursEn', 'supportHoursTe', 'supportPhone', 'supportWhatsapp',
     ]);
     expect(d.supportHoursEn).toBe('8:00 AM – 10:00 PM');
+    expect(d.emergencyNumber).toBe('112');
+    expect(d.supportPhone).toBe('');
+    expect(d.supportWhatsapp).toBe('');
+    expect(d.sosNotifyPhone).toBeUndefined(); // ops number is never public
     expect(await SupportConfig.countDocuments({ _id: 'default' })).toBe(1);
   });
 
@@ -73,6 +77,56 @@ describe('support config', () => {
       const res = await app.inject({ method: 'PUT', url: ADM, headers: h, payload });
       expect(res.statusCode, JSON.stringify(payload)).toBe(400);
       expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    }
+  });
+
+  it('public GET exposes flat supportPhone / supportWhatsapp (digits only) / emergencyNumber without a JWT', async () => {
+    const h = { authorization: `Bearer ${await adminToken()}` };
+    const put = await app.inject({
+      method: 'PUT', url: ADM, headers: h,
+      payload: { customerSupportPhone: '9876543211', customerSupportWhatsApp: '+91 98765 43212', emergencyNumber: '100', sosNotifyPhone: '9876543299' },
+    });
+    expect(put.statusCode).toBe(200);
+    expect(put.json().data.emergencyNumber).toBe('100');
+    expect(put.json().data.sosNotifyPhone).toBe('+919876543299');
+    const pub = (await app.inject({ method: 'GET', url: PUB })).json().data;
+    expect(pub.supportPhone).toBe('+919876543211');
+    expect(pub.supportWhatsapp).toBe('919876543212');
+    expect(pub.emergencyNumber).toBe('100');
+    expect(pub.customerSupportPhone).toBe('+919876543211'); // existing keys unchanged
+    expect(JSON.stringify(pub)).not.toContain('9876543299');
+  });
+
+  it('emergencyNumber: empty -> 112, digits only 3-15; legacy docs without the field read as 112', async () => {
+    const h = { authorization: `Bearer ${await adminToken()}` };
+    const empty = await app.inject({ method: 'PUT', url: ADM, headers: h, payload: { emergencyNumber: '  ' } });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json().data.emergencyNumber).toBe('112');
+    const spaced = await app.inject({ method: 'PUT', url: ADM, headers: h, payload: { emergencyNumber: '1 0 8' } });
+    expect(spaced.json().data.emergencyNumber).toBe('108');
+    for (const emergencyNumber of ['12', '+112', 'abc', '1234567890123456', '11 2x']) {
+      const res = await app.inject({ method: 'PUT', url: ADM, headers: h, payload: { emergencyNumber } });
+      expect(res.statusCode, emergencyNumber).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    }
+    await SupportConfig.collection.updateOne({ _id: 'default' } as never, { $unset: { emergencyNumber: '', sosNotifyPhone: '' } });
+    const pub = (await app.inject({ method: 'GET', url: PUB })).json().data;
+    expect(pub.emergencyNumber).toBe('112');
+    const adm = (await app.inject({ method: 'GET', url: ADM, headers: h })).json().data;
+    expect(adm.emergencyNumber).toBe('112');
+    expect(adm.sosNotifyPhone).toBe('');
+  });
+
+  it('sosNotifyPhone: optional (empty clears it), otherwise a valid Indian number', async () => {
+    const h = { authorization: `Bearer ${await adminToken()}` };
+    const set = await app.inject({ method: 'PUT', url: ADM, headers: h, payload: { sosNotifyPhone: '98765 43210' } });
+    expect(set.json().data.sosNotifyPhone).toBe('+919876543210');
+    const clear = await app.inject({ method: 'PUT', url: ADM, headers: h, payload: { sosNotifyPhone: '' } });
+    expect(clear.statusCode).toBe(200);
+    expect(clear.json().data.sosNotifyPhone).toBe('');
+    for (const sosNotifyPhone of ['12345', '+449876543210', 'abcdefghij']) {
+      const res = await app.inject({ method: 'PUT', url: ADM, headers: h, payload: { sosNotifyPhone } });
+      expect(res.statusCode, sosNotifyPhone).toBe(400);
     }
   });
 });

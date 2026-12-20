@@ -1,6 +1,16 @@
 import { Schema, model } from 'mongoose';
 
-export const FRAUD_FLAG_TYPES = ['SELF_RIDE_BLOCKED', 'REPEAT_PAIR_CAP', 'SHARED_DEVICE'] as const;
+export const FRAUD_FLAG_TYPES = [
+  'SELF_RIDE_BLOCKED',
+  'REPEAT_PAIR_CAP',
+  'SHARED_DEVICE',
+  /** Pilot reported cash NOT collected on a cash ride (commission held as disputed dues). */
+  'CASH_NOT_COLLECTED',
+  /** Trip completed with no real movement / implausibly short (rewards skipped). */
+  'SUSPICIOUS_TRIP',
+  /** Pilot app sent a location flagged as mock / fake GPS. */
+  'MOCK_LOCATION',
+] as const;
 export type FraudFlagType = (typeof FRAUD_FLAG_TYPES)[number];
 
 export const FRAUD_FLAG_STATUSES = ['open', 'dismissed', 'actioned'] as const;

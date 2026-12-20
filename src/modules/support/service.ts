@@ -4,6 +4,7 @@ import { SupportConfig } from './model.js';
 import { normalizeIndianNumber } from './schemas.js';
 
 const ID = 'default';
+const DEFAULT_EMERGENCY = '112';
 
 type SupportDoc = {
   _id: string;
@@ -11,6 +12,8 @@ type SupportDoc = {
   pilotSupportWhatsApp: string;
   customerSupportPhone: string;
   customerSupportWhatsApp: string;
+  emergencyNumber?: string;
+  sosNotifyPhone?: string;
   supportHoursEn: string;
   supportHoursTe: string;
   updatedByAdminId: string | null;
@@ -24,6 +27,8 @@ function serialize(d: SupportDoc) {
     pilotSupportWhatsApp: d.pilotSupportWhatsApp,
     customerSupportPhone: d.customerSupportPhone,
     customerSupportWhatsApp: d.customerSupportWhatsApp,
+    emergencyNumber: d.emergencyNumber || DEFAULT_EMERGENCY,
+    sosNotifyPhone: d.sosNotifyPhone ?? '',
     supportHoursEn: d.supportHoursEn,
     supportHoursTe: d.supportHoursTe,
     updatedByAdminId: d.updatedByAdminId ?? null,
@@ -63,6 +68,10 @@ export async function getPublicSupportConfig() {
     customerSupportWhatsApp: d.customerSupportWhatsApp,
     supportHoursEn: d.supportHoursEn,
     supportHoursTe: d.supportHoursTe,
+    // Flat keys for the customer app's pre-login Help sheet / SOS screen (sosNotifyPhone stays private to Admin).
+    supportPhone: d.customerSupportPhone,
+    supportWhatsapp: d.customerSupportWhatsApp.replace(/\D/g, ''),
+    emergencyNumber: d.emergencyNumber || DEFAULT_EMERGENCY,
   };
 }
 

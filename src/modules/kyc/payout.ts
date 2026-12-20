@@ -35,7 +35,8 @@ export const payoutSchema = z.discriminatedUnion('method', [
       .string()
       .trim()
       .toLowerCase()
-      .regex(/^[a-z0-9._-]{2,64}@[a-z]{2,32}$/, 'Enter a valid UPI ID, e.g. name@upi'),
+      // Strict format (case-folded above): handle 2-256 of [a-z0-9.-_], '@', then a 2-64 letter PSP handle.
+      .regex(/^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/, 'Enter a valid UPI ID, e.g. name@upi'),
   }),
 ]);
 

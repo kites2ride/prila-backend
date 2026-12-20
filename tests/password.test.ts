@@ -51,8 +51,13 @@ describe('admin login with hashed passwords', () => {
 describe('production env', () => {
   const base = {
     MONGODB_URI: 'mongodb://127.0.0.1/x',
-    JWT_SECRET: 'test-jwt-secret-key-32chars!!',
+    JWT_SECRET: 'prod-jwt-secret-0123456789-abcdefghijklmnop',
+    SHARE_TOKEN_SECRET: 'prod-share-secret-0123456789-abcdefghijklm',
+    QUOTE_TOKEN_SECRET: 'prod-quote-secret-0123456789-abcdefghijklm',
     NODE_ENV: 'production',
+    R2_ACCOUNT_ID: '',
+    R2_BUCKET: '',
+    R2_PRIVATE_BUCKET: '',
     PAYOUT_ENC_KEY: Buffer.alloc(32, 1).toString('base64'),
   };
   it('refuses plaintext admin passwords', () => {

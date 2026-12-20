@@ -171,11 +171,11 @@ export async function unpausePilot(actor: string, pilotId: string) {
   return { id: pilotId, safetyPaused: false };
 }
 
-export async function suspendPilotFromAlert(actor: string, pilotId: string, reason: string) {
+export async function suspendPilotFromAlert(actor: string, pilotId: string, reason: string, app?: { io?: unknown }) {
   assertId(pilotId, 'Pilot');
   const { suspendPilot } = await import('../ledger/service.js');
   if (!(await Pilot.exists({ _id: pilotId }))) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
-  const data = await suspendPilot(actor, pilotId, reason);
+  const data = await suspendPilot(actor, pilotId, reason, app);
   await resolveAlerts({ type: 'SHAKTHI_PILOT_MISMATCH', pilotId }, actor, 'pilot_suspended');
   await audit(actor, 'shakthi.pilot_suspend', { pilotId, reason });
   return data;

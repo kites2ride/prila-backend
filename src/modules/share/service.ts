@@ -4,7 +4,7 @@ import { AppError } from '../../lib/errors.js';
 import { Ride } from '../rides/model.js';
 
 function sign(payload: string): string {
-  return createHmac('sha256', env().JWT_SECRET).update(payload).digest('base64url');
+  return createHmac('sha256', env().SHARE_TOKEN_SECRET).update(payload).digest('base64url');
 }
 
 export async function createShareToken(riderId: string, rideId: string) {

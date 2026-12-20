@@ -1,4 +1,5 @@
 import { config as loadDotenv } from 'dotenv';
+import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { isHashed } from '../lib/password.js';
 
@@ -21,6 +22,20 @@ const adminLoginsSchema = z
     }
   });
 
+const WEAK_SECRETS = new Set(['change-me-to-a-long-random-string', 'secret', 'changeme', 'dev-secret']);
+
+/** Why a production secret is unacceptable, or null when fine. Never echoes the value. */
+function weakSecretReason(v: string): string | null {
+  if (v.length < 32) return 'must be at least 32 characters';
+  const l = v.trim().toLowerCase();
+  if (WEAK_SECRETS.has(l) || l.startsWith('change-me') || l.startsWith('changeme')) return 'is a known placeholder value';
+  return null;
+}
+
+function deriveDevSecret(base: string, label: string): string {
+  return createHmac('sha256', base).update(label).digest('hex');
+}
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
@@ -28,11 +43,24 @@ const envSchema = z.object({
   /** A pilot may mark "arrived" only within this many metres of the pickup point. */
   PICKUP_ARRIVAL_GEOFENCE_METERS: z.coerce.number().int().min(10).max(5000).default(150),
   LOG_LEVEL: z.string().default('info'),
+  /** UPI / online ride payment. OFF until a signed payment-gateway webhook can mark rides paid server-side. */
+  UPI_PAYMENTS_ENABLED: z.string().optional().transform((v) => v === 'true' || v === '1'),
   MONGODB_URI: z.string().min(1),
   JWT_SECRET: z.string().min(16),
+  /** Signs public ride-share links. Own secret so a share-link leak/forgery can never touch JWTs. Required (>=32, distinct) in production. */
+  SHARE_TOKEN_SECRET: z.string().optional().default(''),
+  /** Signs fare quotes. Same rules as SHARE_TOKEN_SECRET. */
+  QUOTE_TOKEN_SECRET: z.string().optional().default(''),
+  /** Optional dedicated key for ride-start PIN hashes (HMAC). Unset: derived from JWT_SECRET with domain separation. */
+  RIDE_PIN_HMAC_KEY: z.string().optional().default(''),
   JWT_ACCESS_TTL: z.string().default('15m'),
   JWT_REFRESH_TTL: z.string().default('30d'),
   JWT_ADMIN_TTL: z.string().default('8h'),
+  /** true = reject tokens without iss/aud claims (issued before the hardening). Flip once old refresh tokens have expired. */
+  JWT_REQUIRE_CLAIMS: z
+    .string()
+    .optional()
+    .transform((v) => v === 'true' || v === '1'),
   ADMIN_LOGINS: adminLoginsSchema,
   CORS_ORIGINS: z
     .string()
@@ -93,6 +121,13 @@ const envSchema = z.object({
   R2_ACCESS_KEY_ID: z.string().optional().default(''),
   R2_SECRET_ACCESS_KEY: z.string().optional().default(''),
   R2_BUCKET: z.string().optional().default(''),
+  /** PRIVATE bucket (no public access / no custom domain) for KYC + student-ID uploads. Required in production when R2 is used and must differ from R2_BUCKET. */
+  R2_PRIVATE_BUCKET: z.string().optional().default(''),
+  /** When true, `sizeBytes` is mandatory on KYC / student presigned uploads (flip once the mobile apps send it). */
+  UPLOAD_REQUIRE_SIZE: z
+    .string()
+    .optional()
+    .transform((v) => v === 'true' || v === '1'),
   R2_PUBLIC_BASE_URL: z.string().optional().default(''),
   /** Local upload fallback (used when R2 is not configured): directory + public origin for returned URLs. */
   UPLOADS_DIR: z.string().optional().default('uploads'),
@@ -115,6 +150,29 @@ const envSchema = z.object({
   CUSTOMER_APP_DOWNLOAD_URL: z.string().url().default('https://prila.example.com/app'),
 }).superRefine((e, ctx) => {
   if (e.NODE_ENV !== 'production') return;
+  const weak = weakSecretReason(e.JWT_SECRET);
+  if (weak) ctx.addIssue({ code: 'custom', path: ['JWT_SECRET'], message: `JWT_SECRET ${weak} in production` });
+  for (const name of ['SHARE_TOKEN_SECRET', 'QUOTE_TOKEN_SECRET'] as const) {
+    const v = e[name];
+    if (v.length < 32) {
+      ctx.addIssue({ code: 'custom', path: [name], message: `${name} must be set to at least 32 characters in production` });
+    } else if (weakSecretReason(v)) {
+      ctx.addIssue({ code: 'custom', path: [name], message: `${name} ${weakSecretReason(v)} in production` });
+    } else if (v === e.JWT_SECRET) {
+      ctx.addIssue({ code: 'custom', path: [name], message: `${name} must differ from JWT_SECRET` });
+    }
+  }
+  if (e.SHARE_TOKEN_SECRET && e.SHARE_TOKEN_SECRET === e.QUOTE_TOKEN_SECRET) {
+    ctx.addIssue({ code: 'custom', path: ['QUOTE_TOKEN_SECRET'], message: 'QUOTE_TOKEN_SECRET must differ from SHARE_TOKEN_SECRET' });
+  }
+  const r2Used = Boolean(e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET);
+  if (r2Used) {
+    if (!e.R2_PRIVATE_BUCKET) {
+      ctx.addIssue({ code: 'custom', path: ['R2_PRIVATE_BUCKET'], message: 'R2_PRIVATE_BUCKET is required in production when R2 is configured (KYC / student IDs must not live in the public bucket)' });
+    } else if (e.R2_PRIVATE_BUCKET === e.R2_BUCKET) {
+      ctx.addIssue({ code: 'custom', path: ['R2_PRIVATE_BUCKET'], message: 'R2_PRIVATE_BUCKET must differ from R2_BUCKET' });
+    }
+  }
   // No fallback secret: production must not boot without a real 32-byte bank-encryption key.
   if (Buffer.from(e.PAYOUT_ENC_KEY, 'base64').length !== 32) {
     ctx.addIssue({ code: 'custom', path: ['PAYOUT_ENC_KEY'], message: 'PAYOUT_ENC_KEY must be base64 of 32 bytes in production' });
@@ -127,7 +185,13 @@ const envSchema = z.object({
       message: 'In production every ADMIN_LOGINS value must be a hash from `npm run hash-password`',
     });
   }
-});
+}).transform((e) => ({
+  ...e,
+  // Outside production: deterministic, domain-separated dev fallbacks (never the raw JWT secret).
+  SHARE_TOKEN_SECRET: e.SHARE_TOKEN_SECRET || deriveDevSecret(e.JWT_SECRET, 'prila:share-token:v1'),
+  QUOTE_TOKEN_SECRET: e.QUOTE_TOKEN_SECRET || deriveDevSecret(e.JWT_SECRET, 'prila:quote-token:v1'),
+  R2_PRIVATE_BUCKET: e.R2_PRIVATE_BUCKET || e.R2_BUCKET,
+}));
 
 export type Env = z.infer<typeof envSchema>;
 

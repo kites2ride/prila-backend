@@ -47,6 +47,7 @@ export async function rideRoutes(app: FastifyInstance) {
 
   app.post('/rides/estimate', { preHandler: authenticateRider }, async (req, reply) => {
     const body = estimateSchema.parse(req.body);
+    rideService.assertPaymentMethodAvailable(body.paymentMethod);
     const data = await rideService.estimate(req.user.sub, body);
     return reply.send(ok(data));
   });
@@ -103,10 +104,12 @@ export async function rideRoutes(app: FastifyInstance) {
   // Pilot
   app.post('/pilot/online', { preHandler: authenticatePilot }, async (req, reply) => {
     const body = pilotOnlineSchema.parse(req.body);
-    const data = await rideService.setPilotOnline(req.user.sub, body.online, {
-      lat: body.lat,
-      lng: body.lng,
-    });
+    const data = await rideService.setPilotOnline(
+      req.user.sub,
+      body.online,
+      { lat: body.lat, lng: body.lng },
+      { isMocked: body.isMocked, accuracyM: body.accuracyM ?? body.accuracy, recordedAt: body.recordedAt },
+    );
     return reply.send(ok(data));
   });
 
@@ -114,6 +117,7 @@ export async function rideRoutes(app: FastifyInstance) {
     const body = locationSchema.parse(req.body);
     const data = await rideService.updatePilotLocation(app, req.user.sub, {
       ...body,
+      accuracyM: body.accuracyM ?? body.accuracy,
       headingDeg: body.headingDeg ?? (body.heading != null ? ((body.heading % 360) + 360) % 360 : undefined),
     });
     return reply.send(ok(data));
@@ -132,13 +136,14 @@ export async function rideRoutes(app: FastifyInstance) {
       },
       1,
       1,
+      'pilot',
     );
     return reply.send(ok({ ride: list.items[0] ?? null }));
   });
 
   app.get('/pilot/rides', { preHandler: authenticatePilot }, async (req, reply) => {
     const q = pageSchema.parse(req.query);
-    const data = await rideService.listRides({ pilotId: req.user.sub }, q.page, q.limit);
+    const data = await rideService.listRides({ pilotId: req.user.sub }, q.page, q.limit, 'pilot');
     return reply.send(ok(data));
   });
 
@@ -223,7 +228,7 @@ export async function rideRoutes(app: FastifyInstance) {
     const q = pageSchema.parse(req.query);
     const status = (req.query as { status?: string }).status;
     const filter = status ? { status } : {};
-    const data = await rideService.listRides(filter, q.page, q.limit);
+    const data = await rideService.listRides(filter, q.page, q.limit, 'admin');
     return reply.send(ok(data));
   });
 
@@ -237,7 +242,7 @@ export async function rideRoutes(app: FastifyInstance) {
   app.post('/admin/rides/:id/payment-issue/resolve', { preHandler: authenticateAdmin }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = resolvePaymentIssueSchema.parse(req.body);
-    return reply.send(ok(await rideService.resolvePaymentIssue(req.user.sub, id, body.note)));
+    return reply.send(ok(await rideService.resolvePaymentIssue(req.user.sub, id, body.note, body.outcome)));
   });
 
   app.get('/admin/rides/:id', { preHandler: authenticateAdmin }, async (req, reply) => {
