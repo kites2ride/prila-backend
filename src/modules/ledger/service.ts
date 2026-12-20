@@ -845,11 +845,34 @@ export async function getQualityConfig() {
   };
 }
 
+/** The single dues-cap rule: owed (cash + disputed) strictly above the cap is blocked. Shared by go-online/accept/dispatch. */
+export function isOverDuesCap(owedPaise: number, maxCashDuesPaise: number): boolean {
+  return owedPaise > maxCashDuesPaise;
+}
+
+/**
+ * Batched (one Wallet query, no N+1) lookup used by dispatch candidate selection: returns the subset of `pilotIds`
+ * whose unpaid dues are over the cap. Pilots with no wallet owe nothing. Ids that are not valid ObjectIds are ignored.
+ */
+export async function findPilotsOverDuesCap(pilotIds: string[]): Promise<Set<string>> {
+  const valid = pilotIds.filter((id) => Types.ObjectId.isValid(id) && String(id).length === 24);
+  if (!valid.length) return new Set();
+  const [wallets, cfg] = await Promise.all([
+    PilotWallet.find({ pilotId: { $in: valid } }).select('pilotId duesPaise disputedDuesPaise').lean(),
+    getQualityConfig(),
+  ]);
+  const over = new Set<string>();
+  for (const w of wallets) {
+    if (isOverDuesCap((w.duesPaise ?? 0) + (w.disputedDuesPaise ?? 0), cfg.maxCashDuesPaise)) over.add(String(w.pilotId));
+  }
+  return over;
+}
+
 /** Blocks a pilot whose unpaid platform dues (cash + disputed) exceed the configured cap. */
 export async function assertDuesWithinCap(pilotId: string) {
   const [cfg, wallet] = await Promise.all([getQualityConfig(), PilotWallet.findOne({ pilotId }).select('duesPaise disputedDuesPaise').lean()]);
   const owed = (wallet?.duesPaise ?? 0) + (wallet?.disputedDuesPaise ?? 0);
-  if (owed > cfg.maxCashDuesPaise) {
+  if (isOverDuesCap(owed, cfg.maxCashDuesPaise)) {
     throw new AppError(
       'DUES_LIMIT_EXCEEDED',
       `Pay your platform dues of ₹${(owed / 100).toFixed(2)} to continue taking rides.`,

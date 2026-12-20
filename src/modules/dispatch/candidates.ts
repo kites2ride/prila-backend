@@ -1,3 +1,4 @@
+import { createLogger } from '../../lib/logger.js';
 import { haversineM } from '../rides/geo.js';
 import { getDispatchConfig, type DispatchConfig } from './config.js';
 import { cellsAtRing, toCell } from './h3.js';
@@ -59,56 +60,81 @@ export async function findCandidates(input: {
   const ttlMs = cfg.locationTtlSec * 1000;
   const origin = toCell(input.pickupLat, input.pickupLng, cfg.h3Resolution);
   const exclude = new Set(input.excludePilotIds);
-  const found: Candidate[] = [];
-  const cellsSearched: string[] = [];
+  const scan = (skip: ReadonlySet<string>) => {
+    const found: Candidate[] = [];
+    const cellsSearched: string[] = [];
 
-  for (let k = 0; k <= cfg.maxRingK; k++) {
-    const ring = cellsAtRing(origin, k);
-    cellsSearched.push(...ring);
-    const pilots = locationStore.listByCells(ring);
+    for (let k = 0; k <= cfg.maxRingK; k++) {
+      const ring = cellsAtRing(origin, k);
+      cellsSearched.push(...ring);
+      const pilots = locationStore.listByCells(ring);
 
-    for (const p of pilots) {
-      if (exclude.has(p.pilotId)) continue;
-      if (p.status !== 'idle') continue; // never offer to offered / on_ride
-      if (!p.online) continue;
-      if (p.flaggedMocked) continue;
-      if (now - p.updatedAt > ttlMs) continue;
-      if (p.kycStatus && p.kycStatus !== 'approved') continue;
-      if (
-        !shakthiPilotAllowed(p, {
-          shakthiRequested: input.shakthiRequested === true,
-          riderIsFemale: input.riderIsFemale === true,
-          serviceType: input.serviceType,
-          now,
-        })
-      ) {
-        continue;
+      for (const p of pilots) {
+        if (exclude.has(p.pilotId) || skip.has(p.pilotId)) continue;
+        if (p.status !== 'idle') continue; // never offer to offered / on_ride
+        if (!p.online) continue;
+        if (p.flaggedMocked) continue;
+        if (now - p.updatedAt > ttlMs) continue;
+        if (p.kycStatus && p.kycStatus !== 'approved') continue;
+        if (
+          !shakthiPilotAllowed(p, {
+            shakthiRequested: input.shakthiRequested === true,
+            riderIsFemale: input.riderIsFemale === true,
+            serviceType: input.serviceType,
+            now,
+          })
+        ) {
+          continue;
+        }
+        if (!vehicleMatches(p.vehicleType, input.serviceType)) continue;
+
+        const distanceM = haversineM(
+          { lat: input.pickupLat, lng: input.pickupLng },
+          { lat: p.lat, lng: p.lng },
+        );
+        if (distanceM > cfg.maxPickupDistanceM) continue;
+
+        found.push({
+          pilotId: p.pilotId,
+          lat: p.lat,
+          lng: p.lng,
+          cell: p.cell,
+          distanceM,
+          vehicleType: p.vehicleType,
+          score: rankScore({ distanceM, ratingAvg: p.ratingAvg, ratingCount: p.ratingCount, idleSince: p.idleSince }, cfg, now),
+        });
       }
-      if (!vehicleMatches(p.vehicleType, input.serviceType)) continue;
 
-      const distanceM = haversineM(
-        { lat: input.pickupLat, lng: input.pickupLng },
-        { lat: p.lat, lng: p.lng },
-      );
-      if (distanceM > cfg.maxPickupDistanceM) continue;
-
-      found.push({
-        pilotId: p.pilotId,
-        lat: p.lat,
-        lng: p.lng,
-        cell: p.cell,
-        distanceM,
-        vehicleType: p.vehicleType,
-        score: rankScore({ distanceM, ratingAvg: p.ratingAvg, ratingCount: p.ratingCount, idleSince: p.idleSince }, cfg, now),
-      });
+      // The whole ring above is scanned before stopping, so pilots in the same ring are compared fairly.
+      if (found.length >= cfg.minCandidates) break;
     }
 
-    // The whole ring above is scanned before stopping, so pilots in the same ring are compared fairly.
-    if (found.length >= cfg.minCandidates) break;
+    found.sort((a, b) => (a.score ?? 0) - (b.score ?? 0) || a.distanceM - b.distanceM);
+    const limited = found.slice(0, Math.max(cfg.batchSize, cfg.minCandidates));
+    return { limited, cellsSearched };
+  };
+
+  // Over-limit pilots (unpaid dues above the cap) must not burn ride offers. The location store has no wallet data,
+  // so do a BATCHED wallet lookup for the pilots the scan would pick (no N+1), re-scanning a few times if some are
+  // dropped so replacements are checked too. The scan itself stays synchronous so claiming is still atomic. Fails open.
+  const skip = new Set<string>();
+  const checked = new Set<string>();
+  for (let pass = 0; pass < 3; pass++) {
+    const ids = scan(skip).limited.map((c) => c.pilotId).filter((id) => !checked.has(id));
+    if (!ids.length) break;
+    ids.forEach((id) => checked.add(id));
+    try {
+      const { findPilotsOverDuesCap } = await import('../ledger/service.js');
+      const over = await findPilotsOverDuesCap(ids);
+      if (!over.size) break;
+      over.forEach((id) => skip.add(id));
+    } catch (err) {
+      createLogger().error({ err: (err as Error).message }, 'dispatch dues-cap lookup failed; not excluding pilots');
+      break;
+    }
   }
 
-  found.sort((a, b) => (a.score ?? 0) - (b.score ?? 0) || a.distanceM - b.distanceM);
-  const limited = found.slice(0, Math.max(cfg.batchSize, cfg.minCandidates));
+  const { limited, cellsSearched } = scan(skip);
   // NO await from the pilot scan above to here: that is what makes the claim atomic.
   let chosen = limited.slice(0, cfg.batchSize);
   if (input.claim) {
