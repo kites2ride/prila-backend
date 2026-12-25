@@ -150,12 +150,20 @@ const envSchema = z.object({
   DEMO_OTP_CODE: z.string().optional().default(''),
   /** Minimum seconds between OTP requests for the same phone (matches the app's resend timer). 0 disables (tests only). */
   OTP_RESEND_COOLDOWN_SEC: z.coerce.number().int().min(0).max(600).default(30),
-  /** Max OTP requests per client IP per hour (SMS-pumping guard). */
-  OTP_IP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1000000).default(30),
-  /** Rolling 24h cap on OTP codes sent per phone (both apps). Never reset by a resend. */
-  OTP_MAX_SENDS_PER_DAY: z.coerce.number().int().min(1).max(1000000).default(10),
-  /** Rolling 24h cap on wrong OTP guesses per phone; then verify/request return 429 OTP_LOCKED. Reset by a successful login. */
-  OTP_MAX_FAILED_PER_DAY: z.coerce.number().int().min(1).max(1000000).default(15),
+  /**
+   * Max OTP requests per client IP per hour (SMS-pumping guard). Launch default is generous: Indian mobile carriers put
+   * many users behind one shared (CGNAT) IP, so a low value would block real people.
+   */
+  OTP_IP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1000000).default(300),
+  /** Max OTP codes per phone per app per hour (resend window). */
+  OTP_MAX_REQUESTS_PER_HOUR: z.coerce.number().int().min(1).max(1000).default(10),
+  /** Rolling 24h cap on OTP codes sent per phone (both apps). Never reset by a resend. 0 = off. */
+  OTP_MAX_SENDS_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(30),
+  /**
+   * Rolling 24h cap on wrong OTP guesses per phone; then verify/request return 429 OTP_LOCKED. Reset by a successful
+   * login. 0 = off (launch default: the per-code 5-guess limit + hourly cap still bound guessing).
+   */
+  OTP_MAX_FAILED_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(0),
   /** Max byte size of a presigned upload (signed into the URL as Content-Length). */
   UPLOAD_MAX_BYTES: z.coerce.number().int().min(1024).max(100 * 1024 * 1024).default(5 * 1024 * 1024),
   R2_ACCOUNT_ID: z.string().optional().default(''),

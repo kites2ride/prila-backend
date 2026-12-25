@@ -136,8 +136,15 @@ describe('requestOtp wiring', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('caps OTPs per phone per hour', async () => {
+  it('caps OTPs per phone per hour (default 10)', async () => {
     useEnv(MSG91);
+    for (let i = 0; i < 10; i++) await requestOtp(app, { phone: '9111111141', app: 'customer' });
+    await expect(requestOtp(app, { phone: '9111111141', app: 'customer' })).rejects.toMatchObject({ code: 'OTP_REQUEST_LIMIT', statusCode: 429 });
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+  });
+
+  it('caps OTPs per phone per hour (OTP_MAX_REQUESTS_PER_HOUR)', async () => {
+    useEnv({ ...MSG91, OTP_MAX_REQUESTS_PER_HOUR: '5' });
     for (let i = 0; i < 5; i++) await requestOtp(app, { phone: '9111111140', app: 'customer' });
     await expect(requestOtp(app, { phone: '9111111140', app: 'customer' })).rejects.toMatchObject({ code: 'OTP_REQUEST_LIMIT', statusCode: 429 });
     expect(fetchMock).toHaveBeenCalledTimes(5);

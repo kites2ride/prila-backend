@@ -129,6 +129,34 @@ describe('OTP rolling 24h caps', () => {
   });
 });
 
+describe('OTP launch defaults (no 24h lockout)', () => {
+  it('with default env, 20 wrong codes across resends never lock the phone; the right code logs in', async () => {
+    useEnv();
+    const phone = '9333333390';
+    for (let round = 0; round < 4; round++) {
+      const { debugCode } = await requestOtp(app, { phone, app: 'customer' });
+      for (let i = 0; i < 5; i++) {
+        await expect(verifyOtp(app, { phone, app: 'customer', code: wrong(debugCode!) })).rejects.toMatchObject({ code: 'OTP_INVALID' });
+      }
+    }
+    const { debugCode } = await requestOtp(app, { phone, app: 'customer' });
+    await expect(verifyOtp(app, { phone, app: 'customer', code: debugCode! })).resolves.toMatchObject({ accessToken: expect.any(String) });
+  });
+
+  it('demo (Play-review) numbers are exempt from the wrong-code cap even when it is on', async () => {
+    useEnv({ OTP_MAX_FAILED_PER_DAY: '2', DEMO_OTP_PHONES: '9333333391', DEMO_OTP_CODE: '4321' });
+    const phone = '9333333391';
+    for (let round = 0; round < 2; round++) {
+      await requestOtp(app, { phone, app: 'customer' });
+      for (let i = 0; i < 3; i++) {
+        await expect(verifyOtp(app, { phone, app: 'customer', code: '1111' })).rejects.toMatchObject({ code: 'OTP_INVALID' });
+      }
+    }
+    await requestOtp(app, { phone, app: 'customer' });
+    await expect(verifyOtp(app, { phone, app: 'customer', code: '4321' })).resolves.toMatchObject({ accessToken: expect.any(String) });
+  });
+});
+
 describe('OTP per-IP map eviction', () => {
   it('evicts the oldest IPs at the cap instead of clearing everyone', async () => {
     useEnv({ OTP_IP_MAX_PER_HOUR: '1' });

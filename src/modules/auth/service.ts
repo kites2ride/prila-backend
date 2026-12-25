@@ -26,7 +26,6 @@ async function ensureReferralCode(kind: 'CUSTOMER' | 'PILOT', userId: string) {
 }
 
 const OTP_MAX_ATTEMPTS = 5;
-const OTP_MAX_REQUESTS_PER_HOUR = 5;
 const OTP_WINDOW_MS = 60 * 60_000;
 const OTP_TTL_MS = 5 * 60_000;
 
@@ -127,6 +126,7 @@ async function refundDailySend(phone: string): Promise<void> {
 
 /** 429 OTP_LOCKED while the phone has spent its 24h wrong-guess budget (read only). */
 async function assertNotFailLocked(phone: string, now: number): Promise<void> {
+  if (env().OTP_MAX_FAILED_PER_DAY <= 0) return;
   const lim = await OtpPhoneLimit.findOne({ phone }).select('failWindowStart failCount').lean();
   const start = lim?.failWindowStart?.getTime();
   if (start !== undefined && now - start < DAY_MS && (lim?.failCount ?? 0) >= env().OTP_MAX_FAILED_PER_DAY) {
@@ -160,10 +160,11 @@ export async function requestOtp(
   const cooldownMs = e.OTP_RESEND_COOLDOWN_SEC * 1000;
 
   assertIpAllowed(ctx.ip, now);
-  await assertNotFailLocked(phone, now);
+  // Allowlisted demo (Play-review) numbers are exempt from both 24h caps so reviewers can never be locked out.
+  if (!demoPhone) await assertNotFailLocked(phone, now);
 
-  // Rolling 24h per-phone send cap (not reset by anything but time). Allowlisted demo numbers send no SMS: exempt.
-  if (!demoPhone) {
+  // Rolling 24h per-phone send cap (not reset by anything but time). 0 = off. Demo numbers send no SMS: exempt.
+  if (!demoPhone && e.OTP_MAX_SENDS_PER_DAY > 0) {
     const retryAfterSec = await claimDailyBudget(phone, 'send', e.OTP_MAX_SENDS_PER_DAY, now);
     if (retryAfterSec !== null) {
       throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429, { retryAfterSec });
@@ -172,7 +173,7 @@ export async function requestOtp(
   try {
     return await issueOtpChallenge(app, { phone, app: input.app, code, demoPhone, now, expiresAt, cooldownMs });
   } catch (err) {
-    if (!demoPhone) await refundDailySend(phone);
+    if (!demoPhone && e.OTP_MAX_SENDS_PER_DAY > 0) await refundDailySend(phone);
     throw err;
   }
 }
@@ -189,7 +190,7 @@ async function issueOtpChallenge(
   const existing = await OtpChallenge.findOne({ phone, app: input.app });
   let challengeId: unknown;
   if (existing?.windowStartedAt && now - existing.windowStartedAt.getTime() < OTP_WINDOW_MS) {
-    const filter: Record<string, unknown> = { _id: existing._id, requestCount: { $lt: OTP_MAX_REQUESTS_PER_HOUR } };
+    const filter: Record<string, unknown> = { _id: existing._id, requestCount: { $lt: e.OTP_MAX_REQUESTS_PER_HOUR } };
     if (cooldownMs > 0) {
       filter.$or = [{ lastSentAt: { $exists: false } }, { lastSentAt: null }, { lastSentAt: { $lte: new Date(now - cooldownMs) } }];
     }
@@ -200,7 +201,7 @@ async function issueOtpChallenge(
     );
     if (!updated) {
       const latest = await OtpChallenge.findById(existing._id);
-      if (latest && latest.requestCount >= OTP_MAX_REQUESTS_PER_HOUR) {
+      if (latest && latest.requestCount >= e.OTP_MAX_REQUESTS_PER_HOUR) {
         const retryAfterSec = Math.max(1, Math.ceil(((latest.windowStartedAt?.getTime() ?? now) + OTP_WINDOW_MS - now) / 1000));
         throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429, { retryAfterSec });
       }
@@ -265,7 +266,10 @@ export async function verifyOtp(
 
     // Rolling 24h guess budget per phone, which a resend does NOT reset. Claimed atomically before the compare
     // (parallel guesses cannot overshoot); a successful login clears it below.
-    const lockedForSec = await claimDailyBudget(phone, 'fail', env().OTP_MAX_FAILED_PER_DAY, Date.now());
+    // 0 = off; demo numbers exempt.
+    const failCap = env().OTP_MAX_FAILED_PER_DAY;
+    const lockedForSec =
+      failCap > 0 && !isDemoPhone(phone) ? await claimDailyBudget(phone, 'fail', failCap, Date.now()) : null;
     if (lockedForSec !== null) {
       throw new AppError('OTP_LOCKED', 'Too many wrong codes. Try again later.', 429, { retryAfterSec: lockedForSec });
     }

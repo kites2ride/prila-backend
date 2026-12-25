@@ -20,8 +20,10 @@ const adminRidersQuery = z.object({
 });
 
 export async function authRoutes(app: FastifyInstance) {
+  // Per-IP route limits are loose on purpose: carrier CGNAT puts many real users behind one IP. Per-phone limits
+  // (cooldown, hourly, daily) in the service are what actually guard SMS cost.
   app.post('/auth/otp/request', {
-    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
     handler: async (req, reply) => {
       const body = otpRequestSchema.parse(req.body);
       const data = await authService.requestOtp(app, body, { ip: req.ip });
@@ -30,7 +32,7 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   app.post('/auth/otp/verify', {
-    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
     handler: async (req, reply) => {
       const body = otpVerifySchema.parse(req.body);
       const data = await authService.verifyOtp(app, body);
