@@ -8,6 +8,7 @@ import {
   NEARBY_SERVICE_TYPES,
   countShaktiPilotsNearby,
   findNearbyPilots,
+  toPublicNearby,
 } from './nearby.js';
 import { Ride } from '../rides/model.js';
 import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
@@ -39,7 +40,7 @@ export async function dispatchRoutes(app: FastifyInstance) {
       findNearbyPilots(q),
       countShaktiPilotsNearby(q),
     ]);
-    return reply.send(ok({ pilots, shaktiPilotsNearbyCount }));
+    return reply.send(ok({ pilots: toPublicNearby(pilots, req.user.sub), shaktiPilotsNearbyCount }));
   });
 
   /** City live map (admin, polled every 5 s): pilots, live rides, counts. */

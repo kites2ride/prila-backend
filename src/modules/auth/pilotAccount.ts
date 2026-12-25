@@ -1,0 +1,63 @@
+import { AppError } from '../../lib/errors.js';
+import { forgetAccountStatus } from '../../plugins/auth.js';
+import { PayoutRequest } from '../ledger/model.js';
+import { DeviceToken } from '../push/model.js';
+import { Ride } from '../rides/model.js';
+import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
+import { Pilot } from './model.js';
+import { revokeAllRefreshTokens } from './service.js';
+
+/**
+ * Play-Store account deletion for pilots. Mirrors `deleteRiderAccount`: soft delete + anonymise.
+ * Personal data, push tokens and sessions go; the pilot row stays so rides, ledger entries, wallet,
+ * payouts and ratings keep pointing at it (accounting / tax records). The phone is released
+ * (`deleted:<id>`) so the number can sign up again as a brand-new pilot.
+ *
+ * Kept on purpose: KYC document storage keys + vehicle number (safety / regulatory retention for past
+ * trips; private, admin-only) and the payout destination while a payout is still requested/approved
+ * (so ops can still pay out what the pilot earned). Outstanding dues stay in the ledger untouched.
+ */
+export async function deletePilotAccount(pilotId: string): Promise<void> {
+  const active = await Ride.exists({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } });
+  if (active) {
+    throw new AppError('ACTIVE_RIDE', 'Finish or cancel your current ride before deleting your account', 409);
+  }
+  const payoutPending = await PayoutRequest.exists({ pilotId, status: { $in: ['requested', 'approved'] } });
+
+  const unset: Record<string, ''> = {
+    name: '',
+    dob: '',
+    referralCode: '',
+    referredByCode: '',
+    photoKey: '',
+    upiId: '',
+    location: '',
+    lastLocationAt: '',
+    h3Cell: '',
+  };
+  if (!payoutPending) unset.payout = '';
+
+  const res = await Pilot.updateOne(
+    { _id: pilotId, status: { $ne: 'deleted' } },
+    {
+      $set: {
+        status: 'deleted',
+        deletedAt: new Date(),
+        phone: `deleted:${pilotId}`,
+        online: false,
+        idle: false,
+        devices: [],
+      },
+      $unset: unset,
+    },
+  );
+  if (res.matchedCount === 0) throw new AppError('UNAUTHORIZED', 'Account not found', 401);
+
+  const { markPilotOffline } = await import('../dispatch/index.js');
+  markPilotOffline(pilotId); // drop from the live dispatch store at once
+  await Promise.all([
+    DeviceToken.deleteMany({ userId: pilotId, role: 'pilot' }),
+    revokeAllRefreshTokens(pilotId),
+  ]);
+  forgetAccountStatus(pilotId);
+}

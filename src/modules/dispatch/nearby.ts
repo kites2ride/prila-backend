@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+import { env } from '../../config/env.js';
 import { haversineM } from '../rides/geo.js';
 import { getDispatchConfig } from './config.js';
 import { cellsInDisk, toCell } from './h3.js';
@@ -55,7 +57,8 @@ function vehicleTypesFor(service: NearbyServiceType): string[] {
 
 /**
  * Idle, online, fresh pilots around a point for the rider's pre-booking map.
- * Reads the in-memory LocationStore only (no Mongo). Exposes only an opaque id + position.
+ * Reads the in-memory LocationStore only (no Mongo). Returns real pilot ids: pass through
+ * `toPublicNearby` before sending to a rider.
  */
 export async function findNearbyPilots(input: {
   lat: number;
@@ -95,6 +98,41 @@ export async function findNearbyPilots(input: {
 
   found.sort((a, b) => a.distanceM - b.distanceM);
   return found.slice(0, NEARBY_MAX_PILOTS).map(({ distanceM: _d, ...rest }) => rest);
+}
+
+/** ~110 m: enough for "vehicles around you", too coarse to follow one pilot to their door. */
+export const NEARBY_COORD_DECIMALS = 3;
+
+function roundCoord(v: number): number {
+  const f = 10 ** NEARBY_COORD_DECIMALS;
+  return Math.round(v * f) / f;
+}
+
+/**
+ * Opaque marker id: HMAC(pilotId, viewer + UTC day), truncated. Stable for one rider for one day (so the
+ * map can animate a marker between polls), different for every other rider and every other day, and
+ * never reversible to the real pilotId. Keyed from JWT_SECRET with domain separation (no extra env var).
+ */
+export function opaqueNearbyId(pilotId: string, viewerId: string, now: number = Date.now()): string {
+  const day = new Date(now).toISOString().slice(0, 10);
+  return createHmac('sha256', `prila:nearby-marker:v1:${env().JWT_SECRET}`)
+    .update(`${viewerId}|${day}|${pilotId}`)
+    .digest('base64url')
+    .slice(0, 16);
+}
+
+/**
+ * What a rider may see: opaque id, rounded position, heading bucketed to 15 degrees.
+ * Use this on every rider-facing response; `findNearbyPilots` itself returns real pilot ids for internal use.
+ */
+export function toPublicNearby(pilots: NearbyPilot[], viewerId: string, now: number = Date.now()): NearbyPilot[] {
+  return pilots.map((p) => ({
+    id: opaqueNearbyId(p.id, viewerId, now),
+    lat: roundCoord(p.lat),
+    lng: roundCoord(p.lng),
+    heading: (Math.round(p.heading / 15) * 15) % 360,
+    vehicleType: p.vehicleType,
+  }));
 }
 
 export function normaliseHeading(h: number | undefined | null): number {

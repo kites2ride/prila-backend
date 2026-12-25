@@ -8,7 +8,7 @@ import { City, FareRule } from '../app/model.js';
 import { Pilot, Rider } from '../auth/model.js';
 import { isCustomerProfileComplete } from '../auth/riderProfile.js';
 import { generateRideCode, getOrCreateUserRidePin, hashRidePin, MAX_START_PIN_ATTEMPTS, verifyRidePin } from '../auth/ridePin.js';
-import { getCustomerOfferConfig } from '../app/service.js';
+import { getCustomerOfferConfig, resolveCity } from '../app/service.js';
 import { CouponRule, LegacyCouponRedemption } from '../coupons/model.js';
 import {
   evaluateCoupon,
@@ -180,6 +180,23 @@ async function withRealPlace(riderId: string, p: TripPoint): Promise<TripPoint> 
   return { ...p, name: address ? (address.split(',')[0]?.trim() ?? '') : '', address: address ?? '' };
 }
 
+/**
+ * Server-side pricing city for a pickup point: same lookup the bootstrap uses (zone polygon, then
+ * nearest enabled city within 50 km). `hint` (the app's cityId) is used only when that finds nothing,
+ * and only if it is an enabled city; otherwise the first enabled city. Never lets a rider pick a cheaper city.
+ */
+async function resolvePricingCityId(lat: number, lng: number, hint?: string): Promise<string> {
+  const resolved = await resolveCity(lat, lng);
+  if (resolved && (resolved as { enabled?: boolean }).enabled !== false) return String(resolved._id);
+  if (hint && /^[a-f\d]{24}$/i.test(hint)) {
+    const hinted = await City.exists({ _id: hint, enabled: true });
+    if (hinted) return String(hinted._id);
+  }
+  const city = await City.findOne({ enabled: true }).select('_id').lean();
+  if (!city) throw new AppError('NO_CITY', 'No serviceable city', 400);
+  return String(city._id);
+}
+
 export async function estimate(riderId: string, body: {
   serviceType: string;
   pickup: { lat: number; lng: number; name?: string; address?: string };
@@ -208,12 +225,9 @@ export async function estimate(riderId: string, body: {
     body.serviceType,
   );
   body = { ...body, drop: (await withRealPlace(riderId, body.drop)) as typeof body.drop };
-  let cityId = zoneCityId ?? body.cityId;
-  if (!cityId) {
-    const city = await City.findOne({ enabled: true }).lean();
-    if (!city) throw new AppError('NO_CITY', 'No serviceable city', 400);
-    cityId = String(city._id);
-  }
+  // Pricing city is always resolved on the server from the pickup point (zone, else nearest city).
+  // A client-supplied cityId is never trusted for fares: it is only a fallback hint when nothing resolves.
+  const cityId = zoneCityId ?? (await resolvePricingCityId(body.pickup.lat, body.pickup.lng, body.cityId));
 
   // One Compute Routes call per estimate (cached per pickup/drop/mode); falls back to
   // straight-line distance if Google is off/down. Reused for the ride — never recomputed live.

@@ -1,12 +1,15 @@
 import type { FastifyInstance } from 'fastify';
 import { ok } from '../../lib/envelope.js';
-import { authenticateAdmin, authenticateRider, verifyRequestJwt } from '../../plugins/auth.js';
+import { authenticateAdmin, authenticatePilot, authenticateRider, isRefreshToken, revokeAdminToken, verifyRequestJwt } from '../../plugins/auth.js';
+import { AppError } from '../../lib/errors.js';
+import { disconnectAdminToken } from '../socket/admin.js';
 import { z } from 'zod';
 import { adminGenderSchema, adminSetRiderGender, listRidersForAdmin, adminCorrectRiderDob, adminDobSchema, getRiderProfile, riderProfileSchema, updateRiderProfile } from './riderProfile.js';
 import { adminLoginSchema, logoutSchema, otpRequestSchema, otpVerifySchema, refreshSchema } from './schemas.js';
 import { adminResetRideCode, getRiderRidePin, regenerateRiderRidePin } from './ridePin.js';
 import { adminRiderRideHistory, riderRidesQuery } from './riderRideHistory.js';
 import { deleteRiderAccount } from './riderAccount.js';
+import { deletePilotAccount } from './pilotAccount.js';
 import { emitToRider } from '../rides/service.js';
 import * as authService from './service.js';
 
@@ -81,6 +84,16 @@ export async function authRoutes(app: FastifyInstance) {
     handler: async (req, reply) => reply.send(ok(await deleteRiderAccount(req.user.sub))),
   });
 
+  /** Play-Store account deletion for pilots: anonymises the pilot, goes offline, ends every session. 204. 409 ACTIVE_RIDE while on a trip. */
+  app.delete('/pilot/account', {
+    preHandler: authenticatePilot,
+    config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      await deletePilotAccount(req.user.sub);
+      return reply.code(204).send();
+    },
+  });
+
   app.get('/admin/riders', { preHandler: authenticateAdmin }, async (req, reply) => {
     const q = adminRidersQuery.parse(req.query);
     return reply.send(ok(await listRidersForAdmin(q.search, q.page, q.limit)));
@@ -141,6 +154,30 @@ export async function authRoutes(app: FastifyInstance) {
       }
       return reply.send(ok(await authService.logout(app, body.refreshToken, accessUser)));
     },
+  });
+
+  /**
+   * Admin panel sign-out: revokes this admin token server-side until it expires (RevokedToken, jti).
+   * Needs a valid, unexpired admin bearer token, but not an un-revoked one, so a repeat call is still 204 (idempotent).
+   * Body is ignored: no body, `{}` or an empty body with `Content-Type: application/json` are all accepted.
+   */
+  await app.register(async (scope) => {
+    scope.removeContentTypeParser('application/json');
+    scope.addContentTypeParser('application/json', { parseAs: 'string', bodyLimit: 1024 }, (_req, _body, done) => done(null, undefined));
+    scope.post('/admin/auth/logout', {
+      config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+      preHandler: async (req) => {
+        await verifyRequestJwt(req);
+        if (isRefreshToken(req.user) || req.user.typ !== 'admin') {
+          throw new AppError('UNAUTHORIZED', 'Invalid or missing token', 401);
+        }
+      },
+      handler: async (req, reply) => {
+        // Legacy admin tokens without a jti cannot be revoked individually; they expire within JWT_ADMIN_TTL (8 h).
+        if (await revokeAdminToken(req.user)) disconnectAdminToken(app, req.user.jti!);
+        return reply.code(204).send();
+      },
+    });
   });
 
   app.post('/admin/login', {

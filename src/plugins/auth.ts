@@ -3,14 +3,14 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { env } from '../config/env.js';
 import { AppError } from '../lib/errors.js';
 import { TtlCache } from '../lib/cache.js';
-import { Pilot, Rider } from '../modules/auth/model.js';
+import { Pilot, RevokedToken, Rider } from '../modules/auth/model.js';
 
 export type JwtTyp = 'access' | 'pilot' | 'admin';
 
 declare module '@fastify/jwt' {
   interface FastifyJWT {
     payload: { sub: string; typ: JwtTyp; jti?: string; fam?: string; iss?: string; aud?: string | string[] };
-    user: { sub: string; typ: JwtTyp; jti?: string; fam?: string; iss?: string; aud?: string | string[] };
+    user: { sub: string; typ: JwtTyp; jti?: string; fam?: string; iss?: string; aud?: string | string[]; exp?: number };
   }
 }
 
@@ -85,11 +85,65 @@ export function assertAdminStillListed(email: string | undefined): void {
 }
 
 /**
- * Refresh tokens carry a `jti` (access and admin tokens never do). They must only be accepted by
- * POST /auth/refresh, never as a bearer token on API routes or sockets.
+ * Rider / pilot refresh tokens carry a `jti` (their access tokens never do). They must only be accepted by
+ * POST /auth/refresh, never as a bearer token on API routes or sockets. Admin tokens also carry a `jti` (used for
+ * server-side logout) but there is no admin refresh token, so an admin `jti` is not a refresh marker.
  */
-export function isRefreshToken(user: { jti?: string }): boolean {
-  return typeof user.jti === 'string' && user.jti.length > 0;
+export function isRefreshToken(user: { typ?: string; jti?: string }): boolean {
+  return user.typ !== 'admin' && typeof user.jti === 'string' && user.jti.length > 0;
+}
+
+/**
+ * Revoked admin jtis seen by this process (positive cache only). MongoDB (RevokedToken) is the source of truth, so a
+ * logout on another instance is honoured on the very next request here; "not revoked" is never cached.
+ */
+const revokedAdminCache = new TtlCache(60 * 60_000, 10_000);
+
+/** Hard cap on how long a revocation record is kept (admin tokens never outlive JWT_ADMIN_TTL, default 8 h). */
+function adminRevocationCapMs(): number {
+  const ttl = /^(\d+)([smhd])$/.exec(env().JWT_ADMIN_TTL.trim());
+  const unit = ttl ? ({ s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const)[ttl[2] as 's' | 'm' | 'h' | 'd'] : 0;
+  return Math.max(8 * 3_600_000, ttl ? Number(ttl[1]) * unit : 0);
+}
+
+export async function isAdminTokenRevoked(jti: string | undefined): Promise<boolean> {
+  // Admin tokens issued before jti was added cannot be revoked individually; they expire within JWT_ADMIN_TTL (8 h).
+  if (!jti) return false;
+  if (revokedAdminCache.get<boolean>(jti)) return true;
+  const hit = await RevokedToken.exists({ jti, kind: 'admin' });
+  if (!hit) return false;
+  revokedAdminCache.set(jti, true);
+  return true;
+}
+
+/**
+ * Revoke one admin token until it would expire (its own `exp`, capped). Idempotent: revoking twice is a no-op.
+ * Returns false when the token has no `jti` (legacy token: nothing to revoke, it simply expires).
+ */
+export async function revokeAdminToken(user: { sub?: string; jti?: string; exp?: number }): Promise<boolean> {
+  if (!user.jti) return false;
+  const now = Date.now();
+  const cap = now + adminRevocationCapMs();
+  const expMs = typeof user.exp === 'number' ? user.exp * 1000 : cap;
+  const expiresAt = new Date(Math.min(Math.max(expMs, now + 1_000), cap));
+  try {
+    await RevokedToken.updateOne(
+      { jti: user.jti },
+      { $setOnInsert: { jti: user.jti, kind: 'admin', sub: user.sub, expiresAt } },
+      { upsert: true },
+    );
+  } catch (err) {
+    // Two concurrent logouts of the same token: the other upsert won, which is the outcome we want.
+    if ((err as { code?: number }).code !== 11000) throw err;
+  }
+  revokedAdminCache.set(user.jti, true, Math.max(1_000, expiresAt.getTime() - now));
+  return true;
+}
+
+/** Admin bearer token still usable: admin still in ADMIN_LOGINS and this token not logged out. Throws 401. */
+export async function assertAdminTokenActive(user: { sub?: string; jti?: string }): Promise<void> {
+  assertAdminStillListed(user.sub);
+  if (await isAdminTokenRevoked(user.jti)) throw new AppError('UNAUTHORIZED', 'Invalid or missing token', 401);
 }
 
 /** Positive "account is active" results for a few seconds, so the guard does not hit MongoDB on every request. */
@@ -124,7 +178,7 @@ function requireTyp(typ: JwtTyp) {
     if (req.user.typ !== typ) {
       throw new AppError('FORBIDDEN', `Requires ${typ} token`, 403);
     }
-    if (typ === 'admin') assertAdminStillListed(req.user.sub);
+    if (typ === 'admin') await assertAdminTokenActive(req.user);
     else await assertAccountActive(typ, req.user.sub);
   };
 }

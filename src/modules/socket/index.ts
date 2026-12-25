@@ -5,7 +5,7 @@ import * as rideService from '../rides/service.js';
 import { Ride } from '../rides/model.js';
 import { ACTIVE_PILOT_STATUSES, ACTIVE_RIDER_STATUSES } from '../rides/stateMachine.js';
 import { pendingOfferPayload } from '../dispatch/batchOffer.js';
-import { assertAccountActive, assertAdminStillListed, assertTokenClaims, isRefreshToken } from '../../plugins/auth.js';
+import { assertAccountActive, assertAdminTokenActive, assertTokenClaims, isRefreshToken } from '../../plugins/auth.js';
 
 import { ADMIN_ROOM } from './admin.js';
 
@@ -138,7 +138,8 @@ export function attachSocket(app: FastifyInstance): Server {
         (socket.handshake.headers.authorization as string | undefined);
       const user = await authenticate(token);
       if (user.typ !== 'admin') return next(new Error('forbidden'));
-      assertAdminStillListed(user.sub);
+      // Removed admins and logged-out (revoked jti) tokens cannot (re)connect.
+      await assertAdminTokenActive(user);
       socket.data.user = user;
       next();
     } catch {

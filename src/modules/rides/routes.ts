@@ -21,6 +21,7 @@ import {
 } from './schemas.js';
 import * as rideService from './service.js';
 import { pageSchema } from '../admin/schemas.js';
+import { Pilot } from '../auth/model.js';
 
 export async function rideRoutes(app: FastifyInstance) {
   app.get('/places/suggest', { preHandler: authenticateRider }, async (req, reply) => {
@@ -138,7 +139,9 @@ export async function rideRoutes(app: FastifyInstance) {
       1,
       'pilot',
     );
-    return reply.send(ok({ ride: list.items[0] ?? null }));
+    // `online` = server-side online state, so the pilot app can restore its toggle after a restart.
+    const me = await Pilot.findById(req.user.sub).select('online').lean();
+    return reply.send(ok({ ride: list.items[0] ?? null, online: me?.online === true }));
   });
 
   app.get('/pilot/rides', { preHandler: authenticatePilot }, async (req, reply) => {

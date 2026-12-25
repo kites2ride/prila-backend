@@ -174,6 +174,8 @@ const pilotSchema = new Schema(
     status: { type: String, enum: ['active', 'suspended', 'deleted'], default: 'active' },
     suspendReason: { type: String },
     suspendedAt: { type: Date },
+    /** Self-service account deletion (DELETE /pilot/account). Set together with status 'deleted'. */
+    deletedAt: { type: Date },
     ratingAvg: { type: Number },
     ratingCount: { type: Number, default: 0 },
     /** Exact running total of ratings: the average is sum / count, so it never drifts from rounding. */
@@ -204,6 +206,25 @@ const otpChallengeSchema = new Schema(
 
 otpChallengeSchema.index({ phone: 1, app: 1 });
 
+/**
+ * Rolling 24h OTP budget per phone (both apps). Lives outside OtpChallenge so a resend (which resets the
+ * per-challenge 5-guess budget) never resets it. Updated only with atomic single-document updates.
+ */
+const otpPhoneLimitSchema = new Schema(
+  {
+    phone: { type: String, required: true, unique: true },
+    sendWindowStart: { type: Date },
+    sendCount: { type: Number, default: 0 },
+    failWindowStart: { type: Date },
+    failCount: { type: Number, default: 0 },
+    touchedAt: { type: Date, default: () => new Date() },
+  },
+  { timestamps: false },
+);
+
+// Idle docs (no activity for 2 days, i.e. both windows long expired) are garbage-collected.
+otpPhoneLimitSchema.index({ touchedAt: 1 }, { expireAfterSeconds: 2 * 86_400 });
+
 const refreshTokenSchema = new Schema(
   {
     jti: { type: String, required: true, unique: true },
@@ -220,10 +241,29 @@ const refreshTokenSchema = new Schema(
 
 refreshTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
+/**
+ * Server-side revocation list for short-lived bearer tokens that have no refresh record (admin panel tokens).
+ * One doc per revoked `jti`; MongoDB deletes it once the token would have expired anyway.
+ */
+const revokedTokenSchema = new Schema(
+  {
+    jti: { type: String, required: true, unique: true },
+    kind: { type: String, enum: ['admin'], required: true },
+    /** Token subject (admin email), for audit only. */
+    sub: { type: String },
+    expiresAt: { type: Date, required: true },
+  },
+  { timestamps: true },
+);
+
+revokedTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
 export type RiderDoc = InferSchemaType<typeof riderSchema> & { _id: Types.ObjectId };
 export type PilotDoc = InferSchemaType<typeof pilotSchema> & { _id: Types.ObjectId };
 
 export const Rider = model('Rider', riderSchema);
 export const Pilot = model('Pilot', pilotSchema);
 export const OtpChallenge = model('OtpChallenge', otpChallengeSchema);
+export const OtpPhoneLimit = model('OtpPhoneLimit', otpPhoneLimitSchema);
 export const RefreshToken = model('RefreshToken', refreshTokenSchema);
+export const RevokedToken = model('RevokedToken', revokedTokenSchema);

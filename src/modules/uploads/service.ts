@@ -3,7 +3,6 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { randomUUID } from 'node:crypto';
 import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
-import { MAX_UPLOAD_BYTES } from './schemas.js';
 
 function r2Configured(): boolean {
   const e = env();
@@ -77,10 +76,14 @@ export async function createPresignedUpload(
       throw new AppError('VALIDATION_ERROR', 'Upload a photo (JPG / PNG / WEBP)', 400);
     }
   }
-  if (input.sizeBytes !== undefined && input.sizeBytes > MAX_UPLOAD_BYTES) {
-    throw new AppError('VALIDATION_ERROR', `File too large (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MB)`, 400);
+  // Size cap: sizeBytes is signed into the URL as Content-Length, so R2 rejects any body of another length.
+  // Without it a presigned PUT has no size limit at all (up to 5 GB), so it is required unless the operator has
+  // explicitly switched UPLOAD_REQUIRE_SIZE off for legacy app builds.
+  const maxBytes = env().UPLOAD_MAX_BYTES;
+  if (input.sizeBytes !== undefined && input.sizeBytes > maxBytes) {
+    throw new AppError('VALIDATION_ERROR', `File too large (max ${Math.floor(maxBytes / 1024 / 1024)} MB)`, 400, { maxBytes });
   }
-  if ((isKyc || isStudent) && env().UPLOAD_REQUIRE_SIZE && input.sizeBytes === undefined) {
+  if (input.sizeBytes === undefined && env().UPLOAD_REQUIRE_SIZE) {
     throw new AppError('VALIDATION_ERROR', 'sizeBytes is required', 400);
   }
   if (!r2Configured()) {

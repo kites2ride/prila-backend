@@ -18,6 +18,10 @@ const base = {
   R2_BUCKET: '',
   OTP_RESEND_COOLDOWN_SEC: '0',
   OTP_IP_MAX_PER_HOUR: '100000',
+  // Pin the provider: a local .env with live MSG91 keys must not leak into these tests.
+  SMS_PROVIDER: 'console',
+  MSG91_AUTH_KEY: '',
+  MSG91_TEMPLATE_ID: '',
 };
 function useEnv(extra: Record<string, string>) {
   resetEnvCache();

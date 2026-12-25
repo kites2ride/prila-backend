@@ -9,7 +9,7 @@ function safeEqual(a: string, b: string): boolean {
 import type { FastifyInstance } from 'fastify';
 import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
-import { OtpChallenge, Pilot, RefreshToken, Rider } from './model.js';
+import { OtpChallenge, OtpPhoneLimit, Pilot, RefreshToken, Rider } from './model.js';
 import { assertAdminNotLocked, clearAdminLoginFailures, recordAdminLoginFailure } from './adminLockout.js';
 import { assertTokenClaims } from '../../plugins/auth.js';
 import { sendOtpSms } from './sms.js';
@@ -41,17 +41,32 @@ function normalizePhone(phone: string): string {
   return `+${digits}`;
 }
 
-/** Per-IP hourly request counter (SMS-pumping guard). In-memory: per instance, a best-effort burst limiter. */
+/**
+ * Per-IP hourly request counter (SMS-pumping guard). In-memory: per instance, a best-effort burst limiter.
+ * Bounded: at the cap the OLDEST entries are evicted (Map keeps insertion order; a refreshed window re-inserts its key
+ * at the end), so a flood of fresh IPs can never wipe the counters of everyone else.
+ */
 const ipHits = new Map<string, { count: number; resetAt: number }>();
+let ipMapMax = 50_000;
 export function resetOtpIpLimiter(): void {
   ipHits.clear();
+}
+/** Test hook: shrink the IP map cap and inspect it. */
+export function _otpIpLimiterForTests(max?: number) {
+  if (max !== undefined) ipMapMax = max;
+  return ipHits;
 }
 function assertIpAllowed(ip: string | undefined, now: number): void {
   if (!ip) return;
   const max = env().OTP_IP_MAX_PER_HOUR;
   const hit = ipHits.get(ip);
   if (!hit || hit.resetAt <= now) {
-    if (ipHits.size > 50_000) ipHits.clear();
+    if (hit) ipHits.delete(ip);
+    while (ipHits.size >= ipMapMax) {
+      const oldest = ipHits.keys().next().value;
+      if (oldest === undefined) break;
+      ipHits.delete(oldest);
+    }
     ipHits.set(ip, { count: 1, resetAt: now + OTP_WINDOW_MS });
     return;
   }
@@ -60,6 +75,64 @@ function assertIpAllowed(ip: string | undefined, now: number): void {
     throw new AppError('OTP_RATE_LIMITED', 'Too many OTP requests from this device. Try again later.', 429, { retryAfterSec });
   }
   hit.count += 1;
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
+/**
+ * Atomically claim one unit of a rolling 24h per-phone budget (`send` = codes sent, `fail` = wrong guesses).
+ * One single-document pipeline upsert: if the window is older than 24h it restarts at 1, otherwise the counter is
+ * incremented only while below `max`. Survives restarts and is safe across instances.
+ * Returns null when claimed, or the seconds until the window frees up when the budget is spent.
+ */
+async function claimDailyBudget(phone: string, kind: 'send' | 'fail', max: number, now: number): Promise<number | null> {
+  const startF = kind === 'send' ? 'sendWindowStart' : 'failWindowStart';
+  const countF = kind === 'send' ? 'sendCount' : 'failCount';
+  const okF = kind === 'send' ? '_sendOk' : '_failOk';
+  const nowD = new Date(now);
+  const fresh = { $and: [{ $ne: [{ $type: `$${startF}` }, 'missing'] }, { $gt: [`$${startF}`, new Date(now - DAY_MS)] }] };
+  const pipeline = [
+    { $set: { [okF]: { $or: [{ $not: [fresh] }, { $lt: [{ $ifNull: [`$${countF}`, 0] }, max] }] }, _fresh: fresh } },
+    {
+      $set: {
+        [startF]: { $cond: ['$_fresh', `$${startF}`, nowD] },
+        [countF]: { $cond: ['$_fresh', { $cond: [`$${okF}`, { $add: [{ $ifNull: [`$${countF}`, 0] }, 1] }, `$${countF}`] }, 1] },
+        touchedAt: nowD,
+      },
+    },
+    { $unset: '_fresh' },
+  ];
+  const run = () =>
+    OtpPhoneLimit.collection.findOneAndUpdate({ phone }, pipeline, { upsert: true, returnDocument: 'after' });
+  let doc;
+  try {
+    doc = await run();
+  } catch (err) {
+    // Two first-ever requests raced on the unique phone index: the doc exists now, retry once.
+    if ((err as { code?: number }).code !== 11000) throw err;
+    doc = await run();
+  }
+  if (!doc) return null;
+  const ok = (doc as Record<string, unknown>)[okF] !== false;
+  await OtpPhoneLimit.collection.updateOne({ _id: doc._id }, { $unset: { [okF]: '' } });
+  if (ok) return null;
+  const start = ((doc as Record<string, unknown>)[startF] as Date | undefined)?.getTime() ?? now;
+  return Math.max(1, Math.ceil((start + DAY_MS - now) / 1000));
+}
+
+/** Give back a send unit (the SMS never went out, or the hourly / cooldown throttle rejected the request). */
+async function refundDailySend(phone: string): Promise<void> {
+  await OtpPhoneLimit.updateOne({ phone, sendCount: { $gt: 0 } }, { $inc: { sendCount: -1 } });
+}
+
+/** 429 OTP_LOCKED while the phone has spent its 24h wrong-guess budget (read only). */
+async function assertNotFailLocked(phone: string, now: number): Promise<void> {
+  const lim = await OtpPhoneLimit.findOne({ phone }).select('failWindowStart failCount').lean();
+  const start = lim?.failWindowStart?.getTime();
+  if (start !== undefined && now - start < DAY_MS && (lim?.failCount ?? 0) >= env().OTP_MAX_FAILED_PER_DAY) {
+    const retryAfterSec = Math.max(1, Math.ceil((start + DAY_MS - now) / 1000));
+    throw new AppError('OTP_LOCKED', 'Too many wrong codes. Try again later.', 429, { retryAfterSec });
+  }
 }
 
 /** Demo flags are honoured outside production only. In production they are ignored entirely. */
@@ -87,7 +160,29 @@ export async function requestOtp(
   const cooldownMs = e.OTP_RESEND_COOLDOWN_SEC * 1000;
 
   assertIpAllowed(ctx.ip, now);
+  await assertNotFailLocked(phone, now);
 
+  // Rolling 24h per-phone send cap (not reset by anything but time). Allowlisted demo numbers send no SMS: exempt.
+  if (!demoPhone) {
+    const retryAfterSec = await claimDailyBudget(phone, 'send', e.OTP_MAX_SENDS_PER_DAY, now);
+    if (retryAfterSec !== null) {
+      throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429, { retryAfterSec });
+    }
+  }
+  try {
+    return await issueOtpChallenge(app, { phone, app: input.app, code, demoPhone, now, expiresAt, cooldownMs });
+  } catch (err) {
+    if (!demoPhone) await refundDailySend(phone);
+    throw err;
+  }
+}
+
+async function issueOtpChallenge(
+  app: FastifyInstance,
+  input: { phone: string; app: 'customer' | 'pilot'; code: string; demoPhone: boolean; now: number; expiresAt: Date; cooldownMs: number },
+) {
+  const e = env();
+  const { phone, code, demoPhone, now, expiresAt, cooldownMs } = input;
   // Per-phone throttle: resend cooldown + at most OTP_MAX_REQUESTS_PER_HOUR codes per phone+app per hour.
   // Re-requesting a code resets the 5-guess budget, so without this cap an attacker could request/guess forever
   // (and bots could drain SMS credits).
@@ -168,6 +263,13 @@ export async function verifyOtp(
     );
     if (!claimed) throw new AppError('OTP_LOCKED', 'Too many attempts', 429);
 
+    // Rolling 24h guess budget per phone, which a resend does NOT reset. Claimed atomically before the compare
+    // (parallel guesses cannot overshoot); a successful login clears it below.
+    const lockedForSec = await claimDailyBudget(phone, 'fail', env().OTP_MAX_FAILED_PER_DAY, Date.now());
+    if (lockedForSec !== null) {
+      throw new AppError('OTP_LOCKED', 'Too many wrong codes. Try again later.', 429, { retryAfterSec: lockedForSec });
+    }
+
     if (!safeEqual(claimed.codeHash, hashOtp(input.code))) {
       throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
     }
@@ -176,6 +278,7 @@ export async function verifyOtp(
     const consumed = await OtpChallenge.deleteOne({ _id: challenge._id });
     if (consumed.deletedCount !== 1) throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
     await OtpChallenge.deleteMany({ phone, app: input.app });
+    await OtpPhoneLimit.updateOne({ phone }, { $set: { failCount: 0 }, $unset: { failWindowStart: 1 } });
   }
 
   if (input.app === 'customer') {
@@ -323,8 +426,9 @@ export async function adminLogin(app: FastifyInstance, email: string, password: 
   }
   await clearAdminLoginFailures(email);
 
+  // `jti` identifies this session so POST /admin/auth/logout can revoke exactly this token server-side.
   const accessToken = await app.jwt.sign(
-    { sub: email.toLowerCase(), typ: 'admin' },
+    { sub: email.toLowerCase(), typ: 'admin', jti: randomUUID() },
     { expiresIn: env().JWT_ADMIN_TTL },
   );
 

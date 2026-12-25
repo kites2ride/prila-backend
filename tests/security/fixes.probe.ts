@@ -115,10 +115,10 @@ describe('16. regression probes for the Batch 1 fixes', () => {
     const r = await login('customer', '9800000012');
     const p = await login('pilot', '9800000013');
     const admin = await adminToken();
-    const ok = await api('POST', '/uploads/presign', { token: p.access, body: { folder: 'kyc', contentType: 'image/png', extension: 'html' } });
+    const ok = await api('POST', '/uploads/presign', { token: p.access, body: { folder: 'kyc', contentType: 'image/png', extension: 'html', sizeBytes: 1000 } });
     expect(ok.status).toBe(200);
     expect(ok.body.data.key).toMatch(new RegExp(`^kyc/${p.id}/[0-9a-f-]+\\.png$`));
-    expect((await api('POST', '/uploads/presign', { token: r.access, body: { folder: 'student', contentType: 'image/jpeg' } })).status).toBe(200);
+    expect((await api('POST', '/uploads/presign', { token: r.access, body: { folder: 'student', contentType: 'image/jpeg', sizeBytes: 1000 } })).status).toBe(200);
     for (const [tok, folder, type] of [
       [r.access, 'student', 'image/svg+xml'], [r.access, 'uploads', 'image/png'], [r.access, 'branding', 'image/png'],
       [r.access, 'student/../kyc', 'image/png'], [r.access, 'Student', 'image/png'], [r.access, '/student', 'image/png'], [r.access, 'student//x', 'image/png'],
@@ -128,7 +128,7 @@ describe('16. regression probes for the Batch 1 fixes', () => {
       expect(res.status, `${folder} ${type}`).toBeGreaterThanOrEqual(400);
       expect(res.status, `${folder} ${type}`).toBeLessThan(500);
     }
-    const a = await api('POST', '/uploads/presign', { token: admin, body: { folder: 'branding', contentType: 'image/webp' } });
+    const a = await api('POST', '/uploads/presign', { token: admin, body: { folder: 'branding', contentType: 'image/webp', sizeBytes: 1000 } });
     expect(a.status).toBe(200);
     expect(a.body.data.key).toMatch(/^branding\/.+\.webp$/);
   });

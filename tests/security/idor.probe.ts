@@ -137,7 +137,7 @@ describe('7. uploads / presign', () => {
     const pilot = await login('pilot', '9200000031');
     expect((await api('POST', '/uploads/presign', { token: rider.access, body: { folder: 'kyc', contentType: 'image/jpeg' } })).status).toBe(403);
     expect((await api('POST', '/uploads/presign', { token: pilot.access, body: { folder: 'student', contentType: 'image/jpeg' } })).status).toBe(403);
-    const ok = await api('POST', '/uploads/presign', { token: pilot.access, body: { folder: 'kyc/someone-else', contentType: 'image/jpeg' } });
+    const ok = await api('POST', '/uploads/presign', { token: pilot.access, body: { folder: 'kyc/someone-else', contentType: 'image/jpeg', sizeBytes: 1000 } });
     expect(ok.status).toBe(200);
     expect(ok.body.data.key.startsWith(`kyc/${pilot.id}/`)).toBe(true);
     expect(ok.body.data.publicUrl).toBeNull();

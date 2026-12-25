@@ -12,7 +12,8 @@ export const estimateSchema = z.object({
   serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics']),
   pickup: latLng,
   drop: latLng,
-  cityId: z.string().optional(),
+  /** Hint only: the pricing city is resolved on the server from the pickup point. Must be a 24-hex id when sent. */
+  cityId: z.string().regex(/^[a-f\d]{24}$/i, 'cityId must be a city id').optional(),
   couponCode: z.string().optional(),
   /** Prila Shakthi (women-only) request. `shakti` is the old app name for the same flag. */
   shakthiRequested: z.boolean().optional(),

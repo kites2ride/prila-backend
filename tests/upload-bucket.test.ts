@@ -56,24 +56,41 @@ describe('uploads: private bucket + size cap', () => {
     expect(b.startsWith('/pub-bucket/')).toBe(true);
   });
 
-  it('signs Content-Length when sizeBytes is given and rejects oversize', async () => {
+  it('signs Content-Length when sizeBytes is given and rejects oversize (UPLOAD_MAX_BYTES, default 5 MiB)', async () => {
     const r = await createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 1234 }, pilot);
     expect(new URL(r.uploadUrl).searchParams.get('X-Amz-SignedHeaders')).toContain('content-length');
     const none = await createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg' }, pilot);
     expect(new URL(none.uploadUrl).searchParams.get('X-Amz-SignedHeaders')).not.toContain('content-length');
-    expect(presignSchema.safeParse({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 5_242_881 }).success).toBe(false);
-    expect(presignSchema.safeParse({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 5_242_880 }).success).toBe(true);
+    await expect(createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 5_242_880 }, pilot)).resolves.toBeTruthy();
     await expect(
-      createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 6_000_000 }, pilot),
+      createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 5_242_881 }, pilot),
     ).rejects.toMatchObject({ statusCode: 400 });
+    expect(presignSchema.safeParse({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 0 }).success).toBe(false);
   });
 
-  it('UPLOAD_REQUIRE_SIZE makes sizeBytes mandatory for kyc/student only', async () => {
+  it('UPLOAD_MAX_BYTES is configurable', async () => {
+    resetEnvCache();
+    loadEnv({ ...base, UPLOAD_MAX_BYTES: String(10 * 1024 * 1024) });
+    await expect(createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 8_000_000 }, pilot)).resolves.toBeTruthy();
+    await expect(createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 10_485_761 }, pilot)).rejects.toMatchObject({
+      statusCode: 400,
+    });
+    resetEnvCache();
+    loadEnv(base);
+  });
+
+  it('sizeBytes is required by default (UPLOAD_REQUIRE_SIZE unset) for every folder, admin included', async () => {
+    resetEnvCache();
+    const { UPLOAD_REQUIRE_SIZE: _omit, ...noFlag } = base;
+    loadEnv(noFlag);
+    await expect(createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg' }, pilot)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(createPresignedUpload({ folder: 'student', contentType: 'image/jpeg' }, rider)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(createPresignedUpload({ folder: 'banners', contentType: 'image/webp' }, admin)).rejects.toMatchObject({ statusCode: 400 });
+    const signed = await createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 10 }, pilot);
+    expect(new URL(signed.uploadUrl).searchParams.get('X-Amz-SignedHeaders')).toContain('content-length');
     resetEnvCache();
     loadEnv({ ...base, UPLOAD_REQUIRE_SIZE: 'true' });
     await expect(createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg' }, pilot)).rejects.toMatchObject({ statusCode: 400 });
-    await expect(createPresignedUpload({ folder: 'kyc', contentType: 'image/jpeg', sizeBytes: 10 }, pilot)).resolves.toBeTruthy();
-    await expect(createPresignedUpload({ folder: 'banners', contentType: 'image/webp' }, admin)).resolves.toBeTruthy();
     resetEnvCache();
     loadEnv(base);
   });

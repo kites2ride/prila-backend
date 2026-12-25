@@ -25,7 +25,7 @@ import {
   defaultSurge,
   defaultPilotQuality,
 } from '../src/seeds/defaults.js';
-import { OtpChallenge, Pilot, RefreshToken, Rider } from '../src/modules/auth/model.js';
+import { OtpChallenge, OtpPhoneLimit, Pilot, RefreshToken, Rider } from '../src/modules/auth/model.js';
 import { AdminAuditLog } from '../src/modules/app/model.js';
 
 let mongo: MongoMemoryServer;
@@ -92,6 +92,8 @@ export function setupTestApp() {
       ALLOW_OTP_DEBUG: 'true',
       OTP_RESEND_COOLDOWN_SEC: '0', // suites log the same phone in repeatedly; tests/otp-sms.test.ts covers the cooldown
       OTP_IP_MAX_PER_HOUR: '100000',
+      OTP_MAX_SENDS_PER_DAY: '100000', // suites re-login the same phones; tests/otp-daily-caps.test.ts covers the 24h caps
+      OTP_MAX_FAILED_PER_DAY: '100000',
       PAYOUT_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
       CORS_ORIGINS: 'http://localhost:5173',
       LOG_LEVEL: 'silent',
@@ -103,6 +105,9 @@ export function setupTestApp() {
       UPLOADS_DIR: path.join(os.tmpdir(), 'prila-test-uploads'),
       PUBLIC_BASE_URL: 'http://cdn.test',
       GOOGLE_MAPS_SERVER_KEY: '', // never call Google from tests (maps tests mock fetch)
+      SMS_PROVIDER: 'console', // never send real OTP SMS from tests (local .env may hold live MSG91 keys)
+      MSG91_AUTH_KEY: '',
+      MSG91_TEMPLATE_ID: '',
     });
     await connectDb();
     app = await buildApp({ logger: false });
@@ -146,6 +151,7 @@ export function setupTestApp() {
       Rider.deleteMany({}),
       Pilot.deleteMany({}),
       OtpChallenge.deleteMany({}),
+      OtpPhoneLimit.deleteMany({}),
       RefreshToken.deleteMany({}),
       ConfigSingleton.deleteMany({}),
       City.deleteMany({}),

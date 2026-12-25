@@ -32,6 +32,9 @@ function weakSecretReason(v: string): string | null {
   return null;
 }
 
+/** Global OTP bypass switches: any of them `true` with NODE_ENV=production fails startup (and the Jenkins check-env). */
+export const PROD_FORBIDDEN_OTP_FLAGS = ['ALLOW_OTP_DEBUG', 'DEMO_OTP_AUTOFILL', 'DEMO_OTP_ANY_CODE', 'DEMO_ALWAYS_RETURN_OTP'] as const;
+
 function deriveDevSecret(base: string, label: string): string {
   return createHmac('sha256', base).update(label).digest('hex');
 }
@@ -94,6 +97,14 @@ const envSchema = z.object({
     .optional()
     .transform((v) => v === 'true' || v === '1'),
   /**
+   * Retired global bypass (no longer read by any code). Still parsed so a stale `true` left in a production .env
+   * fails boot loudly instead of silently doing nothing.
+   */
+  DEMO_ALWAYS_RETURN_OTP: z
+    .string()
+    .optional()
+    .transform((v) => v === 'true' || v === '1'),
+  /**
    * Reverse proxies whose X-Forwarded-For header is believed: comma-separated IPs / CIDRs / keywords
    * (loopback, linklocal, uniquelocal). Anything else connecting directly cannot spoof its IP, which the
    * rate limiter relies on. Default covers a proxy on the same host or on a private (Docker/VPC) network.
@@ -141,17 +152,26 @@ const envSchema = z.object({
   OTP_RESEND_COOLDOWN_SEC: z.coerce.number().int().min(0).max(600).default(30),
   /** Max OTP requests per client IP per hour (SMS-pumping guard). */
   OTP_IP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1000000).default(30),
+  /** Rolling 24h cap on OTP codes sent per phone (both apps). Never reset by a resend. */
+  OTP_MAX_SENDS_PER_DAY: z.coerce.number().int().min(1).max(1000000).default(10),
+  /** Rolling 24h cap on wrong OTP guesses per phone; then verify/request return 429 OTP_LOCKED. Reset by a successful login. */
+  OTP_MAX_FAILED_PER_DAY: z.coerce.number().int().min(1).max(1000000).default(15),
+  /** Max byte size of a presigned upload (signed into the URL as Content-Length). */
+  UPLOAD_MAX_BYTES: z.coerce.number().int().min(1024).max(100 * 1024 * 1024).default(5 * 1024 * 1024),
   R2_ACCOUNT_ID: z.string().optional().default(''),
   R2_ACCESS_KEY_ID: z.string().optional().default(''),
   R2_SECRET_ACCESS_KEY: z.string().optional().default(''),
   R2_BUCKET: z.string().optional().default(''),
   /** PRIVATE bucket (no public access / no custom domain) for KYC + student-ID uploads. Required in production when R2 is used and must differ from R2_BUCKET. */
   R2_PRIVATE_BUCKET: z.string().optional().default(''),
-  /** When true, `sizeBytes` is mandatory on KYC / student presigned uploads (flip once the mobile apps send it). */
+  /**
+   * `sizeBytes` is mandatory on every presigned upload (default ON: current customer + pilot apps send it).
+   * Set to `false` only as a temporary escape hatch for very old app builds; unsized URLs then have no size cap.
+   */
   UPLOAD_REQUIRE_SIZE: z
     .string()
     .optional()
-    .transform((v) => v === 'true' || v === '1'),
+    .transform((v) => (v === undefined || v === '' ? true : v === 'true' || v === '1')),
   R2_PUBLIC_BASE_URL: z.string().optional().default(''),
   /** Local upload fallback (used when R2 is not configured): directory + public origin for returned URLs. */
   UPLOADS_DIR: z.string().optional().default('uploads'),
@@ -182,6 +202,13 @@ const envSchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['DEMO_OTP_CODE'], message: 'DEMO_OTP_CODE must be exactly 4 digits when DEMO_OTP_PHONES is set' });
   }
   if (e.NODE_ENV !== 'production') return;
+  // Global OTP bypasses let anyone log in as anyone. They are ignored in production code paths, but a prod env that
+  // sets one is a misconfiguration: refuse to boot. The narrow DEMO_OTP_PHONES allowlist is still allowed (warned).
+  for (const name of PROD_FORBIDDEN_OTP_FLAGS) {
+    if (e[name]) {
+      ctx.addIssue({ code: 'custom', path: [name], message: `${name} must not be true in production (global OTP bypass)` });
+    }
+  }
   const weak = weakSecretReason(e.JWT_SECRET);
   if (weak) ctx.addIssue({ code: 'custom', path: ['JWT_SECRET'], message: `JWT_SECRET ${weak} in production` });
   for (const name of ['SHARE_TOKEN_SECRET', 'QUOTE_TOKEN_SECRET'] as const) {
@@ -234,6 +261,10 @@ export function loadEnv(overrides?: Record<string, string | undefined>): Env {
   const parsed = envSchema.safeParse(source);
   if (parsed.success && parsed.data.NODE_ENV === 'production' && parsed.data.SMS_PROVIDER !== 'msg91') {
     console.warn('[env] WARNING: NODE_ENV=production but SMS_PROVIDER is not "msg91": real users will NOT receive OTP SMS.');
+  }
+  if (parsed.success && parsed.data.NODE_ENV === 'production' && parsed.data.DEMO_OTP_PHONES.length > 0) {
+    // Count only: never log the numbers or the code.
+    console.warn(`[env] WARNING: DEMO_OTP_PHONES allowlist is active in production (${parsed.data.DEMO_OTP_PHONES.length} number(s) use a fixed OTP). Remove after store review.`);
   }
   if (!parsed.success) {
     const msg = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');

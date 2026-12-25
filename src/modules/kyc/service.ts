@@ -357,6 +357,8 @@ export async function status(pilotId: string) {
     documents,
     uploadedDocs: (p.kycDocs ?? []).map((d) => d.docId),
     payoutSet: !!p.payout?.method,
+    /** Server-side online intent (last POST /pilot/online). The app restores its Online toggle from this at startup. */
+    online: p.online === true,
     canSubmit:
       profileDone &&
       (kyc === 'not_started' || kyc === 'rejected') &&

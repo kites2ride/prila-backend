@@ -53,6 +53,9 @@ function setAdmins(map: Record<string, string>) {
     LOG_LEVEL: 'silent',
     R2_ACCOUNT_ID: '',
     R2_BUCKET: '',
+    SMS_PROVIDER: 'console', // a local .env with live MSG91 keys must not leak into tests
+    MSG91_AUTH_KEY: '',
+    MSG91_TEMPLATE_ID: '',
   });
 }
 

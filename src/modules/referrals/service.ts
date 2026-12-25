@@ -167,7 +167,7 @@ export async function applyCode(kind: ReferralKind, userId: string, raw: string)
 
 /** GET /pilot/profile: the pilot's own sign-up facts + referral state. */
 export async function getPilotProfile(pilotId: string) {
-  const p = await Pilot.findById(pilotId).select('name phone language citySlug vehicleType vehicleNumber kycStatus referralCode createdAt').lean();
+  const p = await Pilot.findById(pilotId).select('name phone language citySlug vehicleType vehicleNumber kycStatus referralCode createdAt online').lean();
   if (!p) throw new AppError('NOT_FOUND', 'Account not found', 404);
   return {
     id: String(p._id),
@@ -179,6 +179,8 @@ export async function getPilotProfile(pilotId: string) {
     vehicleNumber: p.vehicleNumber ?? null,
     kycStatus: p.kycStatus ?? 'not_started',
     referralCode: p.referralCode ?? null,
+    /** Server-side online intent (same as GET /pilot/kyc `online`). */
+    online: p.online === true,
     ...(await getReferralState('PILOT', pilotId)),
   };
 }
