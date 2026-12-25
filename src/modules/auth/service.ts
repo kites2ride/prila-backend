@@ -28,6 +28,7 @@ async function ensureReferralCode(kind: 'CUSTOMER' | 'PILOT', userId: string) {
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_MAX_REQUESTS_PER_HOUR = 5;
 const OTP_WINDOW_MS = 60 * 60_000;
+const OTP_TTL_MS = 5 * 60_000;
 
 function hashOtp(code: string): string {
   return createHash('sha256').update(code).digest('hex');
@@ -40,44 +41,106 @@ function normalizePhone(phone: string): string {
   return `+${digits}`;
 }
 
+/** Per-IP hourly request counter (SMS-pumping guard). In-memory: per instance, a best-effort burst limiter. */
+const ipHits = new Map<string, { count: number; resetAt: number }>();
+export function resetOtpIpLimiter(): void {
+  ipHits.clear();
+}
+function assertIpAllowed(ip: string | undefined, now: number): void {
+  if (!ip) return;
+  const max = env().OTP_IP_MAX_PER_HOUR;
+  const hit = ipHits.get(ip);
+  if (!hit || hit.resetAt <= now) {
+    if (ipHits.size > 50_000) ipHits.clear();
+    ipHits.set(ip, { count: 1, resetAt: now + OTP_WINDOW_MS });
+    return;
+  }
+  if (hit.count >= max) {
+    const retryAfterSec = Math.ceil((hit.resetAt - now) / 1000);
+    throw new AppError('OTP_RATE_LIMITED', 'Too many OTP requests from this device. Try again later.', 429, { retryAfterSec });
+  }
+  hit.count += 1;
+}
+
+/** Demo flags are honoured outside production only. In production they are ignored entirely. */
+function demoFlagsAllowed(): boolean {
+  return env().NODE_ENV !== 'production';
+}
+
+function isDemoPhone(phone: string): boolean {
+  const e = env();
+  return /^\d{4}$/.test(e.DEMO_OTP_CODE) && e.DEMO_OTP_PHONES.includes(phone);
+}
+
 export async function requestOtp(
   app: FastifyInstance,
   input: { phone: string; app: 'customer' | 'pilot' },
+  ctx: { ip?: string } = {},
 ) {
+  const e = env();
   const phone = normalizePhone(input.phone);
-  const code = String(randomInt(1000, 9999));
+  const demoPhone = isDemoPhone(phone);
+  // Allowlisted QA / Play-review numbers get the fixed code and no SMS; every other number gets a random one.
+  const code = demoPhone ? e.DEMO_OTP_CODE : randomInt(1000, 10000).toString();
   const now = Date.now();
-  const expiresAt = new Date(now + 5 * 60_000);
+  const expiresAt = new Date(now + OTP_TTL_MS);
+  const cooldownMs = e.OTP_RESEND_COOLDOWN_SEC * 1000;
 
-  // Per-phone throttle: at most OTP_MAX_REQUESTS_PER_HOUR codes per phone+app per hour. Re-requesting a code
-  // resets the 5-guess budget, so without this cap an attacker could request/guess in a loop forever.
+  assertIpAllowed(ctx.ip, now);
+
+  // Per-phone throttle: resend cooldown + at most OTP_MAX_REQUESTS_PER_HOUR codes per phone+app per hour.
+  // Re-requesting a code resets the 5-guess budget, so without this cap an attacker could request/guess forever
+  // (and bots could drain SMS credits).
   const existing = await OtpChallenge.findOne({ phone, app: input.app });
+  let challengeId: unknown;
   if (existing?.windowStartedAt && now - existing.windowStartedAt.getTime() < OTP_WINDOW_MS) {
+    const filter: Record<string, unknown> = { _id: existing._id, requestCount: { $lt: OTP_MAX_REQUESTS_PER_HOUR } };
+    if (cooldownMs > 0) {
+      filter.$or = [{ lastSentAt: { $exists: false } }, { lastSentAt: null }, { lastSentAt: { $lte: new Date(now - cooldownMs) } }];
+    }
     const updated = await OtpChallenge.findOneAndUpdate(
-      { _id: existing._id, requestCount: { $lt: OTP_MAX_REQUESTS_PER_HOUR } },
-      { $set: { codeHash: hashOtp(code), expiresAt, attempts: 0 }, $inc: { requestCount: 1 } },
+      filter,
+      { $set: { codeHash: hashOtp(code), expiresAt, attempts: 0, lastSentAt: new Date(now) }, $inc: { requestCount: 1 } },
       { returnDocument: 'after' },
     );
-    if (!updated) throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429);
+    if (!updated) {
+      const latest = await OtpChallenge.findById(existing._id);
+      if (latest && latest.requestCount >= OTP_MAX_REQUESTS_PER_HOUR) {
+        const retryAfterSec = Math.max(1, Math.ceil(((latest.windowStartedAt?.getTime() ?? now) + OTP_WINDOW_MS - now) / 1000));
+        throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429, { retryAfterSec });
+      }
+      const sentAt = latest?.lastSentAt?.getTime() ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((sentAt + cooldownMs - now) / 1000));
+      throw new AppError('OTP_COOLDOWN', `Please wait ${retryAfterSec}s before requesting another OTP.`, 429, { retryAfterSec });
+    }
+    challengeId = updated._id;
   } else {
     await OtpChallenge.deleteMany({ phone, app: input.app });
-    await OtpChallenge.create({
+    const created = await OtpChallenge.create({
       phone,
       app: input.app,
       codeHash: hashOtp(code),
       expiresAt,
       requestCount: 1,
       windowStartedAt: new Date(now),
+      lastSentAt: new Date(now),
     });
+    challengeId = created._id;
   }
 
-  await sendOtpSms(phone, code, app.log);
+  if (!demoPhone) {
+    try {
+      await sendOtpSms(phone, code, app.log);
+    } catch (err) {
+      // The user got nothing: do not make them wait out the resend cooldown.
+      await OtpChallenge.updateOne({ _id: challengeId }, { $unset: { lastSentAt: 1 } });
+      throw err;
+    }
+  }
 
-  const payload: { expiresInSec: number; debugCode?: string } = { expiresInSec: 300 };
-  // TEMPORARY (until SMS/DLT is live): always return the OTP so the app autofills it, in every environment.
-  // Set to false to restore the env-controlled behaviour.
-  const DEMO_ALWAYS_RETURN_OTP = true;
-  if (DEMO_ALWAYS_RETURN_OTP || env().ALLOW_OTP_DEBUG || env().DEMO_OTP_AUTOFILL) {
+  const payload: { expiresInSec: number; debugCode?: string } = { expiresInSec: OTP_TTL_MS / 1000 };
+  // The OTP is only ever echoed outside production, and only when a dev flag is explicitly on.
+  if (demoFlagsAllowed() && (e.ALLOW_OTP_DEBUG || e.DEMO_OTP_AUTOFILL)) {
     payload.debugCode = code;
   }
   return payload;
@@ -88,8 +151,8 @@ export async function verifyOtp(
   input: { phone: string; app: 'customer' | 'pilot'; code: string },
 ) {
   const phone = normalizePhone(input.phone);
-  if (env().DEMO_OTP_ANY_CODE) {
-    // TEMPORARY demo mode: any code logs in. Skips the challenge entirely.
+  if (env().DEMO_OTP_ANY_CODE && demoFlagsAllowed()) {
+    // Non-production demo mode only: any code logs in. Ignored in production.
     await OtpChallenge.deleteMany({ phone, app: input.app });
   } else {
     const challenge = await OtpChallenge.findOne({ phone, app: input.app }).sort({ createdAt: -1 });

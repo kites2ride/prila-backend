@@ -196,6 +196,8 @@ const otpChallengeSchema = new Schema(
     /** OTP requests for this phone in the current hour window (throttle: re-requesting must not reset guesses forever). */
     requestCount: { type: Number, default: 1 },
     windowStartedAt: { type: Date, default: () => new Date() },
+    /** When the last SMS went out (resend cooldown). Cleared if the send failed so the user can retry at once. */
+    lastSentAt: { type: Date },
   },
   { timestamps: true },
 );

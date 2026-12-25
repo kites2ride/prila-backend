@@ -113,10 +113,34 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((v) => v === 'true' || v === '1'),
-  SMS_PROVIDER: z.string().optional().default(''),
-  SMS_API_KEY: z.string().optional().default(''),
-  SMS_SENDER_ID: z.string().optional().default(''),
-  SMS_TEMPLATE_OTP: z.string().optional().default(''),
+  /** OTP SMS transport. 'console' = no HTTP call (dev/test, logs only outside production); 'msg91' = MSG91 Flow API. */
+  SMS_PROVIDER: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v), z.enum(['console', 'msg91']).default('console')),
+  MSG91_FLOW_URL: z.string().url().default('https://control.msg91.com/api/v5/flow'),
+  /** Required when SMS_PROVIDER=msg91. Server-side secret: never logged, never sent to the apps. */
+  MSG91_AUTH_KEY: z.string().optional().default(''),
+  /** DLT-approved Flow template id; its variable is literally `number` (4-digit OTP). Required when SMS_PROVIDER=msg91. */
+  MSG91_TEMPLATE_ID: z.string().optional().default(''),
+  /**
+   * Explicit QA / Play-Store-review allowlist: these numbers (comma list) skip SMS and always get DEMO_OTP_CODE.
+   * Real numbers are never affected.
+   */
+  DEMO_OTP_PHONES: z
+    .string()
+    .optional()
+    .default('')
+    .transform((s) =>
+      s
+        .split(',')
+        .map((o) => o.replace(/\D/g, ''))
+        .filter(Boolean)
+        .map((d) => (d.length === 10 ? `+91${d}` : `+${d}`)),
+    ),
+  /** 4-digit fixed code for DEMO_OTP_PHONES only. */
+  DEMO_OTP_CODE: z.string().optional().default(''),
+  /** Minimum seconds between OTP requests for the same phone (matches the app's resend timer). 0 disables (tests only). */
+  OTP_RESEND_COOLDOWN_SEC: z.coerce.number().int().min(0).max(600).default(30),
+  /** Max OTP requests per client IP per hour (SMS-pumping guard). */
+  OTP_IP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1000000).default(30),
   R2_ACCOUNT_ID: z.string().optional().default(''),
   R2_ACCESS_KEY_ID: z.string().optional().default(''),
   R2_SECRET_ACCESS_KEY: z.string().optional().default(''),
@@ -149,6 +173,14 @@ const envSchema = z.object({
   PILOT_APP_DOWNLOAD_URL: z.string().url().default('https://prila.example.com/pilot'),
   CUSTOMER_APP_DOWNLOAD_URL: z.string().url().default('https://prila.example.com/app'),
 }).superRefine((e, ctx) => {
+  if (e.SMS_PROVIDER === 'msg91') {
+    for (const name of ['MSG91_AUTH_KEY', 'MSG91_TEMPLATE_ID'] as const) {
+      if (!e[name].trim()) ctx.addIssue({ code: 'custom', path: [name], message: `${name} is required when SMS_PROVIDER=msg91` });
+    }
+  }
+  if (e.DEMO_OTP_PHONES.length > 0 && !/^\d{4}$/.test(e.DEMO_OTP_CODE)) {
+    ctx.addIssue({ code: 'custom', path: ['DEMO_OTP_CODE'], message: 'DEMO_OTP_CODE must be exactly 4 digits when DEMO_OTP_PHONES is set' });
+  }
   if (e.NODE_ENV !== 'production') return;
   const weak = weakSecretReason(e.JWT_SECRET);
   if (weak) ctx.addIssue({ code: 'custom', path: ['JWT_SECRET'], message: `JWT_SECRET ${weak} in production` });
@@ -200,6 +232,9 @@ let cached: Env | null = null;
 export function loadEnv(overrides?: Record<string, string | undefined>): Env {
   const source = { ...process.env, ...overrides };
   const parsed = envSchema.safeParse(source);
+  if (parsed.success && parsed.data.NODE_ENV === 'production' && parsed.data.SMS_PROVIDER !== 'msg91') {
+    console.warn('[env] WARNING: NODE_ENV=production but SMS_PROVIDER is not "msg91": real users will NOT receive OTP SMS.');
+  }
   if (!parsed.success) {
     const msg = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`Invalid environment: ${msg}`);

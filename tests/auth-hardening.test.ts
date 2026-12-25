@@ -47,6 +47,8 @@ function setAdmins(map: Record<string, string>) {
     JWT_SECRET: JWT,
     ADMIN_LOGINS: JSON.stringify(map),
     ALLOW_OTP_DEBUG: 'true',
+    OTP_RESEND_COOLDOWN_SEC: '0', // suites log the same phone in repeatedly; tests/otp-sms.test.ts covers the cooldown
+    OTP_IP_MAX_PER_HOUR: '100000',
     PAYOUT_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
     LOG_LEVEL: 'silent',
     R2_ACCOUNT_ID: '',

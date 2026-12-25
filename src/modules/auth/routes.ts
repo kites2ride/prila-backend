@@ -21,7 +21,7 @@ export async function authRoutes(app: FastifyInstance) {
     config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
     handler: async (req, reply) => {
       const body = otpRequestSchema.parse(req.body);
-      const data = await authService.requestOtp(app, body);
+      const data = await authService.requestOtp(app, body, { ip: req.ip });
       return reply.send(ok(data));
     },
   });

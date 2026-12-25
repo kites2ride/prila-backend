@@ -90,6 +90,8 @@ export function setupTestApp() {
       JWT_SECRET: 'test-jwt-secret-key-32chars!!',
       ADMIN_LOGINS: JSON.stringify({ 'ops@prila.local': 'adminpass' }),
       ALLOW_OTP_DEBUG: 'true',
+      OTP_RESEND_COOLDOWN_SEC: '0', // suites log the same phone in repeatedly; tests/otp-sms.test.ts covers the cooldown
+      OTP_IP_MAX_PER_HOUR: '100000',
       PAYOUT_ENC_KEY: Buffer.alloc(32, 7).toString('base64'),
       CORS_ORIGINS: 'http://localhost:5173',
       LOG_LEVEL: 'silent',
