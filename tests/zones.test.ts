@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Types } from 'mongoose';
 import { AdminAuditLog, City, ConfigSingleton, FareRule, Zone } from '../src/modules/app/model.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
@@ -429,10 +429,15 @@ describe('zones: admin', () => {
   });
 
   describe('pilot city follows the pilot', () => {
+    // Time really passes between pings (the server rejects a recordedAt far in the future), so move the clock.
+    const t0 = Date.now();
+    afterEach(() => vi.useRealTimers());
     function ping(token: string, at: LatLng, minutesLater: number) {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0 + minutesLater * 60_000);
       return app.inject({
         method: 'POST', url: '/api/v1/pilot/location', headers: { authorization: `Bearer ${token}` },
-        payload: { ...at, recordedAt: Date.now() + minutesLater * 60_000 },
+        payload: { ...at, recordedAt: Date.now() },
       });
     }
 

@@ -56,6 +56,12 @@ const envSchema = z.object({
   QUOTE_TOKEN_SECRET: z.string().optional().default(''),
   /** Optional dedicated key for ride-start PIN hashes (HMAC). Unset: derived from JWT_SECRET with domain separation. */
   RIDE_PIN_HMAC_KEY: z.string().optional().default(''),
+  /**
+   * HMAC key for the deleted-account phone history (`HMAC-SHA256(+91XXXXXXXXXX, pepper)`; raw phones are never stored there).
+   * Required (>=32, distinct from JWT_SECRET) in production. NEVER rotate it: every deleted-number lockout and one-time
+   * restore count is keyed by it, and a new pepper silently forgets them all.
+   */
+  PHONE_HISTORY_PEPPER: z.string().optional().default(''),
   JWT_ACCESS_TTL: z.string().default('15m'),
   JWT_REFRESH_TTL: z.string().default('30d'),
   JWT_ADMIN_TTL: z.string().default('8h'),
@@ -194,6 +200,8 @@ const envSchema = z.object({
   /** First-run seed for the SupportConfig singleton (admin edits it afterwards). */
   SUPPORT_PHONE: z.string().optional().default(''),
   SUPPORT_WHATSAPP: z.string().optional().default(''),
+  /** First-run seed for the customer support email (account-restore requests, Help). Admin can change it afterwards. */
+  SUPPORT_EMAIL: z.string().trim().email().or(z.literal('')).default('support@prila.in'),
   /** base64 of 32 random bytes (`openssl rand -base64 32`). Encrypts pilot bank account numbers (AES-256-GCM). */
   PAYOUT_ENC_KEY: z.string().optional().default(''),
   /** Referral rules (trips, rewards, coupon %, validity) live in the ReferralSettings document, edited in the admin panel. */
@@ -229,6 +237,16 @@ const envSchema = z.object({
       ctx.addIssue({ code: 'custom', path: [name], message: `${name} must differ from JWT_SECRET` });
     }
   }
+  {
+    const v = e.PHONE_HISTORY_PEPPER;
+    if (v.length < 32) {
+      ctx.addIssue({ code: 'custom', path: ['PHONE_HISTORY_PEPPER'], message: 'PHONE_HISTORY_PEPPER must be set to at least 32 characters in production' });
+    } else if (weakSecretReason(v)) {
+      ctx.addIssue({ code: 'custom', path: ['PHONE_HISTORY_PEPPER'], message: `PHONE_HISTORY_PEPPER ${weakSecretReason(v)} in production` });
+    } else if (v === e.JWT_SECRET) {
+      ctx.addIssue({ code: 'custom', path: ['PHONE_HISTORY_PEPPER'], message: 'PHONE_HISTORY_PEPPER must differ from JWT_SECRET' });
+    }
+  }
   if (e.SHARE_TOKEN_SECRET && e.SHARE_TOKEN_SECRET === e.QUOTE_TOKEN_SECRET) {
     ctx.addIssue({ code: 'custom', path: ['QUOTE_TOKEN_SECRET'], message: 'QUOTE_TOKEN_SECRET must differ from SHARE_TOKEN_SECRET' });
   }
@@ -257,6 +275,7 @@ const envSchema = z.object({
   // Outside production: deterministic, domain-separated dev fallbacks (never the raw JWT secret).
   SHARE_TOKEN_SECRET: e.SHARE_TOKEN_SECRET || deriveDevSecret(e.JWT_SECRET, 'prila:share-token:v1'),
   QUOTE_TOKEN_SECRET: e.QUOTE_TOKEN_SECRET || deriveDevSecret(e.JWT_SECRET, 'prila:quote-token:v1'),
+  PHONE_HISTORY_PEPPER: e.PHONE_HISTORY_PEPPER || deriveDevSecret(e.JWT_SECRET, 'prila:phone-history:v1'),
   R2_PRIVATE_BUCKET: e.R2_PRIVATE_BUCKET || e.R2_BUCKET,
 }));
 

@@ -12,6 +12,7 @@ async function prodBase(): Promise<Record<string, string>> {
     JWT_SECRET: 'prod-jwt-secret-0123456789-abcdefghijklmnop',
     SHARE_TOKEN_SECRET: 'prod-share-secret-0123456789-abcdefghijklm',
     QUOTE_TOKEN_SECRET: 'prod-quote-secret-0123456789-abcdefghijklm',
+    PHONE_HISTORY_PEPPER: 'prod-phone-pepper-0123456789-abcdefghijklm',
     PAYOUT_ENC_KEY: Buffer.alloc(32, 1).toString('base64'),
     ADMIN_LOGINS: JSON.stringify({ 'a@b.c': await hashPassword('a-long-admin-pass') }),
     R2_ACCOUNT_ID: '',

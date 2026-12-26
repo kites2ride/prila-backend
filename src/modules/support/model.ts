@@ -11,6 +11,8 @@ const supportConfigSchema = new Schema(
     pilotSupportWhatsApp: { type: String, default: '' },
     customerSupportPhone: { type: String, default: '' },
     customerSupportWhatsApp: { type: String, default: '' },
+    /** Customer support email (Help, account-restore requests). Empty = falls back to SUPPORT_EMAIL. */
+    customerSupportEmail: { type: String, default: '' },
     /** National emergency number shown on the rider SOS sheet. Digits only; never empty (falls back to 112). */
     emergencyNumber: { type: String, default: '112' },
     /** Optional ops phone to alert on a live SOS (+91…). Empty = none. */

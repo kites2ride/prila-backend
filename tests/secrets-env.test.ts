@@ -14,6 +14,7 @@ async function prodBase(): Promise<Record<string, string>> {
     JWT_SECRET: JWT,
     SHARE_TOKEN_SECRET: SHARE,
     QUOTE_TOKEN_SECRET: QUOTE,
+    PHONE_HISTORY_PEPPER: 'prod-phone-pepper-0123456789-abcdefghijklm',
     PAYOUT_ENC_KEY: Buffer.alloc(32, 1).toString('base64'),
     ADMIN_LOGINS: JSON.stringify({ 'a@b.c': await hashPassword('a-long-admin-pass') }),
     R2_ACCOUNT_ID: '',
@@ -60,6 +61,14 @@ describe('production secrets', () => {
     const b = await prodBase();
     expect(tryLoad({ ...b, SHARE_TOKEN_SECRET: '' })).toContain('SHARE_TOKEN_SECRET');
     expect(tryLoad({ ...b, QUOTE_TOKEN_SECRET: 'x'.repeat(31) })).toContain('QUOTE_TOKEN_SECRET');
+  });
+
+  it('requires PHONE_HISTORY_PEPPER in production (missing, short, same as JWT)', async () => {
+    const b = await prodBase();
+    expect(tryLoad({ ...b, PHONE_HISTORY_PEPPER: '' })).toContain('PHONE_HISTORY_PEPPER');
+    expect(tryLoad({ ...b, PHONE_HISTORY_PEPPER: 'x'.repeat(31) })).toContain('PHONE_HISTORY_PEPPER');
+    expect(tryLoad({ ...b, PHONE_HISTORY_PEPPER: JWT })).toContain('PHONE_HISTORY_PEPPER must differ');
+    expect(tryLoad({ ...b, NODE_ENV: 'development', PHONE_HISTORY_PEPPER: '' })).toBeNull();
   });
 
   it('requires all three secrets to differ', async () => {

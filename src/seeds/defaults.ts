@@ -68,8 +68,8 @@ export const defaultSupport = supportValueSchema.parse({
   phone: '',
   whatsapp: '',
   sosNumbers: ['112'],
-  termsUrl: '',
-  privacyUrl: '',
+  termsUrl: 'https://prila.in/terms',
+  privacyUrl: 'https://prila.in/privacy',
 });
 export const defaultMaintenance = maintenanceValueSchema.parse({ enabled: false });
 export const defaultHomePromo = homePromoValueSchema.parse({});

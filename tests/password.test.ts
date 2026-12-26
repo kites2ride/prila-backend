@@ -54,6 +54,7 @@ describe('production env', () => {
     JWT_SECRET: 'prod-jwt-secret-0123456789-abcdefghijklmnop',
     SHARE_TOKEN_SECRET: 'prod-share-secret-0123456789-abcdefghijklm',
     QUOTE_TOKEN_SECRET: 'prod-quote-secret-0123456789-abcdefghijklm',
+    PHONE_HISTORY_PEPPER: 'prod-phone-pepper-0123456789-abcdefghijklm',
     NODE_ENV: 'production',
     R2_ACCOUNT_ID: '',
     R2_BUCKET: '',

@@ -37,12 +37,12 @@ export const CUSTOMER_FLAGS: FlagMeta[] = [
   { key: 'collect_cancel_dues_on_next_ride', label: 'Collect cancel dues', description: 'Collect unpaid cancellation fees on the next ride.', default: false, risk: 'money' },
   { key: 'referrals', label: 'Referrals', description: 'Referral programme.', default: false },
   { key: 'scheduled_rides', label: 'Scheduled rides', description: 'Book a ride for later.', default: false },
-  { key: 'chat', label: 'In-ride chat', description: 'Chat between rider and pilot.', default: false },
+  { key: 'chat', label: 'In-ride chat', description: 'Text chat between rider and pilot until the trip starts. Works only when also ON in the Pilot app config.', default: false },
 ];
 
 export const PILOT_FLAGS: FlagMeta[] = [
   { key: 'wallet', label: 'Wallet', description: 'Pilot wallet and earnings screens.', default: true, risk: 'money' },
-  { key: 'chat', label: 'In-ride chat', description: 'Chat between pilot and rider.', default: false },
+  { key: 'chat', label: 'In-ride chat', description: 'Text chat between pilot and rider until the trip starts. Works only when also ON in the Customer app config.', default: false },
 ];
 
 export const APP_CONFIG_LIMITS = {

@@ -89,12 +89,10 @@ export async function runBatchOffer(
 
   if (!candidates.length) {
     emitRider(app, String(ride.riderId), 'dispatch:matching', { rideId, waiting: true });
-    setTimeout(() => {
-      void (async () => {
-        const cur = await Ride.findById(rideId).select('status dispatchGen').lean();
-        if (cur?.status === 'searching' && (cur.dispatchGen ?? 0) === gen) await runBatchOffer(app, rideId);
-      })();
-    }, cfg.researchDelaySec * 1000);
+    scheduleDispatch(app, cfg.researchDelaySec * 1000, async () => {
+      const cur = await Ride.findById(rideId).select('status dispatchGen').lean();
+      if (cur?.status === 'searching' && (cur.dispatchGen ?? 0) === gen) await runBatchOffer(app, rideId);
+    });
     return;
   }
 
@@ -161,14 +159,8 @@ export async function runBatchOffer(
     candidateCount: candidates.length,
   });
 
-  setTimeout(() => {
-    void onBatchTimeout(
-      app,
-      rideId,
-      candidates.map((c) => c.pilotId),
-      gen,
-    );
-  }, cfg.offerTimeoutSec * 1000 + 200);
+  const offeredIds = candidates.map((c) => c.pilotId);
+  scheduleDispatch(app, cfg.offerTimeoutSec * 1000 + 200, () => onBatchTimeout(app, rideId, offeredIds, gen));
 }
 
 type OfferRide = {
@@ -212,6 +204,26 @@ export async function pendingOfferPayload(pilotId: string, now = Date.now()) {
   const { estimatePilotNetPaise } = await import('../ledger/service.js');
   const pilotNetPaise = await estimatePilotNetPaise(ride).catch(() => null);
   return buildOfferPayload(ride, ride.acceptDeadlineAt, cfg.offerTimeoutSec, pilotNetPaise);
+}
+
+/**
+ * Dispatch timers (offer timeout, re-search). Tracked so a closing app clears them instead of letting
+ * them hit a closed database, and failures are logged rather than left as unhandled rejections.
+ */
+const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
+export function scheduleDispatch(app: FastifyInstance, ms: number, task: () => Promise<unknown>) {
+  const t = setTimeout(() => {
+    pendingTimers.delete(t);
+    task().catch((err) => app.log.warn({ err }, 'dispatch timer failed'));
+  }, ms);
+  pendingTimers.add(t);
+}
+
+/** On app close: drop every scheduled dispatch timer. A stopping process loses them anyway; the ride sweeper closes rides left searching. */
+export function clearDispatchTimers() {
+  for (const t of pendingTimers) clearTimeout(t);
+  pendingTimers.clear();
 }
 
 async function onBatchTimeout(

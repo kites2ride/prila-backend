@@ -10,6 +10,7 @@ import { adminResetRideCode, getRiderRidePin, regenerateRiderRidePin } from './r
 import { adminRiderRideHistory, riderRidesQuery } from './riderRideHistory.js';
 import { deleteRiderAccount } from './riderAccount.js';
 import { deletePilotAccount } from './pilotAccount.js';
+import { adminLookupDeletedPhone, adminRestoreAccount } from './phoneHistory.js';
 import { emitToRider } from '../rides/service.js';
 import * as authService from './service.js';
 
@@ -18,6 +19,26 @@ const adminRidersQuery = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
+
+/** Indian mobile, any common spelling (+91 / 91 / 0 prefix, spaces, dashes) -> +91XXXXXXXXXX (the OTP login form). */
+const adminPhoneField = z
+  .string()
+  .trim()
+  .max(20)
+  .transform((v, ctx) => {
+    let d = v.replace(/\D/g, '');
+    if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
+    else if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+    if (!/^[6-9]\d{9}$/.test(d)) {
+      ctx.addIssue({ code: 'custom', message: 'Enter a valid 10-digit Indian mobile number' });
+      return z.NEVER;
+    }
+    return authService.normalizePhone(d);
+  });
+const adminDeletedLookupSchema = z.object({ phone: adminPhoneField });
+const adminRestoreSchema = z
+  .object({ phone: adminPhoneField.optional(), riderId: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid rider id').optional() })
+  .refine((o) => Boolean(o.phone) !== Boolean(o.riderId), { message: 'Provide either phone or riderId' });
 
 export async function authRoutes(app: FastifyInstance) {
   // Per-IP route limits are loose on purpose: carrier CGNAT puts many real users behind one IP. Per-phone limits
@@ -99,6 +120,29 @@ export async function authRoutes(app: FastifyInstance) {
   app.get('/admin/riders', { preHandler: authenticateAdmin }, async (req, reply) => {
     const q = adminRidersQuery.parse(req.query);
     return reply.send(ok(await listRidersForAdmin(q.search, q.page, q.limit)));
+  });
+
+  /**
+   * Restore deleted account (lookup). POST so the phone stays out of URLs / access logs. The phone is hashed server-side;
+   * `{ found: false }` when the number has no deletion history.
+   */
+  app.post('/admin/riders/deleted-lookup', {
+    preHandler: authenticateAdmin,
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const body = adminDeletedLookupSchema.parse(req.body);
+      return reply.send(ok(await adminLookupDeletedPhone(body.phone)));
+    },
+  });
+
+  /** One-time restore of a deleted customer account (by phone or riderId). 409 RESTORE_LIMIT_REACHED after the first. Audited. */
+  app.post('/admin/riders/restore', {
+    preHandler: authenticateAdmin,
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const body = adminRestoreSchema.parse(req.body);
+      return reply.send(ok(await adminRestoreAccount(req.user.sub, body)));
+    },
   });
 
   /** Customers page: one rider's ride history (newest first) with all-time totals. */

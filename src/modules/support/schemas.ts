@@ -66,6 +66,8 @@ export const supportConfigUpdateSchema = z
     pilotSupportWhatsApp: phoneField,
     customerSupportPhone: phoneField,
     customerSupportWhatsApp: phoneField,
+    /** '' = fall back to the SUPPORT_EMAIL env default. */
+    customerSupportEmail: z.string().trim().toLowerCase().max(120).email('Enter a valid email address').or(z.literal('')),
     emergencyNumber: emergencyField,
     sosNotifyPhone: optionalPhoneField,
     supportHoursEn: hoursField,

@@ -40,6 +40,7 @@ import {
   releaseOfferOnCancel,
   releaseOtherOffers,
   runBatchOffer,
+  scheduleDispatch,
 } from '../dispatch/index.js';
 import { locationStore } from '../dispatch/locationStore.js';
 import { dispatchStats } from '../dispatch/stats.js';
@@ -700,9 +701,7 @@ async function offerBatchLegacy(app: FastifyInstance, rideId: string) {
       return;
     }
     await Ride.updateOne({ _id: rideId }, { $set: { matchingAttempt: attempt } });
-    setTimeout(() => {
-      void offerBatchLegacy(app, rideId);
-    }, 3000);
+    scheduleDispatch(app, 3000, () => offerBatchLegacy(app, rideId));
     return;
   }
 
@@ -739,9 +738,7 @@ async function offerBatchLegacy(app: FastifyInstance, rideId: string) {
     ),
   );
 
-  setTimeout(() => {
-    void onOfferTimeoutLegacy(app, rideId);
-  }, matching.acceptTimeoutSec * 1000 + 200);
+  scheduleDispatch(app, matching.acceptTimeoutSec * 1000 + 200, () => onOfferTimeoutLegacy(app, rideId));
 }
 
 async function onOfferTimeoutLegacy(app: FastifyInstance, rideId: string) {
@@ -1963,6 +1960,27 @@ export async function senderContact(pilotId: string, rideId: string) {
   if (!rider?.phone) throw new AppError('NOT_FOUND', 'Sender number not available', 404);
   await Ride.updateOne({ _id: rideId }, { $inc: { senderContactViews: 1 } });
   return { name: rider.name ?? null, phone: rider.phone };
+}
+
+/* ───────────────────────── passenger ride: call the rider ───────────────────────── */
+
+/** Pickup stages only: the rider's number is gone once the trip starts (or ends / is cancelled). */
+export const RIDER_CONTACT_STATUSES = ['pilot_assigned', 'pilot_arriving', 'pilot_arrived'];
+
+/**
+ * Rider's phone for the assigned pilot of a passenger ride, so they can call before pickup.
+ * Never part of the ride payload; fetched on tap. Real number (no masking yet).
+ */
+export async function riderContact(pilotId: string, rideId: string) {
+  const ride = await Ride.findOne({ _id: rideId, pilotId });
+  if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);
+  if (ride.serviceType === 'parcel') throw new AppError('FORBIDDEN', 'Use sender contact for parcels', 403);
+  if (!RIDER_CONTACT_STATUSES.includes(ride.status)) {
+    throw new AppError('RIDE_STATE_INVALID', 'Only before the trip starts', 409);
+  }
+  const rider = await Rider.findById(ride.riderId).select('phone').lean();
+  if (!rider?.phone) throw new AppError('NOT_FOUND', 'Rider number not available', 404);
+  return { phone: rider.phone };
 }
 
 /* ───────────────────────── rider: who is coming ───────────────────────── */

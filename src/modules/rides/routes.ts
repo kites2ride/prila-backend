@@ -219,6 +219,12 @@ export async function rideRoutes(app: FastifyInstance) {
     return reply.send(ok(await rideService.senderContact(req.user.sub, id)));
   });
 
+  /** Passenger ride: the rider's number, before the trip starts only. */
+  app.get('/pilot/rides/:id/rider-contact', { preHandler: authenticatePilot }, async (req, reply) => {
+    const id = (req.params as { id: string }).id;
+    return reply.send(ok(await rideService.riderContact(req.user.sub, id)));
+  });
+
   app.post('/pilot/rides/:id/rate', { preHandler: authenticatePilot }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = rateSchema.parse(req.body);

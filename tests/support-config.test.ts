@@ -21,8 +21,9 @@ describe('support config', () => {
     expect(res.headers['cache-control']).toBe('public, max-age=300');
     const d = res.json().data;
     expect(Object.keys(d).sort()).toEqual([
-      'customerSupportPhone', 'customerSupportWhatsApp', 'emergencyNumber', 'pilotSupportPhone', 'pilotSupportWhatsApp', 'supportHoursEn', 'supportHoursTe', 'supportPhone', 'supportWhatsapp',
+      'customerSupportPhone', 'customerSupportWhatsApp', 'emergencyNumber', 'pilotSupportPhone', 'pilotSupportWhatsApp', 'supportEmail', 'supportHoursEn', 'supportHoursTe', 'supportPhone', 'supportWhatsapp',
     ]);
+    expect(d.supportEmail).toBe('support@prila.in');
     expect(d.supportHoursEn).toBe('8:00 AM – 10:00 PM');
     expect(d.emergencyNumber).toBe('112');
     expect(d.supportPhone).toBe('');

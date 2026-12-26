@@ -1,15 +1,31 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { ok } from '../../lib/envelope.js';
-import { authenticateAdmin } from '../../plugins/auth.js';
+import { assertTokenClaims, authenticateAdmin, isRefreshToken } from '../../plugins/auth.js';
 import { bootstrapQuerySchema, configKeySchema, patchConfigSchema } from './schemas.js';
 import { appConfigMeta } from './configMeta.js';
 import { typedConfigMeta } from './settingsCatalog.js';
 import * as appService from './service.js';
 
+/**
+ * Bootstrap stays public. When a valid rider access token is attached, the rider id is used only for per-user promo
+ * audiences ("new users only"). A missing, expired or wrong token is ignored, never an error.
+ */
+async function optionalRiderId(req: FastifyRequest): Promise<string | undefined> {
+  if (!req.headers.authorization) return undefined;
+  try {
+    await req.jwtVerify();
+    assertTokenClaims(req.user);
+    if (isRefreshToken(req.user) || req.user.typ !== 'access') return undefined;
+    return req.user.sub;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function appRoutes(app: FastifyInstance) {
   app.get('/app/bootstrap', async (req, reply) => {
     const query = bootstrapQuerySchema.parse(req.query);
-    const data = await appService.bootstrap(query);
+    const data = await appService.bootstrap(query, { riderId: await optionalRiderId(req) });
     return reply.send(ok(data));
   });
 

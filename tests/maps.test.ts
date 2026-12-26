@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { env } from '../src/config/env.js';
 import { City, ConfigSingleton, FareRule } from '../src/modules/app/model.js';
 import { Ride } from '../src/modules/rides/model.js';
+import { roundToRupeePaise } from '../src/modules/rides/fare.js';
 import { Rider } from '../src/modules/auth/model.js';
 import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 
@@ -127,16 +128,35 @@ describe('maps: autocomplete', () => {
       sessionToken: SESSION,
       languageCode: 'en',
       includedRegionCodes: ['in'],
-      locationBias: { circle: { center: { latitude: 17.9689, longitude: 79.5941 }, radius: 20000 } },
     });
+    // Known city: hard-limited to a box around it first (Places only restricts by rectangle).
+    expect(body.locationBias).toBeUndefined();
+    const box = body.locationRestriction.rectangle;
+    expect(box.low.latitude).toBeLessThan(17.9689);
+    expect(box.high.latitude).toBeGreaterThan(17.9689);
+    expect(box.low.longitude).toBeLessThan(79.5941);
+    expect(box.high.longitude).toBeGreaterThan(79.5941);
   });
 
-  it('biases around the user location when given', async () => {
+  it('falls back to the soft city bias when nothing nearby matches', async () => {
+    let n = 0;
+    google((url, init) => (n++ === 0 ? { json: {} } : autocompleteOk(url, init)));
+    const t = await riderToken();
+    const res = await get(`/maps/autocomplete?q=hanamkonda&sessionToken=${SESSION}`, t);
+    expect(res.json().data.suggestions).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    const body = JSON.parse(String(calls[1]!.init.body));
+    expect(body.locationRestriction).toBeUndefined();
+    expect(body.locationBias).toEqual({ circle: { center: { latitude: 17.9689, longitude: 79.5941 }, radius: 20000 } });
+  });
+
+  it('restricts around the user location when given', async () => {
     google(autocompleteOk);
     const t = await riderToken();
     await get(`/maps/autocomplete?q=kazipet&sessionToken=${SESSION}&lat=18.0145&lng=79.4876`, t);
-    const body = JSON.parse(String(calls[0]!.init.body));
-    expect(body.locationBias.circle.center).toEqual({ latitude: 18.0145, longitude: 79.4876 });
+    const box = JSON.parse(String(calls[0]!.init.body)).locationRestriction.rectangle;
+    expect((box.low.latitude + box.high.latitude) / 2).toBeCloseTo(18.0145, 4);
+    expect((box.low.longitude + box.high.longitude) / 2).toBeCloseTo(79.4876, 4);
   });
 
   it('rate limits per user from config', async () => {
@@ -305,7 +325,8 @@ describe('maps: route inside /rides/estimate', () => {
     expect((calls[0]!.init.headers as Record<string, string>)['X-Goog-FieldMask']).toContain('routes.staticDuration');
     const fare = res.json().data.fare;
     expect(fare).toMatchObject({ timePaise: 3300, trafficExtraSec: 720, reasons: ['traffic'] });
-    expect(fare.totalPaise - fare.normalFarePaise).toBe(1200 + 500); // +₹12 traffic, + platform fee
+    // +₹12 traffic on the normal fare, rounded to whole rupees, then the platform fee.
+    expect(fare.totalPaise).toBe(roundToRupeePaise(fare.normalFarePaise + 1200) + 500);
   });
 
   it('placeholder drop name is replaced by the reverse-geocoded place and saved on the ride', async () => {

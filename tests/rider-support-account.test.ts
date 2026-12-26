@@ -124,7 +124,10 @@ describe('DELETE /rider/account', () => {
 
     const res = await app.inject({ method: 'DELETE', url: `${API}/rider/account`, headers: a.h });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ ok: true, data: { deleted: true } });
+    expect(res.json()).toEqual({
+      ok: true,
+      data: { deleted: true, canRequestRestore: true, restoreLimitReached: false, supportEmail: 'support@prila.in' },
+    });
 
     const r = await Rider.findById(a.riderId).lean();
     expect(r).toMatchObject({ isDeleted: true, status: 'deleted', savedPlaces: [], devices: [] });
@@ -142,8 +145,13 @@ describe('DELETE /rider/account', () => {
     // Deleting twice is rejected.
     expect((await app.inject({ method: 'DELETE', url: `${API}/rider/account`, headers: a.h })).statusCode).toBe(401);
 
-    // Same phone signs up fresh: a different, new account.
-    const again = await login();
-    expect(again.riderId).not.toBe(a.riderId);
+    // The same phone can NOT sign up again: verify returns 403 ACCOUNT_DELETED (see tests/account-restore.test.ts).
+    const r2 = await app.inject({ method: 'POST', url: `${API}/auth/otp/request`, payload: { phone: '9876500123', app: 'customer' } });
+    const v2 = await app.inject({
+      method: 'POST', url: `${API}/auth/otp/verify`,
+      payload: { phone: '9876500123', app: 'customer', code: r2.json().data.debugCode },
+    });
+    expect(v2.statusCode).toBe(403);
+    expect(v2.json().error.code).toBe('ACCOUNT_DELETED');
   });
 });

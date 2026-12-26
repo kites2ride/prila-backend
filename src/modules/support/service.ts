@@ -12,6 +12,7 @@ type SupportDoc = {
   pilotSupportWhatsApp: string;
   customerSupportPhone: string;
   customerSupportWhatsApp: string;
+  customerSupportEmail?: string;
   emergencyNumber?: string;
   sosNotifyPhone?: string;
   supportHoursEn: string;
@@ -27,6 +28,7 @@ function serialize(d: SupportDoc) {
     pilotSupportWhatsApp: d.pilotSupportWhatsApp,
     customerSupportPhone: d.customerSupportPhone,
     customerSupportWhatsApp: d.customerSupportWhatsApp,
+    customerSupportEmail: emailOf(d),
     emergencyNumber: d.emergencyNumber || DEFAULT_EMERGENCY,
     sosNotifyPhone: d.sosNotifyPhone ?? '',
     supportHoursEn: d.supportHoursEn,
@@ -34,6 +36,15 @@ function serialize(d: SupportDoc) {
     updatedByAdminId: d.updatedByAdminId ?? null,
     updatedAt: d.updatedAt ?? null,
   };
+}
+
+function emailOf(d: Pick<SupportDoc, 'customerSupportEmail'>): string {
+  return d.customerSupportEmail || env().SUPPORT_EMAIL;
+}
+
+/** Customer support email for account-restore requests (configured value, else SUPPORT_EMAIL). */
+export async function getCustomerSupportEmail(): Promise<string> {
+  return emailOf(await getOrSeed());
 }
 
 /** Returns the singleton, creating it from SUPPORT_PHONE / SUPPORT_WHATSAPP on first use (race-safe upsert). */
@@ -71,6 +82,7 @@ export async function getPublicSupportConfig() {
     // Flat keys for the customer app's pre-login Help sheet / SOS screen (sosNotifyPhone stays private to Admin).
     supportPhone: d.customerSupportPhone,
     supportWhatsapp: d.customerSupportWhatsApp.replace(/\D/g, ''),
+    supportEmail: emailOf(d),
     emergencyNumber: d.emergencyNumber || DEFAULT_EMERGENCY,
   };
 }

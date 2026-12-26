@@ -9,6 +9,7 @@ import { startNudgeCron } from './modules/nudges/service.js';
 import { startCampaignScheduler } from './modules/push/scheduler.js';
 import { seedServiceConfigs } from './modules/services/service.js';
 import { ensureReferralSettings } from './modules/referrals/settings.js';
+import { ensureLegalUrls } from './modules/app/legalDefaults.js';
 import { ensureDefaultCoupons } from './modules/coupons/service.js';
 
 async function main() {
@@ -27,6 +28,7 @@ async function main() {
   log = app.log;
   await app.ready();
   await ensureReferralSettings();
+  await ensureLegalUrls(app.log);
   await ensureDefaultCoupons(app.log);
   await backfillRideIsActive(app.log);
   attachSocket(app);

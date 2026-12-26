@@ -1,3 +1,4 @@
+import { isRestoreUsed } from './phoneHistory.js';
 import { z } from 'zod';
 import { AppError } from '../../lib/errors.js';
 import { getAgeConfig } from '../app/service.js';
@@ -81,7 +82,12 @@ export function publicRiderProfile(rider: RiderLean, cfg: AgeConfig) {
 export async function getRiderProfile(riderId: string) {
   const [rider, cfg] = await Promise.all([Rider.findById(riderId).lean(), getAgeConfig()]);
   if (!rider) throw new AppError('NOT_FOUND', 'Rider not found', 404);
-  return { ...publicRiderProfile(rider, cfg), ...(await getReferralState('CUSTOMER', riderId)) };
+  return {
+    ...publicRiderProfile(rider, cfg),
+    ...(await getReferralState('CUSTOMER', riderId)),
+    // True once this phone's one-time restore was used: a further deletion is permanent (the delete dialog says so).
+    accountRestoreUsed: await isRestoreUsed(rider.phone),
+  };
 }
 
 export async function updateRiderProfile(riderId: string, body: z.infer<typeof riderProfileSchema>) {

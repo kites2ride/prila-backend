@@ -218,12 +218,12 @@ export const SUPPORT_FIELDS: FieldSpec[] = [
     placeholder: '112',
     risk: 'users',
   },
-  text('termsUrl', 'Terms & conditions URL', 'Opened from the apps. Must be an https:// link. Leave empty to hide.', 'Legal', 2048, {
+  text('termsUrl', 'Terms & conditions URL', 'Opened from the sign-in and About pages of both apps. Must be an https:// link. If left empty the apps open https://prila.in/terms.', 'Legal', 2048, {
     format: 'https-url',
     patternHint: 'Must be a valid https:// URL',
     placeholder: 'https://prila.in/terms',
   }),
-  text('privacyUrl', 'Privacy policy URL', 'Opened from the apps. Must be an https:// link. Leave empty to hide.', 'Legal', 2048, {
+  text('privacyUrl', 'Privacy policy URL', 'Opened from the sign-in and About pages of both apps. Must be an https:// link. If left empty the apps open https://prila.in/privacy.', 'Legal', 2048, {
     format: 'https-url',
     patternHint: 'Must be a valid https:// URL',
     placeholder: 'https://prila.in/privacy',

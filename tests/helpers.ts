@@ -178,7 +178,9 @@ export function setupTestApp() {
         const { Coupon, CouponRedemption } = await import('../src/modules/coupons/model.js');
         const { AdCampaign } = await import('../src/modules/ads/model.js');
         const { SupportTicket } = await import('../src/modules/support/model.js');
+        const { PhoneHistory } = await import('../src/modules/auth/phoneHistory.js');
         await Promise.all([
+          PhoneHistory.deleteMany({}),
           Coupon.deleteMany({}),
           AdCampaign.deleteMany({}),
           SupportTicket.deleteMany({}),

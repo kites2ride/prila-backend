@@ -15,6 +15,7 @@ import { assertTokenClaims } from '../../plugins/auth.js';
 import { sendOtpSms } from './sms.js';
 import { isCustomerProfileComplete } from './riderProfile.js';
 import { generateCode } from '../referrals/service.js';
+import { assertPhoneNotDeleted } from './phoneHistory.js';
 
 /** Best effort at signup; /referrals/me creates the code lazily if this ever fails. */
 async function ensureReferralCode(kind: 'CUSTOMER' | 'PILOT', userId: string) {
@@ -33,7 +34,7 @@ function hashOtp(code: string): string {
   return createHash('sha256').update(code).digest('hex');
 }
 
-function normalizePhone(phone: string): string {
+export function normalizePhone(phone: string): string {
   const digits = phone.replace(/\D/g, '');
   if (digits.length === 10) return `+91${digits}`;
   if (phone.startsWith('+')) return phone;
@@ -140,7 +141,7 @@ function demoFlagsAllowed(): boolean {
   return env().NODE_ENV !== 'production';
 }
 
-function isDemoPhone(phone: string): boolean {
+export function isDemoPhone(phone: string): boolean {
   const e = env();
   return /^\d{4}$/.test(e.DEMO_OTP_CODE) && e.DEMO_OTP_PHONES.includes(phone);
 }
@@ -286,6 +287,8 @@ export async function verifyOtp(
   }
 
   if (input.app === 'customer') {
+    // Deleted-number lockout: checked only here, after the code is proven, so it cannot be used to enumerate phones.
+    await assertPhoneNotDeleted(phone);
     let rider = await Rider.findOne({ phone });
     let created = false;
     if (!rider) {

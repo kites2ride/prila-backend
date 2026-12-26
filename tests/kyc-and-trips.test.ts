@@ -469,4 +469,29 @@ describe('parcels: pay at pickup or pay at drop', () => {
     expect((await call(who.token, 'GET', `/pilot/rides/${rideId}/sender-contact`)).statusCode).toBe(403);
     expect((await call(notWho.token, 'GET', `/pilot/rides/${rideId}/sender-contact`)).statusCode).toBe(404);
   });
+
+  it('rider contact: passenger rides, assigned pilot, pickup stages only; never in the ride payload', async () => {
+    const p = await onlinePilot('Ravi', 'TS03AB0009');
+    const stranger = await onlinePilot('Kiran', 'TS03AB0010');
+    const { rideId, otp, riderPhone } = await bookRide('bike');
+    const who = (await call(p.token, 'GET', '/pilot/rides/offers')).json().data.items.length ? p : stranger;
+    const notWho = who === p ? stranger : p;
+    await call(who.token, 'POST', `/pilot/rides/${rideId}/accept`, { idempotencyKey: 'acc-9-xyz' });
+
+    expect((await call(who.token, 'GET', `/pilot/rides/${rideId}/rider-contact`)).json().data).toEqual({ phone: riderPhone });
+    expect((await call(notWho.token, 'GET', `/pilot/rides/${rideId}/rider-contact`)).statusCode).toBe(404);
+    expect(JSON.stringify((await call(who.token, 'GET', `/pilot/rides/${rideId}`)).json().data)).not.toContain(riderPhone);
+
+    await call(who.token, 'POST', `/pilot/rides/${rideId}/arrived`);
+    expect((await call(who.token, 'GET', `/pilot/rides/${rideId}/rider-contact`)).statusCode).toBe(200);
+
+    expect((await call(who.token, 'POST', `/pilot/rides/${rideId}/start`, { otp, idempotencyKey: 'start-9-xyz' })).statusCode).toBe(200);
+    expect((await call(who.token, 'GET', `/pilot/rides/${rideId}/rider-contact`)).statusCode).toBe(409);
+
+    // Parcels keep using sender-contact.
+    const parcel = await bookRide('parcel', 'pickup');
+    const pw = (await call(p.token, 'GET', '/pilot/rides/offers')).json().data.items.length ? p : stranger;
+    await call(pw.token, 'POST', `/pilot/rides/${parcel.rideId}/accept`, { idempotencyKey: 'acc-10-xyz' });
+    expect((await call(pw.token, 'GET', `/pilot/rides/${parcel.rideId}/rider-contact`)).statusCode).toBe(403);
+  });
 });

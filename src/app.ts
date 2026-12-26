@@ -31,6 +31,8 @@ import { referralRoutes } from './modules/referrals/routes.js';
 import { serviceConfigRoutes } from './modules/services/routes.js';
 import { adsRoutes } from './modules/ads/routes.js';
 import { supportRoutes } from './modules/support/routes.js';
+import { chatRoutes } from './modules/chat/routes.js';
+import { clearDispatchTimers } from './modules/dispatch/batchOffer.js';
 import { uploadsRoot } from './modules/ads/storage.js';
 import fastifyStatic from '@fastify/static';
 import { mkdirSync } from 'node:fs';
@@ -173,9 +175,11 @@ export async function buildApp(opts?: { logger?: boolean }) {
       await api.register(serviceConfigRoutes);
       await api.register(adsRoutes);
       await api.register(supportRoutes);
+      await api.register(chatRoutes);
     },
     { prefix: '/api/v1' },
   );
+  app.addHook('onClose', async () => clearDispatchTimers());
 
   initFcm(app.log);
 

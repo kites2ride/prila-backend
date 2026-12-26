@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { Types } from 'mongoose';
 import { configCache } from '../../lib/cache.js';
 import { effectiveDocsByVehicle } from '../kyc/docs.js';
 import { buildCityTopic } from '../push/topics.js';
@@ -23,6 +25,7 @@ import { serviceAreaFor } from '../zones/service.js';
 import { getMapsConfig } from '../maps/config.js';
 import { getDispatchConfig } from '../dispatch/config.js';
 import { DEFAULT_AGE_CONFIG, type AgeConfig } from '../auth/age.js';
+import { Ride } from '../rides/model.js';
 
 type ConfigKey = z.infer<typeof configKeySchema>;
 type BootstrapQuery = z.infer<typeof bootstrapQuerySchema>;
@@ -204,30 +207,86 @@ type PromoSlot = {
   [k: string]: unknown;
 };
 
-/** Server-side gate: schedule window + city audience. Apps get `{ enabled: false }` when not live. */
-function activePromo(raw: unknown, cityId: string | undefined, now = Date.now()) {
+/** Who is asking, for per-user promo audiences. Empty when the bootstrap call carries no valid rider token. */
+export type PromoViewer = { riderId?: string };
+
+/** Stable JSON (sorted keys) so the same promo always hashes to the same key. */
+function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v as Record<string, unknown>)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/**
+ * Version key of a promo slot: changes whenever Admin edits or replaces anything in it, so app-side
+ * frequency capping (once / daily / weekly dismissals) starts over for the new promo.
+ */
+export function promoKey(slot: PromoSlot): string {
+  return createHash('sha256').update(stableJson(slot)).digest('hex').slice(0, 16);
+}
+
+/** True when this rider has never finished a trip (same rule as new-user coupons). */
+async function isNewRider(riderId: string): Promise<boolean> {
+  if (!Types.ObjectId.isValid(riderId)) return false;
+  const done = await Ride.exists({ riderId: new Types.ObjectId(riderId), status: { $in: ['completed', 'paid'] } });
+  return !done;
+}
+
+/**
+ * Server-side gate: on/off, schedule window, city audience and the "new users only" audience.
+ * Apps get `{ enabled: false }` when the promo is not live for this viewer.
+ * Dates are absolute instants (ISO with offset; Admin converts IST input), so comparing epoch ms has no UTC/IST
+ * skew: live from `startsAt` inclusive until just before `endsAt`.
+ */
+export async function activePromo(
+  raw: unknown,
+  cityId: string | undefined,
+  viewer: PromoViewer = {},
+  now = Date.now(),
+) {
   const off = { enabled: false };
   const slot = raw as PromoSlot | undefined;
   if (!slot || slot.enabled !== true) return off;
-  if (slot.startsAt && now < Date.parse(slot.startsAt)) return off;
-  if (slot.endsAt && now >= Date.parse(slot.endsAt)) return off;
+  if (slot.startsAt) {
+    const from = Date.parse(slot.startsAt);
+    if (Number.isNaN(from) || now < from) return off;
+  }
+  if (slot.endsAt) {
+    const until = Date.parse(slot.endsAt);
+    if (Number.isNaN(until) || now >= until) return off;
+  }
   if (slot.audience === 'city' && !(cityId && slot.cityIds?.includes(cityId))) return off;
+  // New users only: needs a signed-in rider with zero completed trips. No rider context → not shown.
+  if (slot.audience === 'new' && !(viewer.riderId && (await isNewRider(viewer.riderId)))) return off;
   const { startsAt: _s, endsAt: _e, cityIds: _c, ...publicFields } = slot;
-  return publicFields;
+  return { ...publicFields, key: promoKey(slot) };
 }
 
-export async function bootstrap(query: BootstrapQuery) {
+export async function bootstrap(query: BootstrapQuery, viewer: PromoViewer = {}) {
+  // The shared part is cached per app/platform/build/location; the promo is per viewer, so it is added after.
   const cacheKey = `bootstrap:${query.app}:${query.platform}:${query.build}:${query.lat ?? ''}:${query.lng ?? ''}`;
-  const cached = configCache.get<unknown>(cacheKey);
-  if (cached) return cached;
+  let base = configCache.get<Awaited<ReturnType<typeof buildBootstrapBase>>>(cacheKey);
+  if (!base) {
+    base = await buildBootstrapBase(query);
+    configCache.set(cacheKey, base);
+  }
+  const promo = await getSingleton('home_promo');
+  const promoValue = (promo?.value ?? {}) as Record<string, unknown>;
+  return { ...base, promo: await activePromo(promoValue[query.app], base.city?.id, viewer) };
+}
 
-  const [customerCfg, pilotCfg, matching, support, maintenance, promo] = await Promise.all([
+async function buildBootstrapBase(query: BootstrapQuery) {
+  const [customerCfg, pilotCfg, matching, support, maintenance] = await Promise.all([
     getSingleton('app_config_customer'),
     getSingleton('app_config_pilot'),
     getSingleton('matching'),
     getSingleton('support'),
     getSingleton('maintenance'),
-    getSingleton('home_promo'),
   ]);
 
   const appCfg = query.app === 'customer' ? customerCfg : pilotCfg;
@@ -254,9 +313,7 @@ export async function bootstrap(query: BootstrapQuery) {
     enabled: boolean;
     message?: string;
   };
-  const promoValue = (promo?.value ?? {}) as Record<string, unknown>;
-
-  const payload = {
+  return {
     version: appCfg?.version ?? 1,
     maintenance: {
       enabled: Boolean(maintenanceValue.enabled),
@@ -314,7 +371,6 @@ export async function bootstrap(query: BootstrapQuery) {
       query.app === 'pilot'
         ? effectiveDocsByVehicle(appValue.kycDocumentsByVehicle as Parameters<typeof effectiveDocsByVehicle>[0])
         : undefined,
-    promo: activePromo(promoValue[query.app], city ? String(city._id) : undefined),
     location:
       query.app === 'pilot'
         ? {
@@ -323,9 +379,6 @@ export async function bootstrap(query: BootstrapQuery) {
           }
         : undefined,
   };
-
-  configCache.set(cacheKey, payload);
-  return payload;
 }
 
 export async function writeAudit(actor: string, action: string, meta?: unknown) {
