@@ -1,15 +1,10 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { HEAVY_QUERY_MAX_MS } from '../../lib/db.js';
 import { ok } from '../../lib/envelope.js';
 import { AppError } from '../../lib/errors.js';
 import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
-import {
-  NEARBY_DEFAULT_RADIUS_KM,
-  NEARBY_MAX_RADIUS_KM,
-  NEARBY_SERVICE_TYPES,
-  countShaktiPilotsNearby,
-  findNearbyPilots,
-  toPublicNearby,
-} from './nearby.js';
+import { NEARBY_SERVICE_TYPES, findNearbyPilots, shakthiPilotNearby, snapToShakthiGrid, toPublicNearby } from './nearby.js';
+import { shakthiVisibleAt } from '../shakthi/service.js';
 import { Ride } from '../rides/model.js';
 import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
 import { dispatchStats } from './stats.js';
@@ -29,19 +24,37 @@ const nearbyQuery = z.object({
   lat: z.coerce.number().min(-90).max(90),
   lng: z.coerce.number().min(-180).max(180),
   serviceType: z.enum(NEARBY_SERVICE_TYPES),
-  radiusKm: z.coerce.number().positive().max(NEARBY_MAX_RADIUS_KM).default(NEARBY_DEFAULT_RADIUS_KM),
+  // `radiusKm` from older apps is ignored: the radius is fixed on the server (NEARBY_RADIUS_KM).
 });
 
 export async function dispatchRoutes(app: FastifyInstance) {
-  /** Rider map: up to 12 idle pilots near a point for one service type. */
-  app.get('/pilots/nearby', { preHandler: authenticateRider }, async (req, reply) => {
-    const q = nearbyQuery.parse(req.query);
-    const [pilots, shaktiPilotsNearbyCount] = await Promise.all([
-      findNearbyPilots(q),
-      countShaktiPilotsNearby(q),
-    ]);
-    return reply.send(ok({ pilots: toPublicNearby(pilots, req.user.sub), shaktiPilotsNearbyCount }));
-  });
+  /**
+   * Rider map: up to 12 idle pilots near a point for one service type. `shaktiPilotsNearbyCount` is 1 when a woman
+   * pilot is around and 0 otherwise (never the real count), and always 0 for a rider who cannot book Shakthi here.
+   */
+  app.get(
+    '/pilots/nearby',
+    {
+      preHandler: authenticateRider,
+      // Per rider (keyed after auth). The app polls every 6 s, so 30 a minute leaves room for screen changes.
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: '1 minute',
+          hook: 'preHandler',
+          keyGenerator: (req: FastifyRequest) => (req.user?.sub ? `nearby:${req.user.sub}` : `nearby-ip:${req.ip}`),
+        },
+      },
+    },
+    async (req, reply) => {
+      const q = nearbyQuery.parse(req.query);
+      const [pilots, shakthi] = await Promise.all([
+        findNearbyPilots(q),
+        shakthiVisibleAt(req.user.sub, snapToShakthiGrid(q)).then((visible) => visible && shakthiPilotNearby(q)),
+      ]);
+      return reply.send(ok({ pilots: toPublicNearby(pilots, req.user.sub), shaktiPilotsNearbyCount: shakthi ? 1 : 0 }));
+    },
+  );
 
   /** City live map (admin, polled every 5 s): pilots, live rides, counts. */
   app.get('/admin/dispatch/live', { preHandler: authenticateAdmin }, async (req, reply) => {
@@ -91,8 +104,8 @@ export async function dispatchRoutes(app: FastifyInstance) {
     const [searching, activeRides, noPilot, completed] = await Promise.all([
       Ride.countDocuments({ status: 'searching' }),
       Ride.countDocuments({ status: { $in: ACTIVE_PILOT_STATUSES } }), // a pilot is on the trip
-      Ride.countDocuments({ status: 'no_pilot_found', createdAt: { $gte: since } }),
-      Ride.countDocuments({ status: { $in: ['completed', 'paid'] }, createdAt: { $gte: since } }),
+      Ride.countDocuments({ status: 'no_pilot_found', createdAt: { $gte: since } }).maxTimeMS(HEAVY_QUERY_MAX_MS),
+      Ride.countDocuments({ status: { $in: ['completed', 'paid'] }, createdAt: { $gte: since } }).maxTimeMS(HEAVY_QUERY_MAX_MS),
     ]);
     const stats = dispatchStats.summary();
     return reply.send(

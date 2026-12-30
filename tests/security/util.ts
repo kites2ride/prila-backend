@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { Ride } from '../../src/modules/rides/model.js';
 import { Types } from 'mongoose';
 import { app } from '../helpers.js';
+import { env } from '../../src/config/env.js';
 
 export const TEST_SECRET = 'test-jwt-secret-key-32chars!!'; // same dummy value helpers.ts loads
 export const OID = '64b0000000000000000000aa';
@@ -45,6 +46,30 @@ export async function login(kind: 'customer' | 'pilot', phone: string) {
 export async function adminToken(): Promise<string> {
   const r = await api('POST', '/admin/login', { body: { email: 'ops@prila.local', password: 'adminpass' } });
   return r.body.data.accessToken as string;
+}
+
+/** The payout destination is the saved one, never the request body: a pilot needs it before any payout request. */
+export async function saveUpi(token: string) {
+  const r = await api('PUT', '/pilot/payout', { token, body: { method: 'upi', upiId: 'ravi.k@okaxis' } });
+  if (r.status !== 200) throw new Error(`saving the payout UPI failed ${r.status} ${r.raw}`);
+}
+
+/**
+ * Runs `fn` with dummy object storage switched on (helpers.ts turns storage off, so presign would stop at 503 before
+ * the checks worth probing). Presigning is a local HMAC: no bucket exists and nothing leaves the machine.
+ */
+export async function withDummyR2(fn: () => Promise<void>) {
+  const e = env();
+  const before = { ...e };
+  Object.assign(e, {
+    R2_ACCOUNT_ID: 'dummyaccount', R2_ACCESS_KEY_ID: 'dummykey', R2_SECRET_ACCESS_KEY: 'dummysecret',
+    R2_BUCKET: 'dummy-public', R2_PRIVATE_BUCKET: 'dummy-private', R2_PUBLIC_BASE_URL: 'https://cdn.invalid',
+  });
+  try {
+    await fn();
+  } finally {
+    Object.assign(e, before);
+  }
 }
 
 const b64 = (o: unknown) => Buffer.from(typeof o === 'string' ? o : JSON.stringify(o)).toString('base64url');
@@ -102,6 +127,10 @@ export const PUBLIC = new Set([
   'POST /auth/otp/request',
   'POST /auth/otp/verify',
   'POST /auth/refresh',
+  'POST /auth/logout', // proves itself with the refresh token in the body
+  'GET /ads/active',
+  'GET /public/referral-config',
+  'GET /public/support-config',
   'POST /admin/login',
 ]);
 

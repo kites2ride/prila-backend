@@ -1,5 +1,5 @@
 import type { FastifyBaseLogger } from 'fastify';
-import cron from 'node-cron';
+import cron, { type ScheduledTask } from 'node-cron';
 import { Pilot, Rider } from '../auth/model.js';
 import { Ride } from '../rides/model.js';
 import { blockedUserIds, isQuietHours, ruleCooldownMs, sendNudge, type NudgeOutcome } from '../push/notificationService.js';
@@ -7,6 +7,7 @@ import { NudgeRule, RideSearchSession } from './model.js';
 import { Types } from 'mongoose';
 
 let started = false;
+let task: ScheduledTask | undefined;
 
 export async function listNudges() {
   const items = await NudgeRule.find().sort({ createdAt: -1 }).lean();
@@ -41,7 +42,7 @@ export function startNudgeCron(log: FastifyBaseLogger) {
   if (started) return;
   started = true;
   // node-cron v4: `noOverlap` skips a tick while the previous run is still going.
-  cron.schedule(
+  task = cron.schedule(
     NUDGE_CRON,
     () => {
       void runNudges(log).catch((err) => log.warn({ err }, 'nudge cron failed'));
@@ -49,6 +50,12 @@ export function startNudgeCron(log: FastifyBaseLogger) {
     { timezone: 'Asia/Kolkata', noOverlap: true },
   );
   log.info({ schedule: NUDGE_CRON, tz: 'Asia/Kolkata' }, 'Nudge cron scheduled');
+}
+
+export async function stopNudgeCron(): Promise<void> {
+  await task?.stop();
+  task = undefined;
+  started = false;
 }
 
 type Rule = { code: string; title: string; body: string; deepLink?: string | null };

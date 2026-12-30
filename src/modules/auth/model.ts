@@ -75,6 +75,8 @@ const riderSchema = new Schema(
   },
   { timestamps: true },
 );
+/** Push-token registration and dead-token cleanup look accounts up by token. */
+riderSchema.index({ 'devices.pushToken': 1 }, { sparse: true });
 riderSchema.index({ referralCode: 1 }, { unique: true, partialFilterExpression: { referralCode: { $type: 'string' } } });
 
 const pilotSchema = new Schema(
@@ -186,6 +188,7 @@ const pilotSchema = new Schema(
 );
 
 pilotSchema.index({ location: '2dsphere' });
+pilotSchema.index({ 'devices.pushToken': 1 }, { sparse: true });
 pilotSchema.index({ referralCode: 1 }, { unique: true, partialFilterExpression: { referralCode: { $type: 'string' } } });
 
 const otpChallengeSchema = new Schema(
@@ -215,8 +218,12 @@ const otpPhoneLimitSchema = new Schema(
     phone: { type: String, required: true, unique: true },
     sendWindowStart: { type: Date },
     sendCount: { type: Number, default: 0 },
+    /** Last code sent past the daily send cap (one per hour is still allowed). */
+    overCapSentAt: { type: Date },
     failWindowStart: { type: Date },
     failCount: { type: Number, default: 0 },
+    /** Wrong-code cooldown (OTP_FAIL_LOCK_MINUTES) ends at this time. */
+    failLockedUntil: { type: Date },
     touchedAt: { type: Date, default: () => new Date() },
   },
   { timestamps: false },
@@ -226,8 +233,8 @@ const otpPhoneLimitSchema = new Schema(
 otpPhoneLimitSchema.index({ touchedAt: 1 }, { expireAfterSeconds: 2 * 86_400 });
 
 /**
- * Global OTP SMS budget: one doc per IST calendar day (`day` = YYYY-MM-DD), `count` = MSG91 sends claimed that day.
- * Shared by every API instance (OTP_GLOBAL_MAX_PER_DAY). Only ever changed with atomic conditional `$inc`s.
+ * Global OTP SMS counter: one doc per IST calendar day (`day` = YYYY-MM-DD), `count` = MSG91 sends that day.
+ * Shared by every API instance. Only drives the OTP_GLOBAL_MAX_PER_DAY alert; it never blocks a login.
  */
 const otpSmsDailyCounterSchema = new Schema(
   {

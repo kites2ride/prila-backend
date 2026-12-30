@@ -5,13 +5,16 @@ import { DeviceToken } from '../push/model.js';
 import { Ride } from '../rides/model.js';
 import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
 import { Pilot } from './model.js';
+import { SafetyAlert } from '../sos/model.js';
+import { rememberDeletedPilotPhone } from './phoneHistory.js';
 import { revokeAllRefreshTokens } from './service.js';
 
 /**
  * Play-Store account deletion for pilots. Mirrors `deleteRiderAccount`: soft delete + anonymise.
  * Personal data, push tokens and sessions go; the pilot row stays so rides, ledger entries, wallet,
  * payouts and ratings keep pointing at it (accounting / tax records). The phone is released
- * (`deleted:<id>`) so the number can sign up again as a brand-new pilot.
+ * (`deleted:<id>`) so the number can sign up again as a brand-new pilot, unless this pilot is suspended, paused for safety or
+ * has an open safety report: then the hashed number stays banned until ops clear it (phoneHistory.ts).
  *
  * Kept on purpose: KYC document storage keys + vehicle number (safety / regulatory retention for past
  * trips; private, admin-only) and the payout destination while a payout is still requested/approved
@@ -51,6 +54,16 @@ export async function deletePilotAccount(pilotId: string): Promise<void> {
     h3Cell: '',
   };
   if (!payoutPending) unset.payout = '';
+
+  const before = await Pilot.findById(pilotId).select('phone status safetyPaused').lean();
+  if (before && before.status !== 'deleted') {
+    const underReview =
+      before.status !== 'active' ||
+      before.safetyPaused === true ||
+      (await SafetyAlert.exists({ type: 'SHAKTHI_PILOT_MISMATCH', pilotId, status: 'open' })) !== null;
+    // Before the number is released: a failure here must not leave a banned number free.
+    await rememberDeletedPilotPhone(pilotId, before.phone, underReview);
+  }
 
   const res = await Pilot.updateOne(
     { _id: pilotId, status: { $ne: 'deleted' } },

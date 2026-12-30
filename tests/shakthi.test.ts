@@ -1,3 +1,4 @@
+import { Types } from 'mongoose';
 import { describe, expect, it } from 'vitest';
 import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 import { AdminAuditLog, City, FareRule } from '../src/modules/app/model.js';
@@ -159,9 +160,14 @@ describe('Prila Shakthi: dispatch filter', () => {
 });
 
 describe('Prila Shakthi: rider reports a pilot mismatch', () => {
-  it('is free, pauses the pilot, raises a high alert; Admin unpause restores the pilot', async () => {
+  it('is free, raises a high alert, pauses the pilot on the second rider\'s report; Admin unpause restores the pilot', async () => {
     const s = await setup();
     const pilot = await onlinePilot('9100000006', 'female');
+    // Another rider already reported this pilot (one report alone never takes a pilot offline: launch-safety.test.ts).
+    const { reportIdentityMismatch } = await import('../src/modules/shakthi/service.js');
+    const other = await login('9100000014', 'customer');
+    await reportIdentityMismatch(app, { rideId: String(new Types.ObjectId()), riderId: other.userId, pilotId: pilot.userId });
+    expect((await Pilot.findById(pilot.userId))!.safetyPaused).toBeFalsy();
     const rideId = await bookShakthi(s, 'shakthi-mismatch-1');
     expect((await Ride.findById(rideId))!.shakthiRequested).toBe(true);
     const acc = await accept(pilot.token, rideId, 'accept-key-1');
@@ -181,7 +187,7 @@ describe('Prila Shakthi: rider reports a pilot mismatch', () => {
     const paused = await Pilot.findById(pilot.userId);
     expect(paused!.safetyPaused).toBe(true);
     expect(paused!.online).toBe(false);
-    const alert = await SafetyAlert.findOne({ type: 'SHAKTHI_PILOT_MISMATCH' });
+    const alert = await SafetyAlert.findOne({ type: 'SHAKTHI_PILOT_MISMATCH', rideId });
     expect(alert).toMatchObject({ severity: 'high', status: 'open' });
     expect(String(alert!.rideId)).toBe(rideId);
     expect(String(alert!.pilotId)).toBe(pilot.userId);
@@ -189,7 +195,7 @@ describe('Prila Shakthi: rider reports a pilot mismatch', () => {
 
     // retry does not duplicate the alert
     await app.inject({ method: 'POST', url: `/api/v1/rides/${rideId}/cancel`, headers: auth(s.rider.token), payload: { reasonCode: 'PILOT_IDENTITY_MISMATCH' } });
-    expect(await SafetyAlert.countDocuments({ type: 'SHAKTHI_PILOT_MISMATCH' })).toBe(1);
+    expect(await SafetyAlert.countDocuments({ type: 'SHAKTHI_PILOT_MISMATCH' })).toBe(2);
 
     const goOnline = () =>
       app.inject({ method: 'POST', url: '/api/v1/pilot/online', headers: auth(pilot.token), payload: { online: true, ...PICKUP } });

@@ -28,64 +28,47 @@ export function maskPhone(phone: string): string {
   return d.length <= 4 ? '****' : `${d.slice(0, 2)}${'*'.repeat(d.length - 6 > 0 ? d.length - 6 : 2)}${d.slice(-4)}`;
 }
 
-const IST_OFFSET_MS = 330 * 60_000; // India has no DST: always UTC+05:30.
-
-/** IST calendar day `YYYY-MM-DD` (the global SMS budget's key) and the seconds until it ends. */
-function istDay(now: number): { day: string; secondsLeft: number } {
+/** IST calendar day `YYYY-MM-DD` (the global SMS counter's key). */
+function istDay(now: number): string {
   const [y, m, d] = istToday(new Date(now));
-  const day = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-  const nextMidnightUtc = Date.UTC(y, m - 1, d + 1) - IST_OFFSET_MS;
-  return { day, secondsLeft: Math.max(1, Math.ceil((nextMidnightUtc - now) / 1000)) };
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
-function globalLimitError(secondsLeft: number): AppError {
-  return new AppError('OTP_GLOBAL_LIMIT', 'OTP service is busy right now. Please try again later.', 429, { retryAfterSec: secondsLeft });
-}
-
-/** The global cap only guards real MSG91 spend: off for the console provider and when OTP_GLOBAL_MAX_PER_DAY=0. */
+/** The global counter only watches real MSG91 spend: off for the console provider and when OTP_GLOBAL_MAX_PER_DAY=0. */
 function globalCap(): number {
   const e = env();
   return e.SMS_PROVIDER === 'msg91' ? e.OTP_GLOBAL_MAX_PER_DAY : 0;
 }
 
 /**
- * Cheap read-only early check (no write) so a request is refused BEFORE it spends any per-phone budget once today's
- * global SMS cap is reached. The authoritative, atomic claim happens in `sendOtpSms`.
+ * Count one SMS against today's global threshold. Alert only: logging in must never stop for everybody because someone
+ * is pumping SMS, so reaching OTP_GLOBAL_MAX_PER_DAY logs an error (then again every further 10%) and the SMS still goes
+ * out. A counter failure is logged and ignored for the same reason.
+ * Returns the counted day key (for a refund), null when the counter is off or failed.
  */
-export async function assertGlobalSmsAvailable(log: FastifyBaseLogger, now = Date.now()): Promise<void> {
-  const max = globalCap();
-  if (max <= 0) return;
-  const { day, secondsLeft } = istDay(now);
-  const doc = await OtpSmsDailyCounter.findOne({ day }).select('count').lean();
-  if ((doc?.count ?? 0) >= max) {
-    log.warn({ provider: 'msg91', day, cap: max }, 'OTP global daily SMS cap reached: request refused before sending');
-    throw globalLimitError(secondsLeft);
-  }
-}
-
-/**
- * Atomically claim one unit of today's global SMS budget. Conditional `$inc` (count < max) on the day's doc; the
- * first claim of the day creates it (a duplicate-key race on the unique `day` just retries the `$inc`).
- * Returns the claimed day key (for a refund), null when the cap is off. Throws 429 OTP_GLOBAL_LIMIT when spent.
- */
-async function claimGlobalSms(log: FastifyBaseLogger, now: number): Promise<string | null> {
+async function countGlobalSms(log: FastifyBaseLogger, now: number): Promise<string | null> {
   const max = globalCap();
   if (max <= 0) return null;
-  const { day, secondsLeft } = istDay(now);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const inc = await OtpSmsDailyCounter.updateOne({ day, count: { $lt: max } }, { $inc: { count: 1 } });
-    if (inc.matchedCount === 1) return day;
-    try {
-      await OtpSmsDailyCounter.create({ day, count: 1 });
-      return day;
-    } catch (err) {
-      // Day doc already exists: either it is at the cap, or a parallel first claim just created it (retry the $inc).
-      if ((err as { code?: number }).code !== 11000) throw err;
+  const day = istDay(now);
+  try {
+    const inc = () =>
+      OtpSmsDailyCounter.findOneAndUpdate({ day }, { $inc: { count: 1 } }, { upsert: true, returnDocument: 'after' }).select('count').lean();
+    // Two first-ever sends of the day can race on the unique `day`: the doc exists on the retry.
+    const doc = await inc().catch((err: { code?: number }) => {
+      if (err.code !== 11000) throw err;
+      return inc();
+    });
+    const count = doc?.count ?? 0;
+    const step = Math.max(1, Math.floor(max / 10));
+    if (count >= max && (count - max) % step === 0) {
+      // Sanitized: no phone number, no OTP.
+      log.error({ event: 'otp_global_sms_alert', provider: 'msg91', day, count, threshold: max }, 'ALERT: OTP SMS sent today passed OTP_GLOBAL_MAX_PER_DAY. Logins still work; check for SMS pumping and the MSG91 balance.');
     }
+    return day;
+  } catch (err) {
+    log.error({ event: 'otp_global_sms_counter_failed', err: (err as Error).name }, 'Could not count the OTP SMS');
+    return null;
   }
-  // Sanitized: no phone number, no OTP.
-  log.warn({ provider: 'msg91', day, cap: max }, 'OTP global daily SMS cap reached: SMS not sent');
-  throw globalLimitError(secondsLeft);
 }
 
 /** Give a global unit back when MSG91 definitely did not send (best effort: never masks the real error). */
@@ -94,7 +77,7 @@ async function refundGlobalSms(day: string | null): Promise<void> {
   try {
     await OtpSmsDailyCounter.updateOne({ day, count: { $gt: 0 } }, { $inc: { count: -1 } });
   } catch {
-    /* the unit stays spent: errs on the safe side */
+    /* the unit stays counted */
   }
 }
 
@@ -105,8 +88,8 @@ function fail(log: FastifyBaseLogger, phone: string, reason: Record<string, unkn
 }
 
 /**
- * Sends the 4-digit OTP. `console` provider makes no HTTP call; `msg91` uses the Flow API (built-in fetch, 8s timeout),
- * after claiming one unit of the global daily SMS budget (OTP_GLOBAL_MAX_PER_DAY).
+ * Sends the login OTP. `console` provider makes no HTTP call; `msg91` uses the Flow API (built-in fetch, 8s timeout),
+ * after counting the SMS towards the global daily alert (OTP_GLOBAL_MAX_PER_DAY).
  */
 export async function sendOtpSms(
   phone: string,
@@ -123,7 +106,7 @@ export async function sendOtpSms(
   const mobiles = normalizeMsisdn(phone);
   if (!mobiles) fail(log, phone, { reason: 'invalid_phone' }, 502);
 
-  const globalDay = await claimGlobalSms(log, Date.now());
+  const globalDay = await countGlobalSms(log, Date.now());
 
   let res: Response;
   try {

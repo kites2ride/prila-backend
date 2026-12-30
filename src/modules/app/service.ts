@@ -23,7 +23,7 @@ import {
 import type { z } from 'zod';
 import { serviceAreaFor } from '../zones/service.js';
 import { getMapsConfig } from '../maps/config.js';
-import { getDispatchConfig } from '../dispatch/config.js';
+import { DISPATCH_CONFIG_CACHE_KEY, getDispatchConfig } from '../dispatch/config.js';
 import { DEFAULT_AGE_CONFIG, type AgeConfig } from '../auth/age.js';
 import { Ride } from '../rides/model.js';
 
@@ -133,6 +133,7 @@ export async function patchConfig(actor: string, key: ConfigKey, rawValue: unkno
   configCache.invalidate(`cfg:${key}`);
   configCache.invalidatePrefix('bootstrap:');
   configCache.invalidatePrefix('update:');
+  if (key === 'dispatch') configCache.invalidate(DISPATCH_CONFIG_CACHE_KEY);
   if (key === 'maintenance') configCache.invalidatePrefix('maintenance:'); // booking / go-online / dispatch gate (app/maintenance.ts)
 
   await AdminAuditLog.create({

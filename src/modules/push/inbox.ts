@@ -18,6 +18,9 @@ const notificationSchema = new Schema(
   { timestamps: true },
 );
 
+/** Inbox rows are deleted by MongoDB after 90 days. */
+notificationSchema.index({ createdAt: 1 }, { expireAfterSeconds: 90 * 86_400 });
+
 export const AppNotification = model('AppNotification', notificationSchema);
 
 export async function createInboxNotification(input: {

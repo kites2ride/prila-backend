@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadEnv, resetEnvCache } from '../src/config/env.js';
-import { bucketForKey, createPresignedUpload, signedGetUrl } from '../src/modules/uploads/service.js';
+import { bucketForKey, createPresignedUpload, pilotPhotoUrl, r2Client, signedGetUrl } from '../src/modules/uploads/service.js';
 import { presignSchema } from '../src/modules/uploads/schemas.js';
 
 const base = {
@@ -37,6 +37,22 @@ describe('uploads: private bucket + size cap', () => {
     expect(bucketForKey('kyc/p1/a.jpg')).toBe('priv-bucket');
     expect(bucketForKey('student/r1/a.jpg')).toBe('priv-bucket');
     expect(bucketForKey('banners/a.jpg')).toBe('pub-bucket');
+  });
+
+  it('uses one R2 client, and signs a pilot photo once per 45 minutes (the link itself lives 60)', async () => {
+    expect(r2Client()).toBe(r2Client());
+    vi.useFakeTimers({ now: new Date('2026-12-30T10:00:00Z'), toFake: ['Date'] });
+    try {
+      const first = (await pilotPhotoUrl('kyc/p1/photo.jpg'))!;
+      expect(new URL(first).searchParams.get('X-Amz-Expires')).toBe('3600');
+      vi.setSystemTime(new Date('2026-12-30T10:44:00Z'));
+      expect(await pilotPhotoUrl('kyc/p1/photo.jpg')).toBe(first);
+      expect(await pilotPhotoUrl('kyc/p1/new-photo.jpg')).not.toBe(first); // a replaced photo has a new key
+      vi.setSystemTime(new Date('2026-12-30T10:46:00Z'));
+      expect(await pilotPhotoUrl('kyc/p1/photo.jpg')).not.toBe(first);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('presigns KYC and student PUTs into the private bucket, banners into the public one', async () => {

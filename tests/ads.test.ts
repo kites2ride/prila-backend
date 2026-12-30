@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
 import { app, setupTestApp } from './helpers.js';
 import { AdCampaign } from '../src/modules/ads/model.js';
+import { call, newPilot, newRider } from './flow.js';
 
 setupTestApp();
 
@@ -186,13 +187,33 @@ describe('GET /ads/active + tracking', () => {
   it('atomically counts impressions and clicks', async () => {
     const t = await adminToken();
     const id = (await create(t)).json().data.id;
-    await Promise.all(
-      Array.from({ length: 10 }, () => app.inject({ method: 'POST', url: `/api/v1/ads/${id}/impression` })),
-    );
-    await app.inject({ method: 'POST', url: `/api/v1/ads/${id}/click` });
+    const rider = await newRider();
+    await Promise.all(Array.from({ length: 10 }, () => call(rider.token, 'POST', `/ads/${id}/impression`)));
+    await call(rider.token, 'POST', `/ads/${id}/click`);
     const doc = await AdCampaign.findById(id).lean();
     expect(doc).toMatchObject({ impressionsCount: 10, clicksCount: 1 });
-    expect((await app.inject({ method: 'POST', url: '/api/v1/ads/nope/click' })).statusCode).toBe(400);
+    expect((await call(rider.token, 'POST', '/ads/nope/click')).statusCode).toBe(400);
+  });
+
+  it('views and clicks count only for a signed-in rider, at most 30 a minute each', async () => {
+    const ad = await AdCampaign.create({ title: 'Ad', advertiserName: 'Shop', slot: 'HOME_BANNER', aspectRatio: '16:9', imageUrlEn: 'https://cdn.test/a.webp' });
+    const id = String(ad._id);
+    const pilot = await newPilot({}, false);
+    for (const kind of ['impression', 'click']) {
+      expect((await app.inject({ method: 'POST', url: `/api/v1/ads/${id}/${kind}` })).statusCode).toBe(401);
+      expect((await call(pilot.token, 'POST', `/ads/${id}/${kind}`)).statusCode).toBe(403);
+    }
+    expect(await AdCampaign.findById(id).lean()).toMatchObject({ impressionsCount: 0, clicksCount: 0 });
+    expect((await app.inject({ method: 'GET', url: '/api/v1/ads/active?slot=HOME_BANNER' })).statusCode).toBe(200); // still public
+
+    const rider = await newRider();
+    const codes: number[] = [];
+    for (let i = 0; i < 32; i++) codes.push((await call(rider.token, 'POST', `/ads/${id}/impression`)).statusCode);
+    expect(codes.filter((c) => c === 200)).toHaveLength(30);
+    expect(codes.slice(30)).toEqual([429, 429]);
+    // Another rider on the same IP is not affected.
+    expect((await call((await newRider()).token, 'POST', `/ads/${id}/impression`)).statusCode).toBe(200);
+    expect((await AdCampaign.findById(id).lean())!.impressionsCount).toBe(31);
   });
 });
 

@@ -98,7 +98,7 @@ describe('bulk approve', () => {
     const base = new Date('2026-01-01T00:00:00Z');
     const docs = await Rider.insertMany(
       Array.from({ length: n }, (_, i) => ({
-        phone: `98000000${String(i).padStart(2, '0')}`,
+        phone: `98000${String(i).padStart(5, '0')}`,
         studentStatus: 'pending',
         studentSubmittedAt: new Date(base.getTime() + i * 1000),
       })),
@@ -131,6 +131,15 @@ describe('bulk approve', () => {
     const all = await bulk(admin, { mode: 'all_pending' });
     expect(all.json().data.approvedCount).toBe(2);
     expect((await Rider.findById(ids[0]).lean())!.studentStatus).toBe('rejected');
+  });
+
+  it('all_pending: approves the 100 longest-waiting per call, the rest stay pending', async () => {
+    const admin = { authorization: `Bearer ${await adminToken()}` };
+    const ids = await seed(103);
+    expect((await bulk(admin, { mode: 'all_pending' })).json().data).toEqual({ approvedCount: 100, skippedCount: 0 });
+    const left = await Rider.find({ studentStatus: 'pending' }).sort({ studentSubmittedAt: 1 }).select('_id').lean();
+    expect(left.map((r) => String(r._id))).toEqual(ids.slice(100)); // the newest three
+    expect((await bulk(admin, { mode: 'all_pending' })).json().data).toEqual({ approvedCount: 3, skippedCount: 0 });
   });
 
   it('invalid payloads return 400, never 500', async () => {

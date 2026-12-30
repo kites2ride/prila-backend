@@ -3,7 +3,7 @@ import { setupTestApp } from '../helpers.js';
 import { Pilot, RefreshToken, Rider } from '../../src/modules/auth/model.js';
 import { AdminAuditLog } from '../../src/modules/app/model.js';
 import { LedgerEntry, PayoutRequest, PilotWallet } from '../../src/modules/ledger/model.js';
-import { adminToken, api, login, seedRide } from './util.js';
+import { adminToken, api, login, saveUpi, seedRide, withDummyR2 } from './util.js';
 
 setupTestApp();
 beforeAll(async () => {
@@ -76,8 +76,9 @@ describe('16. regression probes for the Batch 1 fixes', () => {
 
   it('payout: parallel "pay" of one payout debits the wallet exactly once', async () => {
     const p = await login('pilot', '9800000008');
+    await saveUpi(p.access);
     await PilotWallet.create({ pilotId: p.id, balancePaise: 5000, duesPaise: 0 } as never);
-    const pr = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000, method: 'upi', upiId: 'a@upi' } });
+    const pr = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000 } });
     expect(pr.status).toBe(200);
     const admin = await adminToken();
     const res = await Promise.all(Array.from({ length: 6 }, () => api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'pay' } })));
@@ -86,19 +87,20 @@ describe('16. regression probes for the Batch 1 fixes', () => {
     expect(await LedgerEntry.countDocuments({ type: 'payout', pilotId: p.id as never })).toBe(1);
     // a new payout can be requested once the previous one is paid (open flag cleared)
     await PilotWallet.updateOne({ pilotId: p.id as never }, { $set: { balancePaise: 3000 } });
-    expect((await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 3000, method: 'upi', upiId: 'a@upi' } })).status).toBe(200);
+    expect((await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 3000 } })).status).toBe(200);
   });
 
   it('payout: pay is refused when the balance is too low, and reject frees the pilot to request again', async () => {
     const p = await login('pilot', '9800000009');
+    await saveUpi(p.access);
     await PilotWallet.create({ pilotId: p.id, balancePaise: 5000, duesPaise: 0 } as never);
-    const pr = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000, method: 'upi', upiId: 'a@upi' } });
+    const pr = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000 } });
     await PilotWallet.updateOne({ pilotId: p.id as never }, { $set: { balancePaise: 100 } });
     const admin = await adminToken();
     expect((await api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'pay' } })).status).toBe(400);
     expect((await PilotWallet.findOne({ pilotId: p.id as never }).lean())!.balancePaise).toBe(100);
     expect((await api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'reject' } })).status).toBe(200);
-    expect((await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 100, method: 'upi', upiId: 'a@upi' } })).status).toBe(200);
+    expect((await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 100 } })).status).toBe(200);
   });
 
   it('SOS / report: your own ride works; a pilot can report their assigned ride; invalid id is 400', async () => {
@@ -111,7 +113,7 @@ describe('16. regression probes for the Batch 1 fixes', () => {
     expect((await api('POST', '/sos', { token: r.access, body: { rideId: 'nope' } })).status).toBe(400);
   });
 
-  it('presign: allow-listed folders/types only; extension comes from the content type; admin may use public folders', async () => {
+  it('presign: allow-listed folders/types only; extension comes from the content type; admin may use public folders', () => withDummyR2(async () => {
     const r = await login('customer', '9800000012');
     const p = await login('pilot', '9800000013');
     const admin = await adminToken();
@@ -124,14 +126,14 @@ describe('16. regression probes for the Batch 1 fixes', () => {
       [r.access, 'student/../kyc', 'image/png'], [r.access, 'Student', 'image/png'], [r.access, '/student', 'image/png'], [r.access, 'student//x', 'image/png'],
       [p.access, 'kyc', 'text/html'], [p.access, 'kyc', 'application/javascript'], [admin, 'uploads', 'text/html'], [admin, 'uploads/../kyc', 'image/png'], [admin, 'secret', 'image/png'],
     ] as const) {
-      const res = await api('POST', '/uploads/presign', { token: tok, body: { folder, contentType: type } });
+      const res = await api('POST', '/uploads/presign', { token: tok, body: { folder, contentType: type, sizeBytes: 1000 } });
       expect(res.status, `${folder} ${type}`).toBeGreaterThanOrEqual(400);
       expect(res.status, `${folder} ${type}`).toBeLessThan(500);
     }
     const a = await api('POST', '/uploads/presign', { token: admin, body: { folder: 'branding', contentType: 'image/webp', sizeBytes: 1000 } });
     expect(a.status).toBe(200);
     expect(a.body.data.key).toMatch(/^branding\/.+\.webp$/);
-  });
+  }));
 
   it('error mapping: bad JSON 400, oversized 413, rate limit 429, unknown route 404', async () => {
     const bad = await api('POST', '/auth/otp/request', { headers: { 'content-type': 'application/json' }, body: '{"x":' as never });

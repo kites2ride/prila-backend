@@ -17,7 +17,7 @@ export const PILOT_FAULT_REASONS = [
 
 export const RIDER_SIDE_REASONS = ['WRONG_LOCATION', 'PLAN_CHANGED', 'BOOKED_BY_MISTAKE', 'OTHER'] as const;
 
-/** Prila Shakthi only: "Pilot does not match photo / gender". Free, ends the ride, pauses the pilot for ops review. */
+/** Prila Shakthi only: "Pilot does not match photo / gender". Free, ends the ride, never matched again, ops alert (shakthi/service.ts). */
 export const SHAKTHI_MISMATCH_REASON = 'PILOT_IDENTITY_MISMATCH';
 
 export const RIDER_CANCEL_REASONS = [...PILOT_FAULT_REASONS, ...RIDER_SIDE_REASONS, SHAKTHI_MISMATCH_REASON] as const;
@@ -30,6 +30,8 @@ export const isPilotFaultReason = (code: string): boolean =>
 export const CANCEL_GRACE_SEC = 120;
 /** How long a pilot is kept away from a rider after a pilot-fault cancel. */
 export const REMATCH_BLOCK_MIN = 30;
+/** "Never again" for the TTL-indexed `expiresAt` (about 100 years). */
+const PERMANENT_BLOCK_MIN = 100 * 365 * 24 * 60;
 
 type FeeRide = {
   status: string;
@@ -75,6 +77,8 @@ export async function blockPilotForRider(input: {
   pilotId: string;
   rideId: string;
   reasonCode: string;
+  /** Wrong-pilot report: these two are never matched again. */
+  permanent?: boolean;
   now?: Date;
 }) {
   const now = input.now ?? new Date();
@@ -83,7 +87,7 @@ export async function blockPilotForRider(input: {
     pilotId: new Types.ObjectId(input.pilotId),
     rideId: new Types.ObjectId(input.rideId),
     reasonCode: input.reasonCode,
-    expiresAt: new Date(now.getTime() + REMATCH_BLOCK_MIN * 60_000),
+    expiresAt: new Date(now.getTime() + (input.permanent ? PERMANENT_BLOCK_MIN : REMATCH_BLOCK_MIN) * 60_000),
   });
 }
 

@@ -2,6 +2,11 @@ import { z } from 'zod';
 import { cityPricingSchema } from '../rides/pricing.js';
 import { checkPolygon } from '../zones/geo.js';
 
+/** Checked here so a malformed id is a 400, never a Mongoose CastError (500). */
+const cityId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid cityId');
+/** `?cityId=` on the zone / fare / commission lists; omitted = every city. */
+export const cityFilterSchema = z.object({ cityId: cityId.optional() });
+
 export const dateRangeSchema = z.object({
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -35,7 +40,7 @@ export const cityUpsertSchema = z.object({
 
 export const zoneUpsertSchema = z
   .object({
-    cityId: z.string().min(1),
+    cityId,
     name: z.string().trim().min(1).max(80),
     enabled: z.boolean().default(true),
     type: z.enum(['service', 'blocked']).default('service'),
@@ -68,7 +73,7 @@ export const servicePatchSchema = z.object({
 });
 
 export const fareUpsertSchema = z.object({
-  cityId: z.string().min(1),
+  cityId,
   serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics']),
   // Sane ceilings catch a rupees-vs-paise typo (e.g. 8000 instead of 80) before it prices a ride at 100x.
   baseFarePaise: z.number().int().min(0).max(100_000), // ≤ ₹1,000
@@ -87,7 +92,7 @@ export const fareUpsertSchema = z.object({
 });
 
 export const farePreviewSchema = z.object({
-  cityId: z.string().min(1),
+  cityId,
   serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics']),
   distanceM: z.number().nonnegative(),
   durationSec: z.number().nonnegative(),
@@ -99,7 +104,7 @@ export const farePreviewSchema = z.object({
 });
 
 export const commissionUpsertSchema = z.object({
-  cityId: z.string().min(1),
+  cityId,
   serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics', 'all']).default('all'),
   mode: z.enum(['percentage', 'fixed', 'subscription']),
   value: z.number().int().nonnegative(),

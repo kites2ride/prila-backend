@@ -6,6 +6,8 @@ import { ZodError } from 'zod';
 import { env } from './config/env.js';
 import { fail } from './lib/envelope.js';
 import { AppError, isAppError } from './lib/errors.js';
+import { LOG_REDACT, logSerializers } from './lib/logSafe.js';
+import { globalRateLimitMax, rateLimitKey } from './lib/rateLimit.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { appRoutes } from './modules/app/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
@@ -47,25 +49,8 @@ export async function buildApp(opts?: { logger?: boolean }) {
         ? false
         : {
             level: e.LOG_LEVEL,
-            redact: {
-              paths: [
-                'req.headers.authorization',
-                'password',
-                'otp',
-                'code',
-                'token',
-                'refreshToken',
-                'accessToken',
-                'phone',
-                'documentUrl',
-                'accountNumber',
-                'confirmAccountNumber',
-                'ifsc',
-                'upiId',
-                'location.coordinates',
-              ],
-              censor: '[REDACTED]',
-            },
+            redact: LOG_REDACT,
+            serializers: logSerializers,
           },
     // Only the configured proxies may set the client IP (X-Forwarded-For); see TRUST_PROXY_IPS.
     trustProxy: e.TRUST_PROXY_IPS,
@@ -77,10 +62,13 @@ export async function buildApp(opts?: { logger?: boolean }) {
     credentials: true,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
+  // Per account when signed in, per IP otherwise (see lib/rateLimit.ts): one carrier IP can hold hundreds of real users.
   await app.register(rateLimit, {
     global: true,
-    max: 300,
+    max: globalRateLimitMax,
     timeWindow: '1 minute',
+    keyGenerator: rateLimitKey(app),
+    cache: 20_000, // counters kept (LRU): riders + pilots + anonymous IPs active within a minute
   });
 
   await registerJwt(app);
@@ -150,6 +138,11 @@ export async function buildApp(opts?: { logger?: boolean }) {
 
   await app.register(
     async (api) => {
+      // Nothing from the API may be kept by a browser or proxy: most of it is personal. A public route that is safe to
+      // cache sets its own Cache-Control and keeps it.
+      api.addHook('onSend', async (_req, reply) => {
+        if (!reply.hasHeader('cache-control')) reply.header('cache-control', 'no-store');
+      });
       await api.register(healthRoutes);
       await api.register(authRoutes);
       await api.register(appRoutes);

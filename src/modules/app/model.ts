@@ -140,6 +140,9 @@ const auditSchema = new Schema(
   { timestamps: true },
 );
 
+/** Audit page: newest first. No TTL on purpose: the audit trail is kept. */
+auditSchema.index({ createdAt: -1 });
+
 export type ConfigSingletonDoc = InferSchemaType<typeof configSingletonSchema> & { _id: Types.ObjectId };
 
 export const ConfigSingleton = model('ConfigSingleton', configSingletonSchema);

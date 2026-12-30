@@ -2,10 +2,13 @@ import type { FastifyInstance } from 'fastify';
 import { Types } from 'mongoose';
 import { AppError } from '../../lib/errors.js';
 import { AdminAuditLog, City } from '../app/model.js';
+import { resolveCity } from '../app/service.js';
 import { Pilot, Rider } from '../auth/model.js';
+import { unbanPilotPhone } from '../auth/phoneHistory.js';
 import { getDispatchConfig } from '../dispatch/config.js';
 import { locationStore } from '../dispatch/locationStore.js';
 import { markPilotOffline } from '../dispatch/intake.js';
+import { SHAKTHI_MISMATCH_REASON, blockPilotForRider } from '../rides/cancelPolicy.js';
 import { SafetyAlert } from '../sos/model.js';
 
 export const SHAKTHI_VEHICLES = ['bike', 'auto'] as const;
@@ -31,6 +34,34 @@ export async function assertShakthiEligible(riderId: string, cityId: string, ser
   if (rider.shakthiBlocked === true) {
     throw new AppError('SHAKTHI_BLOCKED', 'Prila Shakthi is not available on this account. Contact support.', 403);
   }
+}
+
+/**
+ * The booking gate again, for a ride that is about to search (retry, fare raise, another Captain, pilot cancelled, server
+ * restart): false when the rider was blocked, is no longer a woman rider, or the city switched Shakthi off since booking.
+ */
+export async function shakthiSearchAllowed(ride: {
+  shakthiRequested?: boolean | null;
+  riderId: unknown;
+  cityId?: unknown;
+  serviceType?: string | null;
+}): Promise<boolean> {
+  if (ride.shakthiRequested !== true) return true;
+  try {
+    await assertShakthiEligible(String(ride.riderId), String(ride.cityId), ride.serviceType ?? '');
+    return true;
+  } catch (err) {
+    if (err instanceof AppError) return false;
+    throw err;
+  }
+}
+
+/** Whether this rider may book Shakthi in the city around this point (nearby map; pass a point already snapped to the grid). */
+export async function shakthiVisibleAt(riderId: string, point: { lat: number; lng: number }): Promise<boolean> {
+  const rider = await Rider.findById(riderId).select('gender shakthiBlocked').lean();
+  if (rider?.gender !== 'female' || rider.shakthiBlocked === true) return false;
+  const city = await resolveCity(point.lat, point.lng);
+  return (city as { shakthiEnabled?: boolean } | null)?.shakthiEnabled === true;
 }
 
 /** Whether Shakthi rows should be shown for this rider in this city (estimate response). */
@@ -86,11 +117,51 @@ export async function updatePilotPreferences(
 
 /* ───────────────────────── mismatch handling ───────────────────────── */
 
-/** Rider says the pilot does not match the photo / gender: pilot goes offline until ops review, ops get a high alert. */
-export async function pauseAfterIdentityMismatch(
+/** Different riders with an open report before a pilot is taken offline automatically. One rider alone never can. */
+export const MISMATCH_RIDERS_TO_PAUSE = 2;
+/** Reports by one rider that count towards that, per window; later ones still reach ops, marked as a repeat reporter. */
+export const MISMATCH_REPORTS_PER_RIDER = 2;
+const MISMATCH_WINDOW_MS = 30 * 24 * 60 * 60_000;
+
+/**
+ * Rider says the pilot does not match the photo / gender (the ride is already cancelled). Always: these two are never
+ * matched again and ops get an alert. The pilot goes offline until ops review only once MISMATCH_RIDERS_TO_PAUSE
+ * different riders have an open report; before that ops decide (unpause = dismiss, or suspend), so one person cannot
+ * switch women pilots off one by one. Returns whether the pilot was paused.
+ */
+export async function reportIdentityMismatch(
   app: FastifyInstance,
   input: { rideId: string; pilotId: string; riderId: string },
-) {
+): Promise<{ paused: boolean }> {
+  await blockPilotForRider({ ...input, reasonCode: SHAKTHI_MISMATCH_REASON, permanent: true });
+
+  const since = new Date(Date.now() - MISMATCH_WINDOW_MS);
+  const pilotId = new Types.ObjectId(input.pilotId);
+  const riderId = new Types.ObjectId(input.riderId);
+  const earlier = await SafetyAlert.countDocuments({ type: 'SHAKTHI_PILOT_MISMATCH', riderId, createdAt: { $gte: since } });
+  const counts = earlier < MISMATCH_REPORTS_PER_RIDER;
+  // Alert first, then count: of two reports arriving together at least one sees both.
+  await SafetyAlert.create({
+    type: 'SHAKTHI_PILOT_MISMATCH',
+    severity: counts ? 'high' : 'medium',
+    rideId: new Types.ObjectId(input.rideId),
+    pilotId,
+    riderId,
+    countsTowardPause: counts,
+    ...(counts ? {} : { note: `Repeat reporter: ${earlier + 1} wrong-pilot reports in 30 days` }),
+  });
+  if (!counts) return { paused: false };
+
+  // Reports ops already closed do not count again.
+  const reporters = await SafetyAlert.distinct('riderId', {
+    type: 'SHAKTHI_PILOT_MISMATCH',
+    pilotId,
+    status: 'open',
+    countsTowardPause: { $ne: false },
+    createdAt: { $gte: since },
+  });
+  if (reporters.length < MISMATCH_RIDERS_TO_PAUSE) return { paused: false };
+
   await Pilot.updateOne(
     { _id: input.pilotId },
     { $set: { safetyPaused: true, safetyPausedAt: new Date(), online: false, idle: true } },
@@ -101,13 +172,7 @@ export async function pauseAfterIdentityMismatch(
   } catch {
     /* socket optional */
   }
-  await SafetyAlert.create({
-    type: 'SHAKTHI_PILOT_MISMATCH',
-    severity: 'high',
-    rideId: new Types.ObjectId(input.rideId),
-    pilotId: new Types.ObjectId(input.pilotId),
-    riderId: new Types.ObjectId(input.riderId),
-  });
+  return { paused: true };
 }
 
 /** A pilot reported a man on a Shakthi booking: count a strike; the 2nd flags the account for ops. */
@@ -163,10 +228,12 @@ export async function unpausePilot(actor: string, pilotId: string) {
     { $set: { safetyPaused: false }, $unset: { safetyPausedAt: 1 } },
     { returnDocument: 'before' },
   )
-    .select('safetyPaused')
+    .select('safetyPaused status')
     .lean();
   if (!before) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
   await resolveAlerts({ type: 'SHAKTHI_PILOT_MISMATCH', pilotId }, actor, 'pilot_unpaused');
+  // Cleared: if they deleted the account meanwhile, the number may sign up again. A suspension is lifted separately.
+  if (before.status !== 'suspended') await unbanPilotPhone(pilotId);
   await audit(actor, 'shakthi.pilot_unpause', { pilotId }, { safetyPaused: before.safetyPaused }, { safetyPaused: false });
   return { id: pilotId, safetyPaused: false };
 }

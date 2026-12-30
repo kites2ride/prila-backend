@@ -62,12 +62,10 @@ export async function rideRoutes(app: FastifyInstance) {
   });
 
   app.get('/rides/active', { preHandler: authenticateRider }, async (req, reply) => {
-    const list = await rideService.listRides(
+    const ride = await rideService.latestRide(
       { riderId: req.user.sub, status: { $in: ['requested', 'searching', 'pilot_assigned', 'pilot_arriving', 'pilot_arrived', 'in_progress'] } },
-      1,
-      1,
+      'rider',
     );
-    const ride = list.items[0] ?? null;
     return reply.send(ok({ ride: ride ? { ...ride, pilot: await rideService.pilotCardFor(ride) } : null }));
   });
 
@@ -132,18 +130,18 @@ export async function rideRoutes(app: FastifyInstance) {
   });
 
   app.get('/pilot/rides/active', { preHandler: authenticatePilot }, async (req, reply) => {
-    const list = await rideService.listRides(
-      {
-        pilotId: req.user.sub,
-        status: { $in: ['pilot_assigned', 'pilot_arriving', 'pilot_arrived', 'in_progress'] },
-      },
-      1,
-      1,
-      'pilot',
-    );
-    // `online` = server-side online state, so the pilot app can restore its toggle after a restart.
-    const me = await Pilot.findById(req.user.sub).select('online').lean();
-    return reply.send(ok({ ride: list.items[0] ?? null, online: me?.online === true }));
+    const [ride, me] = await Promise.all([
+      rideService.latestRide(
+        {
+          pilotId: req.user.sub,
+          status: { $in: ['pilot_assigned', 'pilot_arriving', 'pilot_arrived', 'in_progress'] },
+        },
+        'pilot',
+      ),
+      // `online` = server-side online state, so the pilot app can restore its toggle after a restart.
+      Pilot.findById(req.user.sub).select('online').lean(),
+    ]);
+    return reply.send(ok({ ride, online: me?.online === true }));
   });
 
   app.get('/pilot/rides', { preHandler: authenticatePilot }, async (req, reply) => {

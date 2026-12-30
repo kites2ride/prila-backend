@@ -1,3 +1,4 @@
+import { configCache } from '../../lib/cache.js';
 import { ConfigSingleton } from '../app/model.js';
 
 export type DispatchConfig = {
@@ -93,10 +94,18 @@ const surgeDefaults: SurgeConfig = {
   ],
 };
 
-export async function getDispatchConfig(): Promise<DispatchConfig> {
+export const DISPATCH_CONFIG_CACHE_KEY = 'dispatch:config';
+const DISPATCH_CONFIG_TTL_MS = 30_000;
+
+/** Read on every GPS ping, so kept in memory for 30 s. An admin save drops it at once (patchConfig in app/service.ts). */
+export async function getDispatchConfig(): Promise<Readonly<DispatchConfig>> {
+  const hit = configCache.get<Readonly<DispatchConfig>>(DISPATCH_CONFIG_CACHE_KEY);
+  if (hit) return hit;
   const doc = await ConfigSingleton.findOne({ key: 'dispatch' }).lean();
   const v = (doc?.value ?? {}) as Partial<DispatchConfig>;
-  return { ...dispatchDefaults, ...v };
+  const cfg: Readonly<DispatchConfig> = Object.freeze({ ...dispatchDefaults, ...v });
+  configCache.set(DISPATCH_CONFIG_CACHE_KEY, cfg, DISPATCH_CONFIG_TTL_MS);
+  return cfg;
 }
 
 export async function getSurgeConfig(): Promise<SurgeConfig> {

@@ -7,39 +7,51 @@ import { locationStore } from './locationStore.js';
 
 export const NEARBY_MAX_PILOTS = 12;
 export const NEARBY_FRESH_MS = 2 * 60 * 1000;
-export const NEARBY_DEFAULT_RADIUS_KM = 5;
-export const NEARBY_MAX_RADIUS_KM = 10;
+/** Fixed on the server: a client-chosen radius lets a caller measure the distance to a pilot by shrinking it. */
+export const NEARBY_RADIUS_KM = 5;
 
 export const NEARBY_SERVICE_TYPES = ['bike', 'auto', 'parcel', 'logistics'] as const;
 export type NearbyServiceType = (typeof NEARBY_SERVICE_TYPES)[number];
 
-/** Count of idle, fresh, KYC-approved, unpaused female pilots - mirrors the Shakthi candidate filter. */
-export async function countShaktiPilotsNearby(input: {
+/** Grid for the women-pilot check: 0.01 degrees, about 1 km. */
+const SHAKTHI_GRID_DECIMALS = 2;
+
+/** Snaps a point to the ~1 km grid used by every women-pilot lookup. */
+export function snapToShakthiGrid(p: { lat: number; lng: number }): { lat: number; lng: number } {
+  return { lat: roundTo(p.lat, SHAKTHI_GRID_DECIMALS), lng: roundTo(p.lng, SHAKTHI_GRID_DECIMALS) };
+}
+
+/** H3 cells that cover NEARBY_RADIUS_KM around a point (plus the rounding slack). */
+async function cellsAround(point: { lat: number; lng: number }): Promise<string[]> {
+  const cfg = await getDispatchConfig();
+  const edgeM = cfg.h3Resolution >= 9 ? 174 : cfg.h3Resolution === 8 ? 461 : 1220;
+  const k = Math.min(15, Math.ceil((NEARBY_RADIUS_KM * 1000) / (edgeM * 1.5)) + 1);
+  return cellsInDisk(toCell(point.lat, point.lng, cfg.h3Resolution), k);
+}
+
+/**
+ * Whether at least one idle, fresh, KYC-approved, unpaused woman pilot is around (mirrors the Shakthi candidate filter).
+ * Yes / no only, never a count, and BOTH points are snapped to the ~1 km grid first: probing many coordinates can say
+ * which grid squares are in range, never where a woman pilot is. Callers must check Shakthi eligibility first.
+ */
+export async function shakthiPilotNearby(input: {
   lat: number;
   lng: number;
   serviceType: NearbyServiceType;
-  radiusKm?: number;
   now?: number;
-}): Promise<number> {
-  const cfg = await getDispatchConfig();
+}): Promise<boolean> {
   const now = input.now ?? Date.now();
-  const radiusM =
-    Math.min(Math.max(input.radiusKm ?? NEARBY_DEFAULT_RADIUS_KM, 0.1), NEARBY_MAX_RADIUS_KM) * 1000;
   const allowed = new Set(vehicleTypesFor(input.serviceType));
-  const edgeM = cfg.h3Resolution >= 9 ? 174 : cfg.h3Resolution === 8 ? 461 : 1220;
-  const k = Math.min(15, Math.ceil(radiusM / (edgeM * 1.5)) + 1);
-  const cells = cellsInDisk(toCell(input.lat, input.lng, cfg.h3Resolution), k);
-  let n = 0;
-  for (const p of locationStore.listByCells(cells)) {
+  const from = snapToShakthiGrid(input);
+  for (const p of locationStore.listByCells(await cellsAround(from))) {
     if (!p.online || p.status !== 'idle' || p.flaggedMocked) continue;
     if (now - p.updatedAt > NEARBY_FRESH_MS) continue;
     if (p.kycStatus && p.kycStatus !== 'approved') continue;
     if (p.gender !== 'female' || p.safetyPaused) continue;
     if (!p.vehicleType || !allowed.has(p.vehicleType)) continue;
-    if (haversineM({ lat: input.lat, lng: input.lng }, { lat: p.lat, lng: p.lng }) > radiusM) continue;
-    n += 1;
+    if (haversineM(from, snapToShakthiGrid(p)) <= NEARBY_RADIUS_KM * 1000) return true;
   }
-  return n;
+  return false;
 }
 
 export type NearbyPilot = {
@@ -64,28 +76,20 @@ export async function findNearbyPilots(input: {
   lat: number;
   lng: number;
   serviceType: NearbyServiceType;
-  radiusKm?: number;
   now?: number;
 }): Promise<NearbyPilot[]> {
-  const cfg = await getDispatchConfig();
   const now = input.now ?? Date.now();
-  const radiusM =
-    Math.min(Math.max(input.radiusKm ?? NEARBY_DEFAULT_RADIUS_KM, 0.1), NEARBY_MAX_RADIUS_KM) * 1000;
   const allowed = new Set(vehicleTypesFor(input.serviceType));
 
-  // Smallest H3 disk that covers the radius, then an exact distance filter.
-  const edgeM = cfg.h3Resolution >= 9 ? 174 : cfg.h3Resolution === 8 ? 461 : 1220;
-  const k = Math.min(15, Math.ceil(radiusM / (edgeM * 1.5)) + 1);
-  const cells = cellsInDisk(toCell(input.lat, input.lng, cfg.h3Resolution), k);
-
   const found: Array<NearbyPilot & { distanceM: number }> = [];
-  for (const p of locationStore.listByCells(cells)) {
+  for (const p of locationStore.listByCells(await cellsAround(input))) {
     if (!p.online || p.status !== 'idle' || p.flaggedMocked) continue;
     if (now - p.updatedAt > NEARBY_FRESH_MS) continue;
     if (p.kycStatus && p.kycStatus !== 'approved') continue;
     if (!p.vehicleType || !allowed.has(p.vehicleType)) continue;
-    const distanceM = haversineM({ lat: input.lat, lng: input.lng }, { lat: p.lat, lng: p.lng });
-    if (distanceM > radiusM) continue;
+    // Measured to the rounded position riders are shown: who is listed, and in what order, says nothing more exact.
+    const distanceM = haversineM({ lat: input.lat, lng: input.lng }, { lat: roundCoord(p.lat), lng: roundCoord(p.lng) });
+    if (distanceM > NEARBY_RADIUS_KM * 1000) continue;
     found.push({
       id: p.pilotId,
       lat: p.lat,
@@ -103,9 +107,13 @@ export async function findNearbyPilots(input: {
 /** ~110 m: enough for "vehicles around you", too coarse to follow one pilot to their door. */
 export const NEARBY_COORD_DECIMALS = 3;
 
-function roundCoord(v: number): number {
-  const f = 10 ** NEARBY_COORD_DECIMALS;
+function roundTo(v: number, decimals: number): number {
+  const f = 10 ** decimals;
   return Math.round(v * f) / f;
+}
+
+function roundCoord(v: number): number {
+  return roundTo(v, NEARBY_COORD_DECIMALS);
 }
 
 /**

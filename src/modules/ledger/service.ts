@@ -4,6 +4,7 @@ import { getLiveOnlinePilotIds } from '../dispatch/liveOnline.js';
 import { AppError } from '../../lib/errors.js';
 import { ConfigSingleton } from '../app/model.js';
 import { Pilot } from '../auth/model.js';
+import { banPilotPhone, unbanPilotPhone } from '../auth/phoneHistory.js';
 import { Ride } from '../rides/model.js';
 import { recordFlag } from '../fraud/service.js';
 import { pilotRideCounts } from './pilotRideHistory.js';
@@ -259,7 +260,7 @@ export async function settleRideCompletion(rideId: string) {
   );
   await SettlementClaim.updateOne({ key }, { $set: { doneAt: new Date() } });
 
-  void checkIncentives(String(ride.pilotId), cityId);
+  void checkIncentives(String(ride.pilotId), cityId, ride.completedAt ?? undefined);
   return { grossPaise, netPaise, commissionPaise: totalPlatform };
 }
 
@@ -304,21 +305,24 @@ export async function resolveDisputedDues(actor: string, rideId: string, outcome
   return amt;
 }
 
-export async function checkIncentives(pilotId: string, cityId: string) {
+/**
+ * Daily trip bonuses for the IST day the trip was COMPLETED on (`completedAt` of the trip being settled). Never by
+ * `updatedAt`: a rating or an admin edit touches that, which used to move old trips into today and pay the bonus again.
+ */
+export async function checkIncentives(pilotId: string, cityId: string, completedAt = new Date()) {
   const rules = await IncentiveRule.find({ enabled: true }).lean();
   if (!rules.length) return;
 
-  const today = new Date();
-  const ymd = today.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const ymd = completedAt.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const { from, to } = istDayBounds(ymd, ymd);
   const todays = await Ride.find({
     pilotId,
     status: { $in: ['completed', 'paid'] },
-    updatedAt: { $gte: from, $lte: to },
+    completedAt: { $gte: from, $lte: to },
     suspiciousTrip: { $ne: true }, // fake / zero-movement trips never count toward incentives
   })
-    .select('riderId distanceM actualDistanceMeters fareTotalPaise updatedAt')
-    .sort({ updatedAt: 1, _id: 1 }) // stable: which trip is "the extra one" must not depend on insert timing
+    .select('riderId distanceM actualDistanceMeters fareTotalPaise completedAt')
+    .sort({ completedAt: 1, _id: 1 }) // stable: which trip is "the extra one" must not depend on insert timing
     .lean();
 
   for (const rule of rules) {
@@ -759,7 +763,11 @@ export async function settleDues(actor: string, pilotId: string, amountPaise: nu
   throw new AppError('CONFLICT', 'Dues changed while settling. Try again.', 409);
 }
 
-export async function getPilotReviews(pilotId: string, page: number, limit: number) {
+/**
+ * Ratings of a pilot. `perRide: false` (the pilot's own app) gives totals only: with a ride id or a page of single ratings
+ * the pilot could work out which rider rated them badly.
+ */
+export async function getPilotReviews(pilotId: string, page: number, limit: number, opts: { perRide: boolean }) {
   const filter = {
     pilotId: new Types.ObjectId(pilotId),
     pilotRating: { $gte: 1 },
@@ -767,12 +775,14 @@ export async function getPilotReviews(pilotId: string, page: number, limit: numb
   };
   const [recent, items, total, agg] = await Promise.all([
     Ride.find(filter as never).sort({ updatedAt: -1 }).limit(500).select('pilotRating pilotRatingTags').lean(),
-    Ride.find(filter as never)
-      .sort({ updatedAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .select('pilotRating pilotRatingTags serviceType')
-      .lean(),
+    opts.perRide
+      ? Ride.find(filter as never)
+          .sort({ updatedAt: -1 })
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .select('pilotRating pilotRatingTags serviceType')
+          .lean()
+      : [],
     Ride.countDocuments(filter as never),
     Ride.aggregate([
       { $match: filter },
@@ -806,7 +816,6 @@ export async function getPilotReviews(pilotId: string, page: number, limit: numb
       rating: r.pilotRating,
       tags: (r.pilotRatingTags as string[]) ?? [],
       serviceType: r.serviceType,
-      // Privacy: no route or timestamp is exposed, so a rating cannot be traced to a rider.
     })),
     breakdown,
     compliments,
@@ -1003,6 +1012,7 @@ export async function suspendPilot(actor: string, pilotId: string, reason: strin
       },
     },
   );
+  await banPilotPhone(pilotId); // the number cannot start a clean account either
   const { markPilotOffline } = await import('../dispatch/index.js');
   markPilotOffline(pilotId);
   // Live sessions end now: no more token refreshes, and the access-token guard stops accepting this pilot.
@@ -1023,6 +1033,7 @@ export async function unsuspendPilot(actor: string, pilotId: string) {
     { _id: pilotId },
     { $set: { status: 'active' }, $unset: { suspendReason: 1, suspendedAt: 1 } },
   );
+  await unbanPilotPhone(pilotId);
   return { id: pilotId, status: 'active', by: actor };
 }
 

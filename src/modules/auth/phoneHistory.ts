@@ -5,7 +5,8 @@ import { AppError } from '../../lib/errors.js';
 import { AdminAuditLog } from '../app/model.js';
 import { getCustomerSupportEmail } from '../support/service.js';
 import { forgetAccountStatus } from '../../plugins/auth.js';
-import { Rider } from './model.js';
+import { Pilot, Rider } from './model.js';
+import { normalizePhone } from './service.js';
 
 /** A deleted customer account may be restored by Admin this many times per phone, ever. */
 export const MAX_RESTORES = 1;
@@ -18,7 +19,7 @@ export const MAX_RESTORES = 1;
 const phoneHistorySchema = new Schema(
   {
     phoneHash: { type: String, required: true },
-    app: { type: String, enum: ['customer'], default: 'customer' },
+    app: { type: String, enum: ['customer', 'pilot'], default: 'customer' },
     accountStatus: { type: String, enum: ['active', 'deleted'], default: 'active' },
     deletedAt: { type: Date, default: null },
     restoreCount: { type: Number, default: 0 },
@@ -28,6 +29,9 @@ const phoneHistorySchema = new Schema(
     riderId: { type: Schema.Types.ObjectId, ref: 'Rider', default: null, index: true },
     usedFirstRidePromo: { type: Boolean, default: false },
     usedReferral: { type: Boolean, default: false },
+    /** `app: 'pilot'` rows: the pilot account this number belongs(ed) to, and whether that person is banned. */
+    pilotId: { type: Schema.Types.ObjectId, ref: 'Pilot', index: true },
+    banned: { type: Boolean },
   },
   { timestamps: true },
 );
@@ -83,6 +87,47 @@ export async function assertPhoneNotDeleted(e164: string): Promise<void> {
   }
   if (hist.riderId && hist.restoredAt && !(await Rider.exists({ phone: e164 }))) {
     await Rider.updateOne({ _id: hist.riderId, phone: `deleted:${hist.riderId}` }, { $set: { phone: e164 } });
+  }
+}
+
+/* ───────────────────────── pilots: a ban follows the phone number ───────────────────────── */
+
+/**
+ * Remembers (hashed) which pilot account a number belonged to when the account is deleted. `banned`: the pilot was
+ * suspended, paused or reported and not cleared yet, so deleting the account must not give them a clean one.
+ */
+export async function rememberDeletedPilotPhone(pilotId: string, phone: string, banned: boolean): Promise<void> {
+  await PhoneHistory.updateOne(
+    { app: 'pilot', phoneHash: hashPhone(normalizePhone(phone)) },
+    { $set: { pilotId: new Types.ObjectId(pilotId), accountStatus: 'deleted', deletedAt: new Date(), banned } },
+    { upsert: true },
+  );
+}
+
+/** Suspension: bans the pilot's number, also when the account was already deleted (matched by pilot id then). */
+export async function banPilotPhone(pilotId: string): Promise<void> {
+  const id = new Types.ObjectId(pilotId);
+  const pilot = await Pilot.findById(id).select('phone').lean();
+  if (pilot && !pilot.phone.startsWith('deleted:')) {
+    await PhoneHistory.updateOne(
+      { app: 'pilot', phoneHash: hashPhone(normalizePhone(pilot.phone)) },
+      { $set: { pilotId: id, banned: true } },
+      { upsert: true },
+    );
+  } else {
+    await PhoneHistory.updateMany({ app: 'pilot', pilotId: id }, { $set: { banned: true } });
+  }
+}
+
+/** Ops cleared the pilot (unsuspend / safety review closed). */
+export async function unbanPilotPhone(pilotId: string): Promise<void> {
+  await PhoneHistory.updateMany({ app: 'pilot', pilotId: new Types.ObjectId(pilotId) }, { $set: { banned: false } });
+}
+
+/** Called by verifyOtp after the code is proven. Same answer as a suspended account; nothing is created. */
+export async function assertPilotPhoneNotBanned(e164: string): Promise<void> {
+  if (await PhoneHistory.exists({ app: 'pilot', phoneHash: hashPhone(e164), banned: true })) {
+    throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
   }
 }
 

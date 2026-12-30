@@ -205,6 +205,8 @@ const rideSchema = new Schema(
       ],
       default: [],
     },
+    /** Where the server last tracked the pilot when they accepted: `arrived` checks the drive was possible. */
+    acceptPilotLocation: { type: pointSchema, default: undefined },
     lastPilotLocation: pointSchema,
     lastPilotLocationAt: { type: Date },
     lastPilotHeading: { type: Number },
@@ -253,6 +255,9 @@ rideSchema.pre(['findOneAndUpdate', 'updateOne', 'updateMany'], function () {
 rideSchema.index({ 'pickup.location': '2dsphere' });
 rideSchema.index({ 'paymentIssue.code': 1, 'paymentIssue.resolvedAt': 1 }, { sparse: true });
 rideSchema.index({ status: 1, updatedAt: -1 });
+/** Admin ride list (all / by status, newest first) and the admin date-range counts. */
+rideSchema.index({ createdAt: -1 });
+rideSchema.index({ status: 1, createdAt: -1 });
 rideSchema.index({ riderId: 1, status: 1 });
 /** A rider's newest rides first: recent places, trip history. Without it Mongo loads and sorts ALL of a rider's rides. */
 rideSchema.index({ riderId: 1, createdAt: -1 });
@@ -302,6 +307,9 @@ const quoteSchema = new Schema(
   },
   { timestamps: true },
 );
+
+/** A quote is good for minutes and the ride keeps its own copy: Mongo deletes quotes a day after they were made. */
+quoteSchema.index({ createdAt: 1 }, { expireAfterSeconds: 24 * 60 * 60 });
 
 export const Ride = model('Ride', rideSchema);
 export const RideQuote = model('RideQuote', quoteSchema);

@@ -33,7 +33,7 @@ export async function ledgerRoutes(app: FastifyInstance) {
 
   app.get('/pilot/reviews', { preHandler: authenticatePilot }, async (req, reply) => {
     const q = pageSchema.parse(req.query);
-    const data = await ledger.getPilotReviews(req.user.sub, q.page, q.limit);
+    const data = await ledger.getPilotReviews(req.user.sub, q.page, q.limit, { perRide: false });
     return reply.send(ok(data));
   });
 
@@ -113,7 +113,7 @@ export async function ledgerRoutes(app: FastifyInstance) {
   app.get('/admin/pilots/:id/reviews', { preHandler: authenticateAdmin }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const q = pageSchema.parse(req.query);
-    const data = await ledger.getPilotReviews(id, q.page, q.limit);
+    const data = await ledger.getPilotReviews(id, q.page, q.limit, { perRide: true });
     return reply.send(ok(data));
   });
 }

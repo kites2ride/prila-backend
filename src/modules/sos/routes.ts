@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { ok } from '../../lib/envelope.js';
 import { AppError } from '../../lib/errors.js';
@@ -37,10 +37,24 @@ const reviewSchema = z.object({
   note: z.string().trim().max(1000).optional(),
 });
 
+/**
+ * SOS is never limited by IP: thousands of phones share one mobile-carrier IP (CGNAT), so somebody else's traffic could
+ * block an emergency. This replaces the global per-IP limit on the route and counts per signed-in account instead
+ * (`hook: 'preHandler'` = after auth). The open-alert dedupe in the service covers repeat taps.
+ */
+const perUser = (max: number) => ({
+  rateLimit: {
+    max,
+    timeWindow: '1 minute',
+    hook: 'preHandler' as const,
+    keyGenerator: (req: FastifyRequest) => `sos:${req.user.typ}:${req.user.sub}`,
+  },
+});
+
 export async function sosRoutes(app: FastifyInstance) {
   // Legacy rider SOS (kept working for older app builds; no current app calls it). Creates the same alert record as
-  // /sos/trigger, with the same route rate limit and the same open-alert dedupe (a repeat call reuses the open alert).
-  app.post('/sos', { preHandler: authenticateAppUser, config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
+  // /sos/trigger, with the same per-user limit and the same open-alert dedupe (a repeat call reuses the open alert).
+  app.post('/sos', { preHandler: authenticateAppUser, config: perUser(20) }, async (req, reply) => {
     // Pilots use POST /sos/trigger; say so clearly instead of a generic token error.
     if (req.user.typ !== 'access') {
       throw new AppError('SOS_TRIGGER_REQUIRED', 'Pilots must use POST /sos/trigger', 403);
@@ -50,10 +64,10 @@ export async function sosRoutes(app: FastifyInstance) {
     return reply.send(ok({ id: String(doc._id), status: svc.normalizeStatus(doc.status) }));
   });
 
-  // Live SOS: rider or pilot. Rate-limited per route; a double tap reuses the open alert.
+  // Live SOS: rider or pilot. A double tap reuses the open alert.
   app.post('/sos/trigger', {
     preHandler: authenticateAppUser,
-    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    config: perUser(20),
     handler: async (req, reply) => {
       const body = triggerSchema.parse(req.body ?? {});
       const { created, alert } = await svc.triggerSos(app, req.user as { sub: string; typ: 'access' | 'pilot' }, body);
@@ -64,7 +78,7 @@ export async function sosRoutes(app: FastifyInstance) {
   app.patch('/sos/:id/location', {
     preHandler: authenticateAppUser,
     // One ping per 15 s is expected; leave headroom for retries.
-    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    config: perUser(60),
     handler: async (req, reply) => {
       const { id } = req.params as { id: string };
       const body = pingSchema.parse(req.body ?? {});
@@ -72,7 +86,7 @@ export async function sosRoutes(app: FastifyInstance) {
     },
   });
 
-  app.get('/admin/sos', { preHandler: authenticateAdmin }, async (req, reply) => {
+  app.get('/admin/sos', { preHandler: authenticateAdmin, config: perUser(300) }, async (req, reply) => {
     const q = z
       .object({
         page: z.coerce.number().int().positive().default(1),
@@ -83,17 +97,17 @@ export async function sosRoutes(app: FastifyInstance) {
     return reply.send(ok(await svc.listSos(q)));
   });
 
-  app.get('/admin/sos/:id', { preHandler: authenticateAdmin }, async (req, reply) =>
+  app.get('/admin/sos/:id', { preHandler: authenticateAdmin, config: perUser(300) }, async (req, reply) =>
     reply.send(ok(await svc.getSos((req.params as { id: string }).id))),
   );
 
-  app.patch('/admin/sos/:id', { preHandler: authenticateAdmin }, async (req, reply) => {
+  app.patch('/admin/sos/:id', { preHandler: authenticateAdmin, config: perUser(300) }, async (req, reply) => {
     const body = reviewSchema.parse(req.body ?? {});
     return reply.send(ok(await svc.reviewSos(app, req.user.sub, (req.params as { id: string }).id, body)));
   });
 
   // Legacy acknowledge endpoint used by the older admin page.
-  app.post('/admin/sos/:id/ack', { preHandler: authenticateAdmin }, async (req, reply) => {
+  app.post('/admin/sos/:id/ack', { preHandler: authenticateAdmin, config: perUser(300) }, async (req, reply) => {
     const alert = await svc.reviewSos(app, req.user.sub, (req.params as { id: string }).id, { status: 'ACKNOWLEDGED' });
     return reply.send(ok({ id: alert.id, status: alert.status }));
   });

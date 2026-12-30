@@ -2,6 +2,7 @@ import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { randomUUID } from 'node:crypto';
 import { env } from '../../config/env.js';
+import { TtlCache } from '../../lib/cache.js';
 import { AppError } from '../../lib/errors.js';
 
 function r2Configured(): boolean {
@@ -9,16 +10,25 @@ function r2Configured(): boolean {
   return Boolean(e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET);
 }
 
-function client(): S3Client {
+let sharedClient: { envRef: ReturnType<typeof env>; s3: S3Client } | undefined;
+
+/** One R2 client for the whole process (building one per call cost more than the signing itself). Rebuilt only if the env is reloaded. */
+export function r2Client(): S3Client {
   const e = env();
-  return new S3Client({
-    region: 'auto',
-    endpoint: `https://${e.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-    credentials: {
-      accessKeyId: e.R2_ACCESS_KEY_ID,
-      secretAccessKey: e.R2_SECRET_ACCESS_KEY,
-    },
-  });
+  if (sharedClient?.envRef !== e) {
+    sharedClient = {
+      envRef: e,
+      s3: new S3Client({
+        region: 'auto',
+        endpoint: `https://${e.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+        credentials: {
+          accessKeyId: e.R2_ACCESS_KEY_ID,
+          secretAccessKey: e.R2_SECRET_ACCESS_KEY,
+        },
+      }),
+    };
+  }
+  return sharedClient.s3;
 }
 
 /** KYC + student-ID objects live in the private bucket; everything else (admin banners, branding) in the public one. */
@@ -100,7 +110,7 @@ export async function createPresignedUpload(
     // Signed Content-Length: the upload only succeeds with a body of exactly this size.
     ...(input.sizeBytes !== undefined ? { ContentLength: input.sizeBytes } : {}),
   });
-  const uploadUrl = await getSignedUrl(client(), command, { expiresIn: 600 });
+  const uploadUrl = await getSignedUrl(r2Client(), command, { expiresIn: 600 });
   const publicUrl =
     !isKyc && !isStudent && e.R2_PUBLIC_BASE_URL ? `${e.R2_PUBLIC_BASE_URL.replace(/\/$/, '')}/${key}` : isKyc || isStudent ? null : key;
   return { uploadUrl, publicUrl, key, expiresInSec: 600 };
@@ -110,5 +120,18 @@ export async function createPresignedUpload(
 export async function signedGetUrl(key: string, expiresInSec = 300): Promise<string | null> {
   if (!r2Configured() || !key) return null;
   const command = new GetObjectCommand({ Bucket: bucketForKey(key), Key: key });
-  return getSignedUrl(client(), command, { expiresIn: expiresInSec });
+  return getSignedUrl(r2Client(), command, { expiresIn: expiresInSec });
+}
+
+const PHOTO_URL_TTL_SEC = 3600;
+/** Reused for 45 of the 60 minutes a link lives, so whoever gets it has at least 15 minutes to load the photo. */
+const photoUrls = new TtlCache(45 * 60_000, 2_000);
+
+/** 1-hour link to a pilot photo for the rider's card. The app polls every 2 s: signed once, then served from memory. */
+export async function pilotPhotoUrl(photoKey: string): Promise<string | null> {
+  const hit = photoUrls.get<string>(photoKey);
+  if (hit) return hit;
+  const url = await signedGetUrl(photoKey, PHOTO_URL_TTL_SEC);
+  if (url) photoUrls.set(photoKey, url);
+  return url;
 }

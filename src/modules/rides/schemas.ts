@@ -1,11 +1,14 @@
 import { z } from 'zod';
 import { RIDER_CANCEL_REASONS } from './cancelPolicy.js';
 
+/** Longest place name / address stored on quotes and rides. */
+const PLACE_TEXT_MAX = 250;
+
 const latLng = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
-  name: z.string().optional(),
-  address: z.string().optional(),
+  name: z.string().max(PLACE_TEXT_MAX).optional(),
+  address: z.string().max(PLACE_TEXT_MAX).optional(),
 });
 
 export const estimateSchema = z.object({

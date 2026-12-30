@@ -2,7 +2,7 @@ import multipart from '@fastify/multipart';
 import type { FastifyInstance } from 'fastify';
 import { ok } from '../../lib/envelope.js';
 import { AppError } from '../../lib/errors.js';
-import { authenticateAdmin } from '../../plugins/auth.js';
+import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
 import { activeAdsQuerySchema, adBodySchema, adListQuerySchema, adPatchSchema, uploadSlotSchema } from './schemas.js';
 import * as svc from './service.js';
 
@@ -74,14 +74,17 @@ export async function adsRoutes(app: FastifyInstance) {
     reply.send(ok(await svc.adminDelete(req.user.sub, (req.params as { id: string }).id))),
   );
 
-  // Public (customer app). Counters only; no PII.
+  // Public: which ads to show. No PII.
   app.get('/ads/active', async (req, reply) =>
     reply.send(ok(await svc.listActive(activeAdsQuerySchema.parse(req.query)))),
   );
-  app.post('/ads/:id/impression', async (req, reply) =>
+  // Signed-in riders only (the app shows ads only after login) and limited per rider (see lib/rateLimit.ts), so nobody
+  // can inflate an advertiser's counts with anonymous calls.
+  const track = { preHandler: authenticateRider, config: { rateLimit: { max: 30, timeWindow: '1 minute' } } };
+  app.post('/ads/:id/impression', track, async (req, reply) =>
     reply.send(ok(await svc.track((req.params as { id: string }).id, 'impressionsCount'))),
   );
-  app.post('/ads/:id/click', async (req, reply) =>
+  app.post('/ads/:id/click', track, async (req, reply) =>
     reply.send(ok(await svc.track((req.params as { id: string }).id, 'clicksCount'))),
   );
 }

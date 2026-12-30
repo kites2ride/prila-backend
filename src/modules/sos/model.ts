@@ -72,6 +72,8 @@ const safetyAlertSchema = new Schema(
     rideId: { type: Types.ObjectId, ref: 'Ride' },
     pilotId: { type: Types.ObjectId, ref: 'Pilot' },
     riderId: { type: Types.ObjectId, ref: 'Rider' },
+    /** Mismatch reports only: false = over the per-rider limit, so it cannot help to pause the pilot. */
+    countsTowardPause: { type: Boolean },
     note: { type: String },
     resolvedBy: { type: String },
     resolvedAt: { type: Date },
@@ -80,5 +82,7 @@ const safetyAlertSchema = new Schema(
   { timestamps: true },
 );
 safetyAlertSchema.index({ status: 1, severity: 1, createdAt: -1 });
+safetyAlertSchema.index({ type: 1, pilotId: 1, createdAt: -1 });
+safetyAlertSchema.index({ type: 1, riderId: 1, createdAt: -1 });
 
 export const SafetyAlert = model('SafetyAlert', safetyAlertSchema);

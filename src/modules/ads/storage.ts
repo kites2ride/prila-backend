@@ -1,8 +1,13 @@
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { env } from '../../config/env.js';
+import { AppError } from '../../lib/errors.js';
+import { r2Client } from '../uploads/service.js';
+
+/** Whole upload, SDK retries included. Images are at most 250 KB. */
+const R2_UPLOAD_TIMEOUT_MS = 15_000;
 
 export function uploadsRoot(): string {
   return path.resolve(env().UPLOADS_DIR || 'uploads');
@@ -23,20 +28,22 @@ export async function storeAdImage(buf: Buffer, origin: string, folder = 'ads'):
   const name = `${randomUUID()}.webp`;
   if (r2Ready()) {
     const key = `${folder}/${name}`;
-    const s3 = new S3Client({
-      region: 'auto',
-      endpoint: `https://${e.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-      credentials: { accessKeyId: e.R2_ACCESS_KEY_ID, secretAccessKey: e.R2_SECRET_ACCESS_KEY },
-    });
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: e.R2_BUCKET,
-        Key: key,
-        Body: buf,
-        ContentType: 'image/webp',
-        CacheControl: 'public, max-age=31536000, immutable',
-      }),
-    );
+    const signal = AbortSignal.timeout(R2_UPLOAD_TIMEOUT_MS);
+    try {
+      await r2Client().send(
+        new PutObjectCommand({
+          Bucket: e.R2_BUCKET,
+          Key: key,
+          Body: buf,
+          ContentType: 'image/webp',
+          CacheControl: 'public, max-age=31536000, immutable',
+        }),
+        { abortSignal: signal },
+      );
+    } catch (err) {
+      if (signal.aborted) throw new AppError('UPLOAD_FAILED', 'Image storage is not responding. Please try again.', 503);
+      throw err;
+    }
     return `${e.R2_PUBLIC_BASE_URL.replace(/\/$/, '')}/${key}`;
   }
   const dir = path.join(uploadsRoot(), folder);

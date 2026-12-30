@@ -5,6 +5,7 @@ import { blockedPilotIds } from '../rides/cancelPolicy.js';
 import { isMaintenanceOn } from '../app/maintenance.js';
 import { Ride } from '../rides/model.js';
 import { assertTransition } from '../rides/stateMachine.js';
+import { shakthiSearchAllowed } from '../shakthi/service.js';
 import { findCandidates } from './candidates.js';
 import { getDispatchConfig } from './config.js';
 import { locationStore } from './locationStore.js';
@@ -57,6 +58,14 @@ export async function runBatchOffer(
     await markNoPilot(rideId);
     emitRider(app, String(ride.riderId), 'ride:no_pilot_found', { rideId });
     await appendLog(rideId, { at: new Date().toISOString(), event: 'no_pilot_found', note: 'maintenance' });
+    return;
+  }
+
+  // Every way back into a search ends up here: a rider blocked (or no longer eligible) since booking gets no woman pilot.
+  if (!(await shakthiSearchAllowed(ride))) {
+    await markNoPilot(rideId);
+    emitRider(app, String(ride.riderId), 'ride:no_pilot_found', { rideId });
+    await appendLog(rideId, { at: new Date().toISOString(), event: 'no_pilot_found', note: 'shakthi_ineligible' });
     return;
   }
 

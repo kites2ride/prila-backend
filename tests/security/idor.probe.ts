@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { setupTestApp } from '../helpers.js';
+import { env } from '../../src/config/env.js';
 import { Pilot, Rider } from '../../src/modules/auth/model.js';
 import { Ride } from '../../src/modules/rides/model.js';
 import { PayoutRequest, PilotWallet } from '../../src/modules/ledger/model.js';
 import { createShareToken } from '../../src/modules/share/service.js';
-import { api, login, now, OID, seedRide, TEST_SECRET } from './util.js';
+import { api, login, now, OID, seedRide, TEST_SECRET, withDummyR2 } from './util.js';
 
 setupTestApp();
 
@@ -132,7 +133,7 @@ describe('6. pilot A vs pilot B (IDOR)', () => {
 });
 
 describe('7. uploads / presign', () => {
-  it('KYC uploads: riders refused; keys forced under the caller\'s own folder', async () => {
+  it('KYC uploads: riders refused; keys forced under the caller\'s own folder', () => withDummyR2(async () => {
     const rider = await login('customer', '9200000030');
     const pilot = await login('pilot', '9200000031');
     expect((await api('POST', '/uploads/presign', { token: rider.access, body: { folder: 'kyc', contentType: 'image/jpeg' } })).status).toBe(403);
@@ -140,8 +141,9 @@ describe('7. uploads / presign', () => {
     const ok = await api('POST', '/uploads/presign', { token: pilot.access, body: { folder: 'kyc/someone-else', contentType: 'image/jpeg', sizeBytes: 1000 } });
     expect(ok.status).toBe(200);
     expect(ok.body.data.key.startsWith(`kyc/${pilot.id}/`)).toBe(true);
+    expect(ok.body.data.uploadUrl).toContain('dummy-private');
     expect(ok.body.data.publicUrl).toBeNull();
-  });
+  }));
 
   it('FINDING-PROBE: arbitrary folders / content types must not be presignable into the PUBLIC bucket path', async () => {
     const rider = await login('customer', '9200000032');
@@ -160,8 +162,9 @@ describe('7. uploads / presign', () => {
 describe('8. share links', () => {
   it('forged, tampered and expired share tokens are rejected; real token leaks no PII/fare', async () => {
     const rider = await login('customer', '9200000040');
+    const stranger = await login('customer', '9200000042'); // a rider can only have one live ride
     const ride = await seedRide({ riderId: rider.id, status: 'in_progress' });
-    const other = await seedRide({ riderId: rider.id, status: 'in_progress' });
+    const other = await seedRide({ riderId: stranger.id, status: 'in_progress' });
     const { token } = await createShareToken(rider.id, String(ride._id));
     const good = await api('GET', `/share/rides/${token}`);
     expect(good.status).toBe(200);
@@ -174,8 +177,10 @@ describe('8. share links', () => {
     expect((await api('GET', `/share/rides/not-a-token`)).status).toBe(400);
     const expiredBody = `${ride._id}.${now() - 10}`;
     const { createHmac } = await import('node:crypto');
-    const expired = `${expiredBody}.${createHmac('sha256', TEST_SECRET).update(expiredBody).digest('base64url')}`;
-    expect((await api('GET', `/share/rides/${expired}`)).status).toBe(410);
+    const signed = (body: string, secret: string) => `${body}.${createHmac('sha256', secret).update(body).digest('base64url')}`;
+    expect((await api('GET', `/share/rides/${signed(expiredBody, env().SHARE_TOKEN_SECRET)}`)).status).toBe(410);
+    // Share links have their own secret: one signed with the login (JWT) secret is refused.
+    expect((await api('GET', `/share/rides/${signed(`${ride._id}.${exp}`, TEST_SECRET)}`)).status).toBe(400);
   });
 
   it('a share token is not usable as a bearer JWT', async () => {

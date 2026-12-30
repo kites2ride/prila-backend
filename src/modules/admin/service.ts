@@ -4,6 +4,7 @@ import { priceTrip } from '../rides/fare.js';
 import { ensureDefaultFareRules, WAITING_DEFAULTS } from '../rides/fareDefaults.js';
 import { AppError } from '../../lib/errors.js';
 import { configCache } from '../../lib/cache.js';
+import { HEAVY_QUERY_MAX_MS } from '../../lib/db.js';
 import {
   AdminAuditLog,
   City,
@@ -49,24 +50,24 @@ export async function getOverview(fromYmd: string, toYmd: string) {
     onlinePilots,
     avgEtaAgg,
   ] = await Promise.all([
-    Rider.countDocuments(created),
-    Pilot.countDocuments(created),
-    Ride.countDocuments(created),
-    Ride.countDocuments({ ...created, status: { $in: ['completed', 'paid'] } }),
+    Rider.countDocuments(created).maxTimeMS(HEAVY_QUERY_MAX_MS),
+    Pilot.countDocuments(created).maxTimeMS(HEAVY_QUERY_MAX_MS),
+    Ride.countDocuments(created).maxTimeMS(HEAVY_QUERY_MAX_MS),
+    Ride.countDocuments({ ...created, status: { $in: ['completed', 'paid'] } }).maxTimeMS(HEAVY_QUERY_MAX_MS),
     Ride.countDocuments({
       ...created,
       status: {
         $in: ['cancelled_by_rider', 'cancelled_by_pilot', 'cancelled_by_system', 'no_pilot_found'],
       },
-    }),
+    }).maxTimeMS(HEAVY_QUERY_MAX_MS),
     Ride.aggregate<{ total: number }>([
       { $match: { ...created, status: { $in: ['completed', 'paid'] } } },
       { $group: { _id: null, total: { $sum: '$fareTotalPaise' } } },
-    ]),
+    ]).option({ maxTimeMS: HEAVY_QUERY_MAX_MS }),
     Ride.aggregate<{ total: number }>([
       { $match: { ...created, status: { $in: ['completed', 'paid'] } } },
       { $group: { _id: null, total: { $sum: '$platformRevenuePaise' } } },
-    ]),
+    ]).option({ maxTimeMS: HEAVY_QUERY_MAX_MS }),
     getLiveOnlinePilotIds().then((ids) => ids.size),
     Ride.aggregate<{ avg: number }>([
       {
@@ -77,7 +78,7 @@ export async function getOverview(fromYmd: string, toYmd: string) {
         },
       },
       { $group: { _id: null, avg: { $avg: '$pickupEtaSec' } } },
-    ]),
+    ]).option({ maxTimeMS: HEAVY_QUERY_MAX_MS }),
   ]);
 
   return {
@@ -120,8 +121,9 @@ export async function listAudit(page: number, limit: number) {
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
+      .maxTimeMS(HEAVY_QUERY_MAX_MS)
       .lean(),
-    AdminAuditLog.countDocuments(filter),
+    AdminAuditLog.countDocuments(filter).maxTimeMS(HEAVY_QUERY_MAX_MS),
   ]);
   return {
     items: items.map((a) => ({

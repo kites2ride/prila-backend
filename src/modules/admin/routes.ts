@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { ok } from '../../lib/envelope.js';
 import { authenticateAdmin } from '../../plugins/auth.js';
 import {
+  cityFilterSchema,
   cityUpsertSchema,
   commissionUpsertSchema,
   dateRangeSchema,
@@ -51,7 +52,7 @@ export async function adminRoutes(app: FastifyInstance) {
   });
 
   app.get('/admin/zones', async (req, reply) => {
-    const cityId = (req.query as { cityId?: string }).cityId;
+    const { cityId } = cityFilterSchema.parse(req.query);
     const [items, enforcement] = await Promise.all([
       adminService.listZones(cityId),
       adminService.zoneEnforcementStatus(),
@@ -91,7 +92,7 @@ export async function adminRoutes(app: FastifyInstance) {
   });
 
   app.get('/admin/fares', async (req, reply) => {
-    const cityId = (req.query as { cityId?: string }).cityId;
+    const { cityId } = cityFilterSchema.parse(req.query);
     return reply.send(ok({ items: await adminService.listFareRules(cityId) }));
   });
 
@@ -108,7 +109,7 @@ export async function adminRoutes(app: FastifyInstance) {
   });
 
   app.get('/admin/commission', async (req, reply) => {
-    const cityId = (req.query as { cityId?: string }).cityId;
+    const { cityId } = cityFilterSchema.parse(req.query);
     return reply.send(ok({ items: await adminService.listCommission(cityId) }));
   });
 

@@ -13,7 +13,7 @@ export { shakthiPilotAllowed, shakthiMongoFilter, isShakthiDaytime } from './sha
 export { getDispatchConfig, getSurgeConfig } from './config.js';
 export { recordDemand, getSurgeMultiplier, getHeatmap } from './surge.js';
 export { dispatchRoutes } from './routes.js';
-export { startDispatchWorkers, stopDispatchWorkers, markDirty } from './persistence.js';
+export { startDispatchWorkers, stopDispatchWorkers, persistPositions, markDirty } from './persistence.js';
 
 /** Boot: start sweepers + resume searching rides if dispatch.enabled. */
 export async function startDispatch(app: FastifyInstance) {
@@ -21,7 +21,7 @@ export async function startDispatch(app: FastifyInstance) {
   const cfg = await getDispatchConfig();
   if (!cfg.enabled) return;
 
-  const searching = await Ride.find({ status: 'searching' }).limit(100);
+  const searching = await Ride.find({ status: 'searching' }).select('_id').limit(500).lean();
   for (const ride of searching) {
     void runBatchOffer(app, String(ride._id));
   }

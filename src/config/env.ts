@@ -43,8 +43,8 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
   HOST: z.string().default('0.0.0.0'),
-  /** A pilot may mark "arrived" only within this many metres of the pickup point. */
-  PICKUP_ARRIVAL_GEOFENCE_METERS: z.coerce.number().int().min(10).max(5000).default(150),
+  /** A pilot may mark "arrived" only within this many metres of the pickup point (paid waiting starts there). Never above 150. */
+  PICKUP_ARRIVAL_GEOFENCE_METERS: z.coerce.number().int().min(10).max(150).default(150),
   /** Ride sweeper: auto-cancel an assigned / arriving / arrived ride after this many minutes with no ride update and no pilot GPS. */
   STALE_PRE_PICKUP_MINUTES: z.coerce.number().int().min(10).max(1440).default(25),
   /** Ride sweeper: auto-cancel a started (in_progress) trip after this many minutes with no ride update and no pilot GPS. */
@@ -139,7 +139,7 @@ const envSchema = z.object({
   MSG91_FLOW_URL: z.string().url().default('https://control.msg91.com/api/v5/flow'),
   /** Required when SMS_PROVIDER=msg91. Server-side secret: never logged, never sent to the apps. */
   MSG91_AUTH_KEY: z.string().optional().default(''),
-  /** DLT-approved Flow template id; its variable is literally `number` (4-digit OTP). Required when SMS_PROVIDER=msg91. */
+  /** DLT-approved Flow template id; its variable is literally `number` (the OTP, OTP_LENGTH digits). Required when SMS_PROVIDER=msg91. */
   MSG91_TEMPLATE_ID: z.string().optional().default(''),
   /**
    * Explicit QA / Play-Store-review allowlist: these numbers (comma list) skip SMS and always get DEMO_OTP_CODE.
@@ -156,29 +156,40 @@ const envSchema = z.object({
         .filter(Boolean)
         .map((d) => (d.length === 10 ? `+91${d}` : `+${d}`)),
     ),
-  /** 4-digit fixed code for DEMO_OTP_PHONES only. */
+  /** Fixed code for DEMO_OTP_PHONES only. Must have exactly OTP_LENGTH digits. */
   DEMO_OTP_CODE: z.string().optional().default(''),
+  /**
+   * Digits in the login OTP: 4 (business decision). 6 is possible, but only once every app build in use reads
+   * `codeLength` (older builds have a fixed 4-box screen). The ride-start PIN is separate and always 4 digits.
+   */
+  OTP_LENGTH: z.coerce.number().int().refine((n) => n === 4 || n === 6, 'OTP_LENGTH must be 4 or 6').default(4),
   /** Minimum seconds between OTP requests for the same phone (matches the app's resend timer). 0 disables (tests only). */
   OTP_RESEND_COOLDOWN_SEC: z.coerce.number().int().min(0).max(600).default(30),
   /**
-   * Max OTP requests per client IP per hour (SMS-pumping guard). Launch default is generous: Indian mobile carriers put
-   * many users behind one shared (CGNAT) IP, so a low value would block real people.
+   * Max OTP codes sent per client IP (IPv6: per /64) per hour. This is the main SMS-pumping guard now that the global
+   * cap only alerts. Indian mobile carriers put many users behind one shared (CGNAT) IPv4: raise it if real people are
+   * refused with OTP_RATE_LIMITED.
    */
-  OTP_IP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1000000).default(300),
+  OTP_IP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1000000).default(150),
   /** Max OTP codes per phone per app per hour (resend window). */
   OTP_MAX_REQUESTS_PER_HOUR: z.coerce.number().int().min(1).max(1000).default(5),
-  /** Rolling 24h cap on OTP codes sent per phone (both apps). Never reset by a resend. 0 = off. */
+  /**
+   * Rolling 24h cap on OTP codes sent per phone (both apps). Never reset by a resend. Past it the phone still gets one
+   * code per hour, so nobody can burn a victim's codes and lock them out for the day. 0 = off.
+   */
   OTP_MAX_SENDS_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(10),
   /**
-   * Rolling 24h cap on OTP verify attempts that were not a successful login, per phone (both apps); then verify/request
-   * return 429 OTP_LOCKED, even for the correct code. Reset by a successful login. 0 = off (not recommended: the
-   * per-code 5-guess limit alone is reset by every resend).
+   * Wrong OTP guesses per phone (both apps, within 24h) before a cooldown of OTP_FAIL_LOCK_MINUTES; during it
+   * verify/request return 429 OTP_LOCKED, even for the correct code. A successful login resets the count. 0 = off (not
+   * recommended: the per-code 5-guess limit alone is reset by every resend).
    */
   OTP_MAX_FAILED_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(10),
+  /** Length of that cooldown. Short on purpose: a long one lets an attacker keep a victim out of their account. */
+  OTP_FAIL_LOCK_MINUTES: z.coerce.number().int().min(1).max(60).default(30),
   /**
-   * Global cap on OTP SMS actually sent through MSG91 per IST calendar day, across all phones and instances (SMS wallet
-   * protection against number-cycling pumping). Over the cap, OTP requests get 429 OTP_GLOBAL_LIMIT and a warning is
-   * logged. Allowlisted DEMO_OTP_PHONES never count. 0 = off.
+   * ALERT threshold for OTP SMS sent through MSG91 per IST calendar day, across all phones and instances. At the
+   * threshold (and every further 10% of it) an error-level `otp_global_sms_alert` is logged. It never blocks a login.
+   * Allowlisted DEMO_OTP_PHONES never count. 0 = off.
    */
   OTP_GLOBAL_MAX_PER_DAY: z.coerce.number().int().min(0).max(100000000).default(500),
   /** Max byte size of a presigned upload (signed into the URL as Content-Length). */
@@ -225,8 +236,8 @@ const envSchema = z.object({
       if (!e[name].trim()) ctx.addIssue({ code: 'custom', path: [name], message: `${name} is required when SMS_PROVIDER=msg91` });
     }
   }
-  if (e.DEMO_OTP_PHONES.length > 0 && !/^\d{4}$/.test(e.DEMO_OTP_CODE)) {
-    ctx.addIssue({ code: 'custom', path: ['DEMO_OTP_CODE'], message: 'DEMO_OTP_CODE must be exactly 4 digits when DEMO_OTP_PHONES is set' });
+  if (e.DEMO_OTP_PHONES.length > 0 && !(/^\d+$/.test(e.DEMO_OTP_CODE) && e.DEMO_OTP_CODE.length === e.OTP_LENGTH)) {
+    ctx.addIssue({ code: 'custom', path: ['DEMO_OTP_CODE'], message: `DEMO_OTP_CODE must be exactly ${e.OTP_LENGTH} digits (OTP_LENGTH) when DEMO_OTP_PHONES is set` });
   }
   if (e.NODE_ENV !== 'production') return;
   // Global OTP bypasses let anyone log in as anyone. They are ignored in production code paths, but a prod env that
@@ -320,6 +331,19 @@ export function validateEnvSafe(source: Record<string, string | undefined> = pro
     const name = i.path.join('.') || '(env)';
     return i.code === 'custom' ? `${name}: ${i.message}` : `${name}: missing or wrong format (${i.code})`;
   });
+}
+
+/**
+ * Deploy gate (scripts/check-env.ts): the production rules above PLUS "this really is production". Without this, a server
+ * .env with NODE_ENV missing or `development` skipped every production rule, OTP bypass flags included.
+ */
+export function deployProblems(source: Record<string, string | undefined> = process.env): string[] {
+  const problems: string[] = [];
+  if (source.NODE_ENV !== 'production') {
+    problems.push(`NODE_ENV: must be exactly "production" (it is ${source.NODE_ENV ? `"${source.NODE_ENV}"` : 'not set'})`);
+  }
+  // Judged by the production rules whatever NODE_ENV says, so everything wrong is listed at once.
+  return [...problems, ...validateEnvSafe({ ...source, NODE_ENV: 'production' })];
 }
 
 export function env(): Env {

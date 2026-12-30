@@ -67,7 +67,20 @@ export type PilotLocationPing =z.infer<typeof pilotLocationSchema>;
 
 export type IntakeResult =
   | { ok: true; state: PilotLiveState; /** Within the jitter deadband: only the TTL was refreshed. */ stationary?: boolean }
-  | { ok: false; reason: string };
+  | {
+      ok: false;
+      reason: string;
+      /** Offline toggle in the middle of a trip: the fix passed every check and was stored, but gets no offers. */
+      tracked?: boolean;
+    };
+
+type Fix = { lat: number; lng: number; updatedAt: number };
+
+/** Anti-teleport: nobody covers the distance from their last accepted fix to here at more than `maxSpeedMps`. */
+function impossibleJump(from: Fix, to: { lat: number; lng: number }, at: number, maxSpeedMps: number): boolean {
+  const dtSec = Math.max(0.5, (at - from.updatedAt) / 1000);
+  return haversineM({ lat: from.lat, lng: from.lng }, { lat: to.lat, lng: to.lng }) / dtSec > maxSpeedMps;
+}
 
 /**
  * Validate + apply a pilot location ping into the in-memory LocationStore.
@@ -97,6 +110,8 @@ export async function ingestPilotLocation(
     dispatchStats.recordClockSkew(nowMs);
     recordedAt = nowMs;
   }
+  // Never ahead of the server: a future timestamp would buy extra "travel time" in the anti-teleport check.
+  recordedAt = Math.min(recordedAt, nowMs);
 
   const existing = locationStore.get(pilotId);
   if (existing && recordedAt < existing.updatedAt) {
@@ -114,20 +129,31 @@ export async function ingestPilotLocation(
     return { ok: false, reason: 'mock_location' };
   }
 
-  if (existing) {
-    const dtSec = Math.max(0.5, (recordedAt - existing.updatedAt) / 1000);
-    const dist = haversineM(
-      { lat: existing.lat, lng: existing.lng },
-      { lat: body.lat, lng: body.lng },
-    );
-    if (dist / dtSec > cfg.maxSpeedMps) {
-      return { ok: false, reason: 'impossible_speed' };
-    }
+  if (existing && impossibleJump(existing, body, recordedAt, cfg.maxSpeedMps)) {
+    return { ok: false, reason: 'impossible_speed' };
   }
+
+  // Offline toggle during a trip: keep following the pilot (every fix still speed-checked against the last one), so
+  // switching offline and back cannot be used to reappear at the pickup. No offers: the entry stays `online: false`.
+  const trackOffline = (entry: PilotLiveState): IntakeResult => {
+    locationStore.upsert({
+      ...entry,
+      lat: body.lat,
+      lng: body.lng,
+      cell: toCell(body.lat, body.lng, cfg.h3Resolution),
+      headingDeg: body.headingDeg,
+      speedMps: body.speedMps,
+      accuracyM: body.accuracyM,
+      updatedAt: recordedAt,
+      online: false,
+    });
+    return { ok: false, reason: 'pilot_offline', tracked: true };
+  };
 
   // Eligibility: from the live entry while fresh (no Mongo read), otherwise from the pilot's document.
   const recentReject = rejected.get(pilotId);
   if (recentReject && recentReject.until > Date.now() && !opts?.forceOnline) {
+    if (recentReject.reason === 'pilot_offline' && existing?.status === 'on_ride') return trackOffline(existing);
     return { ok: false, reason: recentReject.reason };
   }
   const fresh =
@@ -135,6 +161,12 @@ export async function ingestPilotLocation(
   let pilot: Awaited<ReturnType<typeof loadPilot>> = null;
   if (!fresh) {
     pilot = await loadPilot(pilotId);
+    // No live entry (went offline and back, or the server restarted): the last stored fix is the reference instead.
+    const saved = pilot?.location?.coordinates;
+    if (!existing && saved?.length === 2 && pilot?.lastLocationAt) {
+      const last = { lat: Number(saved[1]), lng: Number(saved[0]), updatedAt: pilot.lastLocationAt.getTime() };
+      if (impossibleJump(last, body, recordedAt, cfg.maxSpeedMps)) return { ok: false, reason: 'impossible_speed' };
+    }
     const reason = !pilot
       ? 'pilot_not_found'
       : pilot.status !== 'active' || pilot.kycStatus !== 'approved' || pilot.safetyPaused === true
@@ -146,6 +178,16 @@ export async function ingestPilotLocation(
       rejected.set(pilotId, { reason, until: Date.now() + REJECT_CACHE_MS });
       // A pilot who just became ineligible must also stop being offered rides right now.
       if (existing && existing.status !== 'on_ride') locationStore.remove(pilotId);
+      if (reason === 'pilot_offline') {
+        if (existing?.status === 'on_ride') return trackOffline(existing);
+        const trip = existing ? null : await activeTripId(pilotId);
+        if (trip) {
+          return trackOffline({
+            pilotId, lat: body.lat, lng: body.lng, cell: '', updatedAt: recordedAt, status: 'on_ride', offerRideId: trip,
+            serviceTypes: [], online: false, idleSince: Date.now(), profileCheckedAt: 0,
+          });
+        }
+      }
       return { ok: false, reason };
     }
     rejected.delete(pilotId);
@@ -220,10 +262,10 @@ export async function ingestPilotLocation(
   // With a live entry the status is kept in step by the ride lifecycle (accept / complete / cancel), so routine
   // pings of a known pilot never query rides.
   if (!existing) {
-    const onTrip = await Ride.findOne({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } }).select('_id').lean();
+    const onTrip = await activeTripId(pilotId);
     if (onTrip) {
       prevStatus = 'on_ride';
-      activeRideId = String(onTrip._id);
+      activeRideId = onTrip;
     }
   }
   // Don't demote on_ride / offered just because of a ping
@@ -265,13 +307,23 @@ export async function ingestPilotLocation(
 
 async function loadPilot(pilotId: string) {
   return Pilot.findById(pilotId)
-    .select('status kycStatus safetyPaused online vehicleType gender shakthiOnlyMode shakthiAllowDaytimeParcels cityId ratingAvg ratingCount')
+    .select('status kycStatus safetyPaused online vehicleType gender shakthiOnlyMode shakthiAllowDaytimeParcels cityId ratingAvg ratingCount location lastLocationAt')
     .lean();
 }
 
+async function activeTripId(pilotId: string): Promise<string | null> {
+  const ride = await Ride.findOne({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } }).select('_id').lean();
+  return ride ? String(ride._id) : null;
+}
+
+/** No more offers. In the middle of a trip the entry stays (as offline): its last fix is the anti-teleport reference. */
 export function markPilotOffline(pilotId: string) {
   rejected.delete(pilotId);
-  locationStore.remove(pilotId);
+  if (locationStore.get(pilotId)?.status === 'on_ride') {
+    locationStore.setStatus(pilotId, 'on_ride', { online: false, profileCheckedAt: 0 });
+  } else {
+    locationStore.remove(pilotId);
+  }
 }
 
 export function markPilotOnRide(pilotId: string, rideId: string) {

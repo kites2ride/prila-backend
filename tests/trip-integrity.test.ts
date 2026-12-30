@@ -1,6 +1,7 @@
 import { Types } from 'mongoose';
 import { describe, expect, it } from 'vitest';
 import { ConfigSingleton } from '../src/modules/app/model.js';
+import { Pilot } from '../src/modules/auth/model.js';
 import { ingestPilotLocation } from '../src/modules/dispatch/intake.js';
 import { locationStore } from '../src/modules/dispatch/locationStore.js';
 import { FraudFlag } from '../src/modules/fraud/model.js';
@@ -8,8 +9,9 @@ import { LedgerEntry } from '../src/modules/ledger/model.js';
 import { settleRideCompletion } from '../src/modules/ledger/service.js';
 import { ReferralRecord } from '../src/modules/referrals/model.js';
 import { Ride } from '../src/modules/rides/model.js';
+import { configCache } from '../src/lib/cache.js';
 import { setupTestApp } from './helpers.js';
-import { call, completeRide, newPilot, newRider, PICKUP, runRide, seedRideDoc, setFare } from './flow.js';
+import { call, completeRide, DROP, newPilot, newRider, PICKUP, runRide, seedRideDoc, setFare } from './flow.js';
 
 setupTestApp();
 
@@ -19,10 +21,13 @@ async function enableIntegrity(over: object = {}) {
     { key: 'dispatch' },
     { $set: { value: { ...(doc!.value as object), minTripDurationSec: 60, minTripMovementM: 100, ...over } } },
   );
+  configCache.clear();
 }
 
+/** The pilot drove there over the last 10 minutes (a jump from the last known spot is refused, live entry or not). */
 const moveTo = async (pilotId: string, lat: number, lng: number) => {
   locationStore.remove(pilotId);
+  await Pilot.updateOne({ _id: pilotId }, { $set: { lastLocationAt: new Date(Date.now() - 10 * 60_000) } });
   expect((await ingestPilotLocation(pilotId, { lat, lng }, { forceOnline: true })).ok).toBe(true);
 };
 
@@ -92,7 +97,7 @@ describe('complete() fake-trip sanity', () => {
     const pilot = await newPilot();
     const { rideId } = await runRide(rider, pilot);
     await Ride.updateOne({ _id: rideId }, { $set: { startedAt: new Date(Date.now() - 5 * 60_000) } });
-    await moveTo(pilot.id, PICKUP.lat + 0.005, PICKUP.lng); // ~550 m from pickup
+    await moveTo(pilot.id, DROP.lat, DROP.lng);
     const done = await completeRide(pilot, rideId);
     expect(done.statusCode, done.body).toBe(200);
     const ride = (await Ride.findById(rideId))!;

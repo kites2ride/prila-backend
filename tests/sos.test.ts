@@ -131,8 +131,11 @@ describe('PATCH /sos/:id/location', () => {
   it('caps locationHistory at the last 100 pings', async () => {
     const r = await login('customer', '9800000105');
     const id = (await api('POST', '/sos/trigger', { token: r.access, body: { lat: 10, lng: 20 } })).body.data.id;
+    // 96 earlier pings (0.096° north by now), then real ones: a whole run would hit the 60 pings per minute limit.
+    const old = Array.from({ length: 96 }, (_, i) => ({ lat: 10 + (i + 1) / 1000, lng: 20, timestamp: new Date() }));
+    await SosAlert.updateOne({ _id: id }, { $push: { locationHistory: { $each: old } } });
     let last: any;
-    for (let i = 1; i <= 104; i++) {
+    for (let i = 97; i <= 104; i++) {
       last = await api('PATCH', `/sos/${id}/location`, { token: r.access, body: { lat: 10 + i / 1000, lng: 20 } });
       expect(last.status).toBe(200);
     }

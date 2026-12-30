@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { Types } from 'mongoose';
+import { configCache } from '../src/lib/cache.js';
 import { app, setupTestApp, DONE_PROFILE } from './helpers.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
 import { City, ConfigSingleton, FareRule } from '../src/modules/app/model.js';
@@ -44,6 +45,7 @@ async function insertDone(pilotId: string, riderId: string, over: Record<string,
     distanceM: 3000,
     fareTotalPaise: 5000,
     createdAt: now,
+    completedAt: now,
     updatedAt: now,
     ...over,
   });
@@ -100,6 +102,7 @@ describe('self-ride guard in accept()', () => {
 
     const doc = await ConfigSingleton.findOne({ key: 'dispatch' });
     await ConfigSingleton.updateOne({ key: 'dispatch' }, { $set: { value: { ...(doc!.value as object), blockSelfRides: false } } });
+    configCache.clear();
     const off = await bookAs('9000000034', '9000000034');
     expect((await off.accept()).statusCode).toBe(200);
     expect(await FraudFlag.countDocuments({ type: 'SELF_RIDE_BLOCKED' })).toBe(0);

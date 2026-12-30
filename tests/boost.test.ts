@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { configCache } from '../src/lib/cache.js';
 import { app, setupTestApp } from './helpers.js';
 import { Pilot } from '../src/modules/auth/model.js';
 import { City, ConfigSingleton, FareRule } from '../src/modules/app/model.js';
@@ -169,10 +170,12 @@ describe('fare boost (rider raises the fare when no pilot accepts)', () => {
   it('can be switched off by ops (boostMaxPaise = 0)', async () => {
     const { rider, rideId } = await noPilotRide({ rider: '9000000208', pilot: '9000000209' });
     await ConfigSingleton.findOneAndUpdate({ key: 'dispatch' }, { $set: { 'value.boostMaxPaise': 0 } }, { upsert: true });
+    configCache.clear();
     const res = await boost(rider.token, rideId, 1000);
     expect(res.statusCode).toBe(400);
     expect(res.json().error.code).toBe('BOOST_DISABLED');
     await ConfigSingleton.updateOne({ key: 'dispatch' }, { $set: { 'value.boostMaxPaise': 5000 } });
+    configCache.clear();
   });
 
   it('exposes the step and cap to the app via bootstrap', async () => {

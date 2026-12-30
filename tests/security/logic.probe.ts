@@ -3,7 +3,7 @@ import { setupTestApp, profileFill } from '../helpers.js';
 import { City, FareRule } from '../../src/modules/app/model.js';
 import { Pilot, Rider } from '../../src/modules/auth/model.js';
 import { PayoutRequest, PilotWallet } from '../../src/modules/ledger/model.js';
-import { adminToken, api, login, OID, seedRide } from './util.js';
+import { adminToken, api, login, OID, saveUpi, seedRide } from './util.js';
 
 setupTestApp();
 
@@ -174,21 +174,23 @@ describe('10. bulk student approval abuse', () => {
     expect(await AdminAuditLog.countDocuments({ action: 'student_id.bulk_approve' })).toBe(1);
   });
 
-  it('FINDING-PROBE: all_pending with no filter is a single call that approves EVERY pending ID (no cap / confirmation)', async () => {
+  it('all_pending is capped per call: one click never approves an unlimited queue', async () => {
     const admin = await adminToken();
     await seedPending(120);
     const res = await api('POST', '/admin/kyc/students/bulk-approve', { token: admin, body: { mode: 'all_pending' } });
     // Secure behaviour: bounded per call (like mode=selected, max 100).
-    expect(res.body.data.approvedCount).toBeLessThanOrEqual(100);
+    expect(res.body.data.approvedCount).toBe(100);
+    expect(await Rider.countDocuments({ studentStatus: 'pending' })).toBe(20);
   });
 });
 
 describe('11. payouts, money & ratings', () => {
   it('payout request rejects zero, negative, fractional, string and over-balance amounts', async () => {
     const p = await login('pilot', '9500000010');
+    await saveUpi(p.access);
     await PilotWallet.create({ pilotId: p.id, balancePaise: 5000, duesPaise: 0 } as never);
     for (const amountPaise of [0, -5, 1.5, '1000', null, 6000, 1e21]) {
-      const r = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise, method: 'upi', upiId: 'a@upi' } });
+      const r = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise } });
       expect(r.status, String(amountPaise)).toBeGreaterThanOrEqual(400);
     }
     expect(await PayoutRequest.countDocuments({})).toBe(0);
@@ -196,9 +198,10 @@ describe('11. payouts, money & ratings', () => {
 
   it('FINDING-PROBE: 6 concurrent payout requests create at most ONE pending payout', async () => {
     const p = await login('pilot', '9500000011');
+    await saveUpi(p.access);
     await PilotWallet.create({ pilotId: p.id, balancePaise: 5000, duesPaise: 0 } as never);
     await Promise.all(
-      Array.from({ length: 6 }, () => api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000, method: 'upi', upiId: 'a@upi' } })),
+      Array.from({ length: 6 }, () => api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000 } })),
     );
     expect(await PayoutRequest.countDocuments({ pilotId: p.id as never })).toBe(1);
   });

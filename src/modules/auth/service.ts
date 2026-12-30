@@ -1,4 +1,5 @@
 import { createHash, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isIPv6 } from 'node:net';
 import { dummyHash, isHashed, verifyPassword } from '../../lib/password.js';
 
 function safeEqual(a: string, b: string): boolean {
@@ -12,10 +13,10 @@ import { AppError } from '../../lib/errors.js';
 import { OtpChallenge, OtpPhoneLimit, Pilot, RefreshToken, Rider } from './model.js';
 import { assertAdminNotLocked, clearAdminLoginFailures, recordAdminLoginFailure } from './adminLockout.js';
 import { assertTokenClaims } from '../../plugins/auth.js';
-import { assertGlobalSmsAvailable, sendOtpSms } from './sms.js';
+import { sendOtpSms } from './sms.js';
 import { isCustomerProfileComplete } from './riderProfile.js';
 import { generateCode } from '../referrals/service.js';
-import { assertPhoneNotDeleted } from './phoneHistory.js';
+import { assertPhoneNotDeleted, assertPilotPhoneNotBanned } from './phoneHistory.js';
 
 /** Best effort at signup; /referrals/me creates the code lazily if this ever fails. */
 async function ensureReferralCode(kind: 'CUSTOMER' | 'PILOT', userId: string) {
@@ -42,7 +43,7 @@ export function normalizePhone(phone: string): string {
 }
 
 /**
- * Per-IP hourly request counter (SMS-pumping guard). In-memory: per instance, a best-effort burst limiter.
+ * Per-IP hourly counter of OTP codes sent (SMS-pumping guard). In-memory: per instance, a best-effort burst limiter.
  * Bounded: at the cap the OLDEST entries are evicted (Map keeps insertion order; a refreshed window re-inserts its key
  * at the end), so a flood of fresh IPs can never wipe the counters of everyone else.
  */
@@ -56,8 +57,25 @@ export function _otpIpLimiterForTests(max?: number) {
   if (max !== undefined) ipMapMax = max;
   return ipHits;
 }
-function assertIpAllowed(ip: string | undefined, now: number): void {
-  if (!ip) return;
+/** One IPv6 customer owns a whole /64 (2^64 addresses), so IPv6 clients are counted per /64, not per address. */
+export function otpIpKey(ip: string): string {
+  const v4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (v4) return v4[1]!;
+  if (!isIPv6(ip)) return ip;
+  const [head = '', tail] = ip.split('%')[0]!.toLowerCase().split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const full = tail === undefined ? left : [...left, ...Array<string>(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+  return `${full.slice(0, 4).map((h) => parseInt(h, 16).toString(16)).join(':')}::/64`;
+}
+/** The code never went out (cooldown, per-phone cap, SMS failure): it does not count against the IP. */
+function refundIp(ip: string | undefined): void {
+  const hit = ip ? ipHits.get(otpIpKey(ip)) : undefined;
+  if (hit && hit.count > 0) hit.count -= 1;
+}
+function assertIpAllowed(rawIp: string | undefined, now: number): void {
+  if (!rawIp) return;
+  const ip = otpIpKey(rawIp);
   const max = env().OTP_IP_MAX_PER_HOUR;
   const hit = ipHits.get(ip);
   if (!hit || hit.resetAt <= now) {
@@ -79,60 +97,105 @@ function assertIpAllowed(ip: string | undefined, now: number): void {
 
 const DAY_MS = 24 * 60 * 60_000;
 
+/** Atomic single-document upsert on the phone's limit row (safe across instances, survives restarts). */
+async function updatePhoneLimit(phone: string, pipeline: Record<string, unknown>[]): Promise<Record<string, unknown>> {
+  const run = () =>
+    OtpPhoneLimit.collection.findOneAndUpdate({ phone }, pipeline, { upsert: true, returnDocument: 'after' });
+  try {
+    return ((await run()) ?? {}) as Record<string, unknown>;
+  } catch (err) {
+    // Two first-ever requests raced on the unique phone index: the doc exists now, retry once.
+    if ((err as { code?: number }).code !== 11000) throw err;
+    return ((await run()) ?? {}) as Record<string, unknown>;
+  }
+}
+
+/** How often a phone past its daily send cap may still get a code. */
+const OVER_CAP_SEND_EVERY_MS = 60 * 60_000;
+
 /**
- * Atomically claim one unit of a rolling 24h per-phone budget (`send` = codes sent, `fail` = wrong guesses).
- * One single-document pipeline upsert: if the window is older than 24h it restarts at 1, otherwise the counter is
- * incremented only while below `max`. Survives restarts and is safe across instances.
- * Returns null when claimed, or the seconds until the window frees up when the budget is spent.
+ * Atomically claim one code from the phone's rolling 24h send budget. Past the budget, one code per hour is still
+ * allowed: a hard stop would let anyone who knows a number request its codes and lock the owner out for a day.
+ * Throws 429 OTP_REQUEST_LIMIT, or returns how to give the unit back when no SMS went out.
  */
-async function claimDailyBudget(phone: string, kind: 'send' | 'fail', max: number, now: number): Promise<number | null> {
-  const startF = kind === 'send' ? 'sendWindowStart' : 'failWindowStart';
-  const countF = kind === 'send' ? 'sendCount' : 'failCount';
-  const okF = kind === 'send' ? '_sendOk' : '_failOk';
+async function claimPhoneSend(phone: string, max: number, now: number): Promise<() => Promise<void>> {
   const nowD = new Date(now);
-  const fresh = { $and: [{ $ne: [{ $type: `$${startF}` }, 'missing'] }, { $gt: [`$${startF}`, new Date(now - DAY_MS)] }] };
-  const pipeline = [
-    { $set: { [okF]: { $or: [{ $not: [fresh] }, { $lt: [{ $ifNull: [`$${countF}`, 0] }, max] }] }, _fresh: fresh } },
+  const doc = await updatePhoneLimit(phone, [
+    { $set: { _fresh: { $gt: [{ $ifNull: ['$sendWindowStart', null] }, new Date(now - DAY_MS)] } } },
     {
       $set: {
-        [startF]: { $cond: ['$_fresh', `$${startF}`, nowD] },
-        [countF]: { $cond: ['$_fresh', { $cond: [`$${okF}`, { $add: [{ $ifNull: [`$${countF}`, 0] }, 1] }, `$${countF}`] }, 1] },
+        sendWindowStart: { $cond: ['$_fresh', '$sendWindowStart', nowD] },
+        // Counts one past `max` at most: that value means "over the cap".
+        sendCount: { $cond: ['$_fresh', { $min: [{ $add: [{ $ifNull: ['$sendCount', 0] }, 1] }, max + 1] }, 1] },
         touchedAt: nowD,
       },
     },
     { $unset: '_fresh' },
-  ];
-  const run = () =>
-    OtpPhoneLimit.collection.findOneAndUpdate({ phone }, pipeline, { upsert: true, returnDocument: 'after' });
-  let doc;
-  try {
-    doc = await run();
-  } catch (err) {
-    // Two first-ever requests raced on the unique phone index: the doc exists now, retry once.
-    if ((err as { code?: number }).code !== 11000) throw err;
-    doc = await run();
+  ]);
+  if (((doc.sendCount as number | undefined) ?? 0) <= max) {
+    return async () => {
+      await OtpPhoneLimit.updateOne({ phone, sendCount: { $gt: 0 } }, { $inc: { sendCount: -1 } });
+    };
   }
-  if (!doc) return null;
-  const ok = (doc as Record<string, unknown>)[okF] !== false;
-  await OtpPhoneLimit.collection.updateOne({ _id: doc._id }, { $unset: { [okF]: '' } });
-  if (ok) return null;
-  const start = ((doc as Record<string, unknown>)[startF] as Date | undefined)?.getTime() ?? now;
-  return Math.max(1, Math.ceil((start + DAY_MS - now) / 1000));
+  const hourly = await OtpPhoneLimit.updateOne(
+    { phone, $or: [{ overCapSentAt: null }, { overCapSentAt: { $lte: new Date(now - OVER_CAP_SEND_EVERY_MS) } }] },
+    { $set: { overCapSentAt: nowD } },
+  );
+  if (hourly.modifiedCount === 1) {
+    return async () => {
+      await OtpPhoneLimit.updateOne({ phone, overCapSentAt: nowD }, { $unset: { overCapSentAt: 1 } });
+    };
+  }
+  const last = (doc.overCapSentAt as Date | undefined)?.getTime() ?? now;
+  throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429, {
+    retryAfterSec: Math.max(1, Math.ceil((last + OVER_CAP_SEND_EVERY_MS - now) / 1000)),
+  });
 }
 
-/** Give back a send unit (the SMS never went out, or the hourly / cooldown throttle rejected the request). */
-async function refundDailySend(phone: string): Promise<void> {
-  await OtpPhoneLimit.updateOne({ phone, sendCount: { $gt: 0 } }, { $inc: { sendCount: -1 } });
+function failLockedError(until: number, now: number): AppError {
+  return new AppError('OTP_LOCKED', 'Too many wrong codes. Try again later.', 429, {
+    retryAfterSec: Math.max(1, Math.ceil((until - now) / 1000)),
+  });
 }
 
-/** 429 OTP_LOCKED while the phone has spent its 24h wrong-guess budget (read only). */
+/** 429 OTP_LOCKED while the phone is in its wrong-code cooldown (read only). */
 async function assertNotFailLocked(phone: string, now: number): Promise<void> {
   if (env().OTP_MAX_FAILED_PER_DAY <= 0) return;
-  const lim = await OtpPhoneLimit.findOne({ phone }).select('failWindowStart failCount').lean();
-  const start = lim?.failWindowStart?.getTime();
-  if (start !== undefined && now - start < DAY_MS && (lim?.failCount ?? 0) >= env().OTP_MAX_FAILED_PER_DAY) {
-    const retryAfterSec = Math.max(1, Math.ceil((start + DAY_MS - now) / 1000));
-    throw new AppError('OTP_LOCKED', 'Too many wrong codes. Try again later.', 429, { retryAfterSec });
+  const lim = await OtpPhoneLimit.findOne({ phone }).select('failLockedUntil').lean();
+  const until = lim?.failLockedUntil?.getTime() ?? 0;
+  if (until > now) throw failLockedError(until, now);
+}
+
+/**
+ * Atomically claim one guess (before the code is compared, so parallel guesses cannot overshoot). The guess that uses up
+ * the budget starts a cooldown of OTP_FAIL_LOCK_MINUTES; once it is over the count starts again. A resend never resets
+ * the count, a successful login does.
+ */
+async function claimGuess(phone: string, max: number, now: number): Promise<void> {
+  const nowD = new Date(now);
+  const lockUntil = new Date(now + env().OTP_FAIL_LOCK_MINUTES * 60_000);
+  const count = { $ifNull: ['$failCount', 0] };
+  const doc = await updatePhoneLimit(phone, [
+    { $set: { _locked: { $gt: [{ $ifNull: ['$failLockedUntil', null] }, nowD] } } },
+    {
+      $set: {
+        // Still counting: younger than 24h and the budget is not used up (used up + not locked = the cooldown is over).
+        _fresh: { $and: [{ $gt: [{ $ifNull: ['$failWindowStart', null] }, new Date(now - DAY_MS)] }, { $lt: [count, max] }] },
+      },
+    },
+    {
+      $set: {
+        failWindowStart: { $cond: [{ $or: ['$_locked', '$_fresh'] }, '$failWindowStart', nowD] },
+        failCount: { $cond: ['$_locked', { $add: [max, 1] }, { $cond: ['$_fresh', { $add: [count, 1] }, 1] }] },
+        touchedAt: nowD,
+      },
+    },
+    { $set: { failLockedUntil: { $cond: ['$_locked', '$failLockedUntil', { $cond: [{ $gte: ['$failCount', max] }, lockUntil, null] }] } } },
+    { $unset: ['_fresh', '_locked'] },
+  ]);
+  // Only a claim made while already locked reads back max + 1.
+  if (((doc.failCount as number | undefined) ?? 0) > max) {
+    throw failLockedError((doc.failLockedUntil as Date | undefined)?.getTime() ?? now, now);
   }
 }
 
@@ -143,7 +206,7 @@ function demoFlagsAllowed(): boolean {
 
 export function isDemoPhone(phone: string): boolean {
   const e = env();
-  return /^\d{4}$/.test(e.DEMO_OTP_CODE) && e.DEMO_OTP_PHONES.includes(phone);
+  return /^\d+$/.test(e.DEMO_OTP_CODE) && e.DEMO_OTP_CODE.length === e.OTP_LENGTH && e.DEMO_OTP_PHONES.includes(phone);
 }
 
 export async function requestOtp(
@@ -160,29 +223,22 @@ export async function requestOtp(
     throw new AppError('INVALID_PHONE', 'Enter a valid 10-digit Indian mobile number', 400);
   }
   // Allowlisted QA / Play-review numbers get the fixed code and no SMS; every other number gets a random one.
-  const code = demoPhone ? e.DEMO_OTP_CODE : randomInt(1000, 10000).toString();
+  const code = demoPhone ? e.DEMO_OTP_CODE : randomInt(10 ** (e.OTP_LENGTH - 1), 10 ** e.OTP_LENGTH).toString();
   const now = Date.now();
   const expiresAt = new Date(now + OTP_TTL_MS);
   const cooldownMs = e.OTP_RESEND_COOLDOWN_SEC * 1000;
 
-  assertIpAllowed(ctx.ip, now);
-  // Allowlisted demo (Play-review) numbers are exempt from both 24h caps so reviewers can never be locked out.
+  // Allowlisted demo (Play-review) numbers are exempt from both per-phone caps so reviewers can never be locked out.
   if (!demoPhone) await assertNotFailLocked(phone, now);
-  // Global daily SMS cap (OTP_GLOBAL_MAX_PER_DAY): refuse early, before any per-phone budget is spent. Demo numbers
-  // send no SMS, so they neither count nor get blocked. The atomic claim itself happens right before the MSG91 call.
-  if (!demoPhone) await assertGlobalSmsAvailable(app.log, now);
-
-  // Rolling 24h per-phone send cap (not reset by anything but time). 0 = off. Demo numbers send no SMS: exempt.
-  if (!demoPhone && e.OTP_MAX_SENDS_PER_DAY > 0) {
-    const retryAfterSec = await claimDailyBudget(phone, 'send', e.OTP_MAX_SENDS_PER_DAY, now);
-    if (retryAfterSec !== null) {
-      throw new AppError('OTP_REQUEST_LIMIT', 'Too many OTP requests. Try again later.', 429, { retryAfterSec });
-    }
-  }
+  assertIpAllowed(ctx.ip, now);
+  let refundSend: (() => Promise<void>) | null = null;
   try {
+    if (!demoPhone && e.OTP_MAX_SENDS_PER_DAY > 0) refundSend = await claimPhoneSend(phone, e.OTP_MAX_SENDS_PER_DAY, now);
     return await issueOtpChallenge(app, { phone, app: input.app, code, demoPhone, now, expiresAt, cooldownMs });
   } catch (err) {
-    if (!demoPhone && e.OTP_MAX_SENDS_PER_DAY > 0) await refundDailySend(phone);
+    // No code went out (hourly / cooldown throttle, SMS failure): give both budgets back.
+    refundIp(ctx.ip);
+    await refundSend?.();
     throw err;
   }
 }
@@ -243,7 +299,8 @@ async function issueOtpChallenge(
     }
   }
 
-  const payload: { expiresInSec: number; debugCode?: string } = { expiresInSec: OTP_TTL_MS / 1000 };
+  // `codeLength` lets the apps draw the right number of boxes.
+  const payload: { expiresInSec: number; codeLength: number; debugCode?: string } = { expiresInSec: OTP_TTL_MS / 1000, codeLength: e.OTP_LENGTH };
   // The OTP is only ever echoed outside production, and only when a dev flag is explicitly on.
   if (demoFlagsAllowed() && (e.ALLOW_OTP_DEBUG || e.DEMO_OTP_AUTOFILL)) {
     payload.debugCode = code;
@@ -273,15 +330,10 @@ export async function verifyOtp(
     );
     if (!claimed) throw new AppError('OTP_LOCKED', 'Too many attempts', 429);
 
-    // Rolling 24h guess budget per phone, which a resend does NOT reset. Claimed atomically before the compare
-    // (parallel guesses cannot overshoot); a successful login clears it below.
-    // 0 = off; demo numbers exempt.
+    // Guess budget per phone, which a resend does NOT reset: after OTP_MAX_FAILED_PER_DAY wrong codes the phone cools down
+    // for OTP_FAIL_LOCK_MINUTES. A successful login clears it below. 0 = off; demo numbers exempt.
     const failCap = env().OTP_MAX_FAILED_PER_DAY;
-    const lockedForSec =
-      failCap > 0 && !isDemoPhone(phone) ? await claimDailyBudget(phone, 'fail', failCap, Date.now()) : null;
-    if (lockedForSec !== null) {
-      throw new AppError('OTP_LOCKED', 'Too many wrong codes. Try again later.', 429, { retryAfterSec: lockedForSec });
-    }
+    if (failCap > 0 && !isDemoPhone(phone)) await claimGuess(phone, failCap, Date.now());
 
     if (!safeEqual(claimed.codeHash, hashOtp(input.code))) {
       throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
@@ -291,7 +343,7 @@ export async function verifyOtp(
     const consumed = await OtpChallenge.deleteOne({ _id: challenge._id });
     if (consumed.deletedCount !== 1) throw new AppError('OTP_INVALID', 'Invalid OTP', 400);
     await OtpChallenge.deleteMany({ phone, app: input.app });
-    await OtpPhoneLimit.updateOne({ phone }, { $set: { failCount: 0 }, $unset: { failWindowStart: 1 } });
+    await OtpPhoneLimit.updateOne({ phone }, { $set: { failCount: 0 }, $unset: { failWindowStart: 1, failLockedUntil: 1 } });
   }
 
   if (input.app === 'customer') {
@@ -313,6 +365,8 @@ export async function verifyOtp(
     return { ...tokens, isNewUser, profileCompleted };
   }
 
+  // A banned pilot cannot delete the account and sign up again with the same number.
+  await assertPilotPhoneNotBanned(phone);
   let pilot = await Pilot.findOne({ phone });
   if (!pilot) {
     pilot = await Pilot.create({ phone });

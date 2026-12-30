@@ -143,14 +143,23 @@ export type BulkApproveInput =
   | { mode: 'all_pending'; before?: Date };
 
 const NOTIFY_CHUNK = 25;
+/** Most IDs one bulk call can approve, whichever mode (the `selected` list has the same limit in routes.ts). */
+const BULK_APPROVE_MAX = 100;
 
-/** Same approved fields as a single approve; only rows still `pending` are touched. Pushes run in the background. */
+/**
+ * Same approved fields as a single approve; only rows still `pending` are touched. `all_pending` takes the oldest
+ * BULK_APPROVE_MAX, so one click never clears an unlimited queue. Pushes run in the background.
+ */
 export async function bulkApproveStudentIds(actor: string, input: BulkApproveInput, now: Date = new Date()) {
   const filter: Record<string, unknown> = { studentStatus: 'pending' };
   if (input.mode === 'selected') filter._id = { $in: input.ids };
   else if (input.before) filter.studentSubmittedAt = { $lte: input.before };
 
-  const matched = await Rider.find(filter as never).select('_id').lean();
+  const matched = await Rider.find(filter as never)
+    .sort({ studentSubmittedAt: 1, _id: 1 })
+    .limit(BULK_APPROVE_MAX)
+    .select('_id')
+    .lean();
   const requested = input.mode === 'selected' ? input.ids.length : matched.length;
   const until = new Date(now.getTime() + VALID_DAYS * DAY_MS);
   const res = matched.length

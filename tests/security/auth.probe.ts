@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { setupTestApp } from '../helpers.js';
+import { AdminLoginAttempt } from '../../src/modules/auth/adminLockout.js';
 import { Pilot, Rider } from '../../src/modules/auth/model.js';
 import { PUBLIC, adminToken, api, discoverRoutes, fill, forge, login, now, role, TEST_SECRET } from './util.js';
 
@@ -206,6 +207,7 @@ describe('4. OTP, admin-login brute force & rate limiting', () => {
   });
 
   it('admin login: wrong password and unknown email give the same generic 401', async () => {
+    await AdminLoginAttempt.deleteMany({}); // the brute-force probes above locked ops@prila.local (429 ADMIN_LOCKED)
     const a = await api('POST', '/admin/login', { body: { email: 'ops@prila.local', password: 'nope-nope' } });
     const b = await api('POST', '/admin/login', { body: { email: 'ghost@prila.local', password: 'nope-nope' } });
     expect(a.status).toBe(401);

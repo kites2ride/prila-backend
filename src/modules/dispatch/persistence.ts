@@ -1,10 +1,19 @@
+import { createLogger } from '../../lib/logger.js';
 import { Pilot } from '../auth/model.js';
 import { getDispatchConfig } from './config.js';
 import { locationStore } from './locationStore.js';
+import type { PilotLiveState } from './types.js';
 
 let sweepTimer: NodeJS.Timeout | undefined;
 let persistTimer: NodeJS.Timeout | undefined;
 const dirty = new Set<string>();
+type SavedPosition = Pick<PilotLiveState, 'lng' | 'lat' | 'updatedAt' | 'cell'>;
+/** Positions whose write failed, kept until a later write succeeds (the pilot may have left the live store by then). */
+const unsaved = new Map<string, SavedPosition>();
+let running: Promise<void> | undefined;
+
+let logger: ReturnType<typeof createLogger> | null = null;
+const log = () => (logger ??= createLogger());
 
 export function markDirty(pilotId: string) {
   dirty.add(pilotId);
@@ -12,11 +21,13 @@ export function markDirty(pilotId: string) {
 
 export function startDispatchWorkers() {
   stopDispatchWorkers();
-  void tickSweep();
-  void tickPersist();
+  const sweep = () => void tickSweep().catch((err) => log().warn({ err }, 'dispatch sweep failed'));
+  const persist = () => void persistPositions();
+  sweep();
+  persist();
   void getDispatchConfig().then((cfg) => {
-    sweepTimer = setInterval(() => void tickSweep(), cfg.sweepIntervalSec * 1000);
-    persistTimer = setInterval(() => void tickPersist(), cfg.persistIntervalSec * 1000);
+    sweepTimer = setInterval(sweep, cfg.sweepIntervalSec * 1000);
+    persistTimer = setInterval(persist, cfg.persistIntervalSec * 1000);
     if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
     if (typeof persistTimer.unref === 'function') persistTimer.unref();
   });
@@ -38,26 +49,47 @@ async function tickSweep() {
   for (const id of freed) markDirty(id);
 }
 
-async function tickPersist() {
-  if (!dirty.size) return;
-  const ids = [...dirty];
+/**
+ * Saves the positions that changed since the last run, in one bulk write. Never throws: a failed batch stays queued and
+ * goes out with the next run (30 s later), using the pilot's newest position by then.
+ */
+export function persistPositions(): Promise<void> {
+  return (running ??= savePositions().finally(() => {
+    running = undefined;
+  }));
+}
+
+async function savePositions(): Promise<void> {
+  const batch = new Map<string, SavedPosition>();
+  for (const id of dirty) {
+    const p = locationStore.get(id) ?? unsaved.get(id);
+    if (p) batch.set(id, p);
+  }
+  // Cleared before the write, so a ping that lands during it marks its pilot again for the next run.
   dirty.clear();
-  const ops = [];
-  for (const id of ids) {
-    const p = locationStore.get(id);
-    if (!p) continue;
-    ops.push(
-      Pilot.updateOne(
-        { _id: id },
-        {
-          $set: {
-            location: { type: 'Point', coordinates: [p.lng, p.lat] },
-            lastLocationAt: new Date(p.updatedAt),
-            h3Cell: p.cell,
+  unsaved.clear();
+  if (!batch.size) return;
+  try {
+    await Pilot.bulkWrite(
+      [...batch].map(([id, p]) => ({
+        updateOne: {
+          filter: { _id: id },
+          update: {
+            $set: {
+              location: { type: 'Point', coordinates: [p.lng, p.lat] },
+              lastLocationAt: new Date(p.updatedAt),
+              h3Cell: p.cell,
+            },
           },
         },
-      ),
+      })),
+      { ordered: false },
     );
+  } catch (err) {
+    for (const [id, p] of batch) {
+      dirty.add(id);
+      unsaved.set(id, p);
+    }
+    log().warn({ err, pilots: batch.size }, 'pilot position save failed, will retry');
   }
-  if (ops.length) await Promise.all(ops);
 }

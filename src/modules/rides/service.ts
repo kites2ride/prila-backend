@@ -3,6 +3,7 @@ import { limitEstimate, round4 } from '../maps/service.js';
 import type { FastifyInstance } from 'fastify';
 import { Types } from 'mongoose';
 import { env } from '../../config/env.js';
+import { HEAVY_QUERY_MAX_MS } from '../../lib/db.js';
 import { AppError } from '../../lib/errors.js';
 import { City, FareRule } from '../app/model.js';
 import { Pilot, Rider } from '../auth/model.js';
@@ -45,8 +46,9 @@ import {
 } from '../dispatch/index.js';
 import { locationStore } from '../dispatch/locationStore.js';
 import { dispatchStats } from '../dispatch/stats.js';
-import { SHAKTHI_MISMATCH_REASON, blockPilotForRider, blockedPilotIds, calculateCancellationFee, isPilotFaultReason } from './cancelPolicy.js';
-import { assertShakthiEligible, pauseAfterIdentityMismatch, recordMaleRiderStrike, shakthiAvailability as shakthiAvailabilityFor, shakthiVisibleTo } from '../shakthi/service.js';
+import { pastPlaceForPilot } from './pastPlace.js';
+import { SHAKTHI_MISMATCH_REASON, assignedAt, blockPilotForRider, blockedPilotIds, calculateCancellationFee, isPilotFaultReason } from './cancelPolicy.js';
+import { assertShakthiEligible, recordMaleRiderStrike, reportIdentityMismatch, shakthiSearchAllowed, shakthiAvailability as shakthiAvailabilityFor, shakthiVisibleTo } from '../shakthi/service.js';
 import { findCandidatePilots, getCustomerFlags, getMatchingConfig } from './matching.js';
 import { BREADCRUMB_MAX, Ride, RideQuote, type RideStatus } from './model.js';
 import { summarizeTrip } from './tripStats.js';
@@ -616,6 +618,8 @@ export async function boostRide(app: FastifyInstance, riderId: string, rideId: s
   if (ride.status !== 'searching' && ride.status !== 'no_pilot_found') {
     throw new AppError('RIDE_STATE_INVALID', 'The fare can only be raised while we are finding a pilot', 409);
   }
+  // Same gate as booking: a rider blocked from Shakthi since then cannot raise the fare back into the pool.
+  if (ride.shakthiRequested) await assertShakthiEligible(riderId, String(ride.cityId), ride.serviceType ?? '');
   if (cfg.boostMaxPaise <= 0) throw new AppError('BOOST_DISABLED', 'Raising the fare is not available right now', 400);
   // Re-opening a "no pilot found" ride must not put the rider in two live rides (they may have booked again since).
   if (ride.status === 'no_pilot_found') {
@@ -685,7 +689,12 @@ async function offerBatchLegacy(app: FastifyInstance, rideId: string) {
   const ride = await Ride.findById(rideId);
   if (!ride || ride.status !== 'searching') return;
   // Maintenance: never send a new batch; the search ends as "no pilot found" (same as the batch dispatcher).
-  if ((ride.searchExpiresAt && ride.searchExpiresAt.getTime() < Date.now()) || (await getMaintenanceState()).enabled) {
+  // Same for a Shakthi ride whose rider is no longer eligible.
+  if (
+    (ride.searchExpiresAt && ride.searchExpiresAt.getTime() < Date.now()) ||
+    (await getMaintenanceState()).enabled ||
+    !(await shakthiSearchAllowed(ride))
+  ) {
     await transition(rideId, 'searching', 'no_pilot_found', {}, 'system');
     emitToRider(app, String(ride.riderId), 'ride:updated', { rideId });
     return;
@@ -808,6 +817,7 @@ export async function accept(
   // Only a pilot in the offer that is open NOW (not one who was offered earlier, skipped or cancelled), and
   // only before its deadline. A missing deadline never counts as "still open".
   const me = new Types.ObjectId(pilotId);
+  const from = locationStore.get(pilotId);
   if (!(ride.currentBatchPilotIds ?? []).some((id) => String(id) === pilotId) ||
       (ride.skippedPilotIds ?? []).some((id) => String(id) === pilotId)) {
     throw new AppError('OFFER_NOT_FOR_YOU', 'This ride is no longer offered to you', 409);
@@ -834,6 +844,7 @@ export async function accept(
           pilotId,
           acceptDeadlineAt: null,
           currentBatchPilotIds: [],
+          acceptPilotLocation: from ? point(from.lng, from.lat) : null,
           pickupEtaSec: Math.round((ride.distanceM ?? 3000) / 8), // rough
         },
         $push: {
@@ -920,6 +931,9 @@ export async function skip(app: FastifyInstance, pilotId: string, rideId: string
   return { ok: true };
 }
 
+/** Straight-line speed from the accept position to the pickup that no pilot really averages (about 80 km/h). */
+const ARRIVAL_MAX_SPEED_MPS = 22;
+
 /**
  * Pilot taps "Arrived". Anti-fake-trip: the position used for the pickup geofence is the pilot's SERVER-TRACKED
  * location (live store, then the ride's last validated ping), never coordinates from the request body. It must be
@@ -962,6 +976,19 @@ export async function arrived(
   const distM = haversineM(where, { lat: Number(pickupCoords[1]), lng: Number(pickupCoords[0]) });
   if (distM > env().PICKUP_ARRIVAL_GEOFENCE_METERS) {
     throw new AppError('PILOT_TOO_FAR_FROM_PICKUP', 'Move closer to the pickup point to mark arrived', 400);
+  }
+  // Second check: could they have driven here since accepting? The per-ping speed limit alone lets a pilot go quiet for a
+  // minute and "appear" 3 km away; paid waiting must not start on that.
+  const startCoords = ride.acceptPilotLocation?.coordinates;
+  const acceptedAt = assignedAt(ride);
+  if (startCoords?.length === 2 && acceptedAt) {
+    const neededM =
+      haversineM({ lat: Number(startCoords[1]), lng: Number(startCoords[0]) }, { lat: Number(pickupCoords[1]), lng: Number(pickupCoords[0]) }) -
+      env().PICKUP_ARRIVAL_GEOFENCE_METERS;
+    if (neededM > ((Date.now() - acceptedAt.getTime()) / 1000) * ARRIVAL_MAX_SPEED_MPS) {
+      app.log.warn({ rideId, pilotId, neededM: Math.round(neededM) }, 'arrived refused: faster than possible since accepting');
+      throw new AppError('PILOT_TOO_FAR_FROM_PICKUP', 'Move closer to the pickup point to mark arrived', 400);
+    }
   }
 
   // Snapshot the waiting terms now, so a later fare rule edit cannot change this ride.
@@ -1076,10 +1103,17 @@ export async function start(
   return serializeRide(updated, { viewer: 'pilot' });
 }
 
+/** Nobody averages more than this (about 80 km/h) over a whole city trip. */
+const TRIP_MAX_AVG_SPEED_MPS = 22;
+/** Tracked distance must reach this share of the quoted one. Low enough for shortcuts and riders who get off early. */
+const TRIP_MIN_DISTANCE_SHARE = 0.4;
+
 /**
  * Fake-trip sanity at completion. Returns the reasons a trip looks fake (empty = fine):
  * `too_short_duration` (finished faster than `minTripDurationSec`) and `no_movement` (the pilot never got
- * `minTripMovementM` away from the pickup per live location / breadcrumbs). Both thresholds are admin config.
+ * `minTripMovementM` away from the pickup per live location / breadcrumbs): fixed minimums, admin config.
+ * `faster_than_possible` and `shorter_than_quoted` compare the trip with its OWN quote, so a 61 s / 120 m trip cannot
+ * collect the coupon money of a 10 km one. Each is off when its admin minimum is 0.
  */
 async function tripIntegrityReasons(
   ride: InstanceType<typeof Ride>,
@@ -1089,6 +1123,8 @@ async function tripIntegrityReasons(
   const cfg = await getDispatchConfig();
   const reasons: string[] = [];
   if (cfg.minTripDurationSec > 0 && actuals.actualDurationSec < cfg.minTripDurationSec) reasons.push('too_short_duration');
+  const quotedM = ride.distanceM ?? 0;
+  if (cfg.minTripDurationSec > 0 && actuals.actualDurationSec < quotedM / TRIP_MAX_AVG_SPEED_MPS) reasons.push('faster_than_possible');
   if (cfg.minTripMovementM > 0) {
     const pc = ride.pickup?.location?.coordinates ?? [];
     const pickup = { lat: Number(pc[1]), lng: Number(pc[0]) };
@@ -1105,6 +1141,7 @@ async function tripIntegrityReasons(
     }
     if (actuals.actualDistanceSource === 'breadcrumbs') moved = Math.max(moved, actuals.actualDistanceMeters);
     if (moved < cfg.minTripMovementM) reasons.push('no_movement');
+    if (moved < quotedM * TRIP_MIN_DISTANCE_SHARE) reasons.push('shorter_than_quoted');
   }
   return reasons;
 }
@@ -1369,9 +1406,9 @@ export async function riderCancel(
     }
     await penalisePilot();
     if (identityMismatch && pilotId) {
-      // The ride is already cancelled (guarded on status): pause the Captain and alert ops, once.
-      await pauseAfterIdentityMismatch(app, { rideId, pilotId, riderId });
-      return ended;
+      // The ride is already cancelled (guarded on status): block the pair and alert ops, once.
+      const { paused } = await reportIdentityMismatch(app, { rideId, pilotId, riderId });
+      if (paused) return ended; // the pilot gets `pilot:safety_paused` instead of the ordinary cancel notice
     }
     if (pilotId) {
       void notifyEvent('RIDE_CANCELLED_BY_RIDER', pilotId, { rideId });
@@ -1380,6 +1417,7 @@ export async function riderCancel(
   }
 
   // Rematch: same ride goes back to searching, previous pilot excluded.
+  if (ride.shakthiRequested) await assertShakthiEligible(riderId, String(ride.cityId), ride.serviceType ?? '');
   const dispatchCfg = await getDispatchConfig();
   const matching = await getMatchingConfig();
   const searchSec = dispatchCfg.enabled ? dispatchCfg.maxSearchSec : matching.maxSearchTimeSec;
@@ -1536,8 +1574,12 @@ export async function getRideForAdmin(rideId: string, adminId: string) {
   };
 }
 
-export async function getRide(rideId: string, viewer: { id: string; role: string }) {
-  const ride = await Ride.findById(rideId);
+/** Never returned by any ride response, and they grow with every search: not worth reading on a 2-second poll. */
+const RIDE_VIEW_FIELDS = '-dispatchLog -offeredPilotIds -startOtpHash';
+
+/** Loads a ride for its rider, its pilot or an admin; throws 404 / 403 for anyone else. */
+async function loadRideFor(rideId: string, viewer: { id: string; role: string }) {
+  const ride = await Ride.findById(rideId).select(RIDE_VIEW_FIELDS).lean();
   if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);
   if (viewer.role === 'access' && String(ride.riderId) !== viewer.id) {
     throw new AppError('FORBIDDEN', 'Forbidden', 403);
@@ -1555,16 +1597,12 @@ export async function getRide(rideId: string, viewer: { id: string; role: string
     if (!isAssigned && !openOffer) throw new AppError('FORBIDDEN', 'Forbidden', 403);
   }
   // admin: allowed
-  const activePickup = PILOT_PHONE_VISIBLE.includes(ride.status);
-  const pilotPhone =
-    viewer.role === 'access' && activePickup && ride.pilotId
-      ? ((await Pilot.findById(ride.pilotId).select('phone').lean())?.phone ?? null)
-      : null;
-  return serializeRide(ride, {
-    includeOtp: viewer.role === 'access' && activePickup,
-    pilotPhone,
-    viewer: viewer.role === 'pilot' ? 'pilot' : viewer.role === 'access' ? 'rider' : 'admin',
-  });
+  return ride;
+}
+
+/** Pilot / admin view of one ride. The rider's view (OTP, pilot card) is `riderRideView`. */
+export async function getRide(rideId: string, viewer: { id: string; role: 'pilot' | 'admin' }) {
+  return serializeRide(await loadRideFor(rideId, viewer), { viewer: viewer.role });
 }
 
 export async function listRides(
@@ -1574,10 +1612,22 @@ export async function listRides(
   viewer: RideViewer = 'rider',
 ) {
   const [items, total] = await Promise.all([
-    Ride.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit),
-    Ride.countDocuments(filter),
+    Ride.find(filter)
+      .select(RIDE_VIEW_FIELDS)
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .maxTimeMS(HEAVY_QUERY_MAX_MS)
+      .lean(),
+    Ride.countDocuments(filter).maxTimeMS(HEAVY_QUERY_MAX_MS),
   ]);
   return { items: items.map((r) => serializeRide(r, { viewer })), page, limit, total };
+}
+
+/** The newest ride matching `filter`, or null. For the active-ride polls: no page count. */
+export async function latestRide(filter: Record<string, unknown>, viewer: RideViewer) {
+  const ride = await Ride.findOne(filter).select(RIDE_VIEW_FIELDS).sort({ createdAt: -1 }).lean();
+  return ride ? serializeRide(ride, { viewer }) : null;
 }
 
 /** REST poll fallback when socket offer missed (industry: REST source of truth). */
@@ -1588,8 +1638,10 @@ export async function listPilotOffers(pilotId: string) {
     skippedPilotIds: { $ne: new Types.ObjectId(pilotId) },
     acceptDeadlineAt: { $gt: new Date() }, // never matches a missing deadline
   })
+    .select(RIDE_VIEW_FIELDS)
     .sort({ updatedAt: -1 })
-    .limit(5);
+    .limit(5)
+    .lean();
   const { estimatePilotNetPaise } = await import('../ledger/service.js');
   return {
     items: await Promise.all(
@@ -1636,18 +1688,22 @@ export async function setPilotOnline(
     await assertPilotInServiceArea(loc, pilot?.vehicleType);
   }
   const onTrip = online ? await Ride.exists({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } }) : null;
-  const patch: Record<string, unknown> = { online, idle: online ? !onTrip : false };
-  // Only trust a location for going online; going offline must not move the pilot.
-  if (loc && online) {
-    patch.location = point(loc.lng, loc.lat);
-  }
-  await Pilot.updateOne({ _id: pilotId }, { $set: patch });
+  await Pilot.updateOne({ _id: pilotId }, { $set: { online, idle: online ? !onTrip : false } });
   invalidatePilotProfile(pilotId); // the next ping re-reads eligibility (and forgets a recent "offline" verdict)
   if (!online) {
     markPilotOffline(pilotId);
   } else if (loc) {
-    await ingestPilotLocation(pilotId, { ...loc, accuracyM: meta?.accuracyM, recordedAt: meta?.recordedAt ?? Date.now(), isMocked: false }, { forceOnline: true });
-    markDirty(pilotId);
+    const fix = await ingestPilotLocation(pilotId, { ...loc, accuracyM: meta?.accuracyM, recordedAt: meta?.recordedAt ?? Date.now(), isMocked: false }, { forceOnline: true });
+    // Stored only once it passed the same checks as any ping: a claimed position must never become the reference the
+    // next one is checked against (off + on at the pickup used to do exactly that). Refused: the pilot is online and
+    // the following pings place them.
+    if (fix.ok) {
+      await Pilot.updateOne(
+        { _id: pilotId },
+        { $set: { location: point(fix.state.lng, fix.state.lat), lastLocationAt: new Date(fix.state.updatedAt) } },
+      );
+      markDirty(pilotId);
+    }
   }
   return { online };
 }
@@ -1675,7 +1731,7 @@ export async function updatePilotLocation(
       message: result.state.outsideAreaMessage ?? null,
     };
   }
-  if (result.ok) {
+  if (result.ok || result.tracked) {
     markDirty(pilotId);
   } else {
     app.log.warn({ pilotId, reason: result.reason }, 'pilot location ping rejected');
@@ -1683,8 +1739,9 @@ export async function updatePilotLocation(
 
   // The pilot's active trip comes from the in-memory trip cache (never trusted from the client): a routine ping
   // costs no Mongo read. An offline-toggled pilot is still on the trip, so the rider keeps seeing the vehicle
-  // even though dispatch ignores it.
-  const forwardable = result.ok || (!result.ok && result.reason === 'pilot_offline');
+  // even though dispatch ignores it. Only a fix that passed the intake checks is ever written to the ride: `arrived`
+  // and the trip checks trust it.
+  const forwardable = result.ok || result.tracked === true;
   const trip = forwardable ? await getActiveTrip(pilotId) : null;
   if (trip) {
     const rawHeading = result.ok ? result.state.headingDeg : loc.headingDeg;
@@ -1773,23 +1830,47 @@ export async function updatePilotLocation(
   };
 }
 
+/** The pilot's part is over: from here on their app shows the area only, never the rider's exact address. */
+const ENDED_FOR_PILOT: RideStatus[] = ['completed', 'paid', 'cancelled_by_rider', 'cancelled_by_pilot', 'cancelled_by_system', 'no_pilot_found'];
+
 /** Statuses where the rider may call the assigned pilot: from assignment until pickup. */
 const PILOT_PHONE_VISIBLE: RideStatus[] = ['pilot_assigned', 'pilot_arriving', 'pilot_arrived'];
 
 /**
- * Who the serialized ride is for. Money internals are NOT the rider's business:
+ * Who the serialized ride is for. Safety: a pilot never gets the rating, cancel reason or complaint a rider left on a
+ * ride (a bad rating next to an address invites retaliation), and gets no exact address once the ride is over.
+ * Money internals are NOT the rider's business:
  *  - 'rider' (default, the safest): no commission / pilot net / platform revenue / fare.configVersion / actor ids.
  *  - 'pilot': also sees their own `commissionPaise` and `pilotNetPaise` (Ride Details, offer card).
  *  - 'admin': everything, including `platformRevenuePaise`, suspicious-trip markers and actor ids.
  */
 export type RideViewer = 'rider' | 'pilot' | 'admin';
 
+type RideDoc = InstanceType<typeof Ride>;
+const docToPlain = (ride: RideDoc) => ride.toObject();
+type RidePlain = ReturnType<typeof docToPlain>;
+
+/** Plain data of a hydrated or a lean ride. Lean reads skip Mongoose defaults, so rides saved before a field existed get them here. */
+function plainRide(ride: RideDoc | RidePlain): RidePlain {
+  if ('toObject' in ride) return docToPlain(ride);
+  const r = ride;
+  return {
+    ...r,
+    fareTotalPaise: r.fareTotalPaise ?? 0,
+    paymentMethod: r.paymentMethod ?? 'cash',
+    paymentStatus: r.paymentStatus ?? 'unpaid',
+    cancellationFeePaise: r.cancellationFeePaise ?? 0,
+    timeline: r.timeline ?? [],
+    ...(r.fare ? { fare: { ...r.fare, discountPaise: r.fare.discountPaise ?? 0, boostPaise: r.fare.boostPaise ?? 0 } } : {}),
+  };
+}
+
 export function serializeRide(
-  ride: InstanceType<typeof Ride>,
+  ride: RideDoc | RidePlain,
   opts?: { includeOtp?: boolean; pilotPhone?: string | null; viewer?: RideViewer },
 ) {
   const viewer: RideViewer = opts?.viewer ?? 'rider';
-  const o = ride.toObject();
+  const o = plainRide(ride);
   const fare =
     viewer === 'admin' || !o.fare
       ? o.fare
@@ -1802,8 +1883,11 @@ export function serializeRide(
       ? o.timeline
       : (o.timeline ?? []).map((t) => {
           const { actorId: _a, ...rest } = t as unknown as Record<string, unknown>;
+          // e.g. `rider_rematch:CAPTAIN_ASKED_EXTRA_MONEY`
+          if (viewer === 'pilot' && rest.actor === 'rider') delete rest.note;
           return rest;
         });
+  const pastForPilot = viewer === 'pilot' && ENDED_FOR_PILOT.includes(o.status);
   // Rider-facing only (caller passes opts.pilotPhone), and never after pickup starts.
   const pilotPhone =
     o.pilotId && PILOT_PHONE_VISIBLE.includes(o.status) && opts?.pilotPhone
@@ -1815,11 +1899,11 @@ export function serializeRide(
     riderId: String(o.riderId),
     pilotId: o.pilotId ? String(o.pilotId) : null,
     serviceType: o.serviceType,
-    pickup: o.pickup,
-    drop: o.drop,
+    pickup: pastForPilot ? pastPlaceForPilot(o.pickup) : o.pickup,
+    drop: pastForPilot ? pastPlaceForPilot(o.drop) : o.drop,
     distanceM: o.distanceM,
     durationSec: o.durationSec,
-    routePolyline: o.routePolyline ?? null,
+    routePolyline: pastForPilot ? null : (o.routePolyline ?? null),
     fare,
     fareTotalPaise: o.fareTotalPaise,
     /** Coupon snapshot; originalFarePaise is the pre-discount fare (pilot pay base). */
@@ -1854,13 +1938,13 @@ export function serializeRide(
     acceptDeadlineAt: o.acceptDeadlineAt,
     searchExpiresAt: o.searchExpiresAt,
     timeline,
-    lastPilotLocation: o.lastPilotLocation,
+    lastPilotLocation: pastForPilot ? null : o.lastPilotLocation, // ends at the drop's door
     lastPilotLocationAt: o.lastPilotLocationAt,
     lastPilotHeading: o.lastPilotHeading ?? null,
     startOtp: opts?.includeOtp ? o.startOtpHint : undefined,
     riderRating: o.riderRating,
-    pilotRating: o.pilotRating,
-    cancelReasonCode: o.cancelReasonCode,
+    ...(viewer === 'pilot' ? {} : { pilotRating: o.pilotRating }),
+    cancelReasonCode: viewer === 'pilot' && o.status === 'cancelled_by_rider' ? undefined : o.cancelReasonCode,
     /** Fee (paise) if the rider cancels now for a rider-side reason; pilot-fault reasons are always free. */
     cancelFeePaise: calculateCancellationFee(o, 'PLAN_CHANGED'),
     /** Fee actually charged when this ride was cancelled (0 = none); null on legacy rows. */
@@ -2063,17 +2147,25 @@ const PILOT_CARD_STATUSES = ['pilot_assigned', 'pilot_arriving', 'pilot_arrived'
 
 /** Pilot card for the rider: name, approved photo, vehicle, rating. Never the pilot's phone. */
 export async function pilotCardFor(ride: { status?: string | null; pilotId?: unknown }) {
+  const p = await cardPilot(ride);
+  return p ? pilotCard(p) : null;
+}
+
+/** One read for everything a rider poll needs about the pilot; `phone` is for the ride's `pilotPhone`, never the card. */
+async function cardPilot(ride: { status?: string | null; pilotId?: unknown }) {
   if (!ride.pilotId || !PILOT_CARD_STATUSES.includes(ride.status ?? '')) return null;
-  const p = await Pilot.findById(ride.pilotId).select('name vehicleType vehicleNumber ratingAvg ratingCount photoKey').lean();
-  if (!p) return null;
-  const { signedGetUrl } = await import('../uploads/service.js');
+  return Pilot.findById(ride.pilotId).select('name phone vehicleType vehicleNumber ratingAvg ratingCount photoKey').lean();
+}
+
+async function pilotCard(p: NonNullable<Awaited<ReturnType<typeof cardPilot>>>) {
+  const { pilotPhotoUrl } = await import('../uploads/service.js');
   return {
     name: p.name ?? null,
     vehicleType: p.vehicleType ?? null,
     vehicleNumber: p.vehicleNumber ?? null,
     rating: p.ratingAvg ? Math.round(p.ratingAvg * 10) / 10 : null,
     ratingCount: p.ratingCount ?? 0,
-    photoUrl: p.photoKey ? await signedGetUrl(p.photoKey, 3600) : null,
+    photoUrl: p.photoKey ? await pilotPhotoUrl(p.photoKey) : null,
   };
 }
 
@@ -2098,9 +2190,14 @@ export async function pilotNamesFor(rides: { status?: string | null; pilotId?: u
 
 /** Rider's view of a ride: the ride + the pilot card (name only once the trip is finished). */
 export async function riderRideView(rideId: string, riderId: string) {
-  const data = await getRide(rideId, { id: riderId, role: 'access' });
-  const card = await pilotCardFor({ status: data.status, pilotId: data.pilotId });
-  if (card) return { ...data, pilot: card };
+  const ride = await loadRideFor(rideId, { id: riderId, role: 'access' });
+  const pilot = await cardPilot(ride);
+  const data = serializeRide(ride, {
+    includeOtp: PILOT_PHONE_VISIBLE.includes(ride.status),
+    pilotPhone: pilot?.phone ?? null, // serializeRide shows it before pickup only
+    viewer: 'rider',
+  });
+  if (pilot) return { ...data, pilot: await pilotCard(pilot) };
   const name = (await pilotNamesFor([data])).get(String(data.pilotId));
   return { ...data, pilot: name ? { name } : null };
 }

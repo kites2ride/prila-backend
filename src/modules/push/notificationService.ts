@@ -733,7 +733,8 @@ export async function resolveAudience(audience: CampaignAudience, targetPhone?: 
       const cutoff = new Date(Date.now() - 7 * 86_400_000);
       const recent = await Ride.distinct('riderId', { createdAt: { $gte: cutoff } });
       const everRode = await Ride.distinct('riderId');
-      const inactive = everRode.filter((id) => !recent.some((r) => String(r) === String(id)));
+      const recentRiders = new Set(recent.map(String));
+      const inactive = everRode.filter((id) => !recentRiders.has(String(id)));
       const ids = await Rider.find({ status: 'active', _id: { $in: inactive } }).distinct('_id');
       return { role: 'rider', userIds: ids.map(String) };
     }

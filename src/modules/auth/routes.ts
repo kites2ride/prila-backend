@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { ok } from '../../lib/envelope.js';
 import { authenticateAdmin, authenticatePilot, authenticateRider, isRefreshToken, revokeAdminToken, verifyRequestJwt } from '../../plugins/auth.js';
 import { AppError } from '../../lib/errors.js';
@@ -88,7 +88,7 @@ export async function authRoutes(app: FastifyInstance) {
   /**
    * Rider rotates their own fixed ride-start PIN on demand (e.g. Shakthi safety). Returns the new PIN. A ride that has not
    * started yet is re-keyed too (old PIN stops working, failed-attempt counter reset), which also unlocks a locked ride.
-   * Rate limit is per IP (many riders share one mobile-carrier IP), so it stays generous.
+   * Rate limit is per rider (see lib/rateLimit.ts).
    */
   app.post('/rider/ride-pin/regenerate', {
     preHandler: authenticateRider,
@@ -173,7 +173,23 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   app.post('/auth/refresh', {
-    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    // Counted per account, not per IP: behind a shared mobile-carrier IP other people's refreshes could otherwise stop
+    // this user from getting the fresh token their next call (an SOS, for one) needs. Tokens we did not sign: per IP.
+    config: {
+      rateLimit: {
+        max: 30,
+        timeWindow: '1 minute',
+        hook: 'preHandler',
+        keyGenerator: (req: FastifyRequest) => {
+          const token = (req.body as { refreshToken?: unknown } | null)?.refreshToken;
+          try {
+            return `refresh:${app.jwt.verify<{ sub: string }>(String(token)).sub}`;
+          } catch {
+            return `refresh-ip:${req.ip}`;
+          }
+        },
+      },
+    },
     handler: async (req, reply) => {
       const body = refreshSchema.parse(req.body);
       const data = await authService.refreshTokens(app, body.refreshToken);
