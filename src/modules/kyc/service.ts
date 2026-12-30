@@ -557,6 +557,11 @@ export async function reject(
   const uploaded = new Set((before.kycDocs ?? []).map((d) => d.docId));
   const perDoc = new Map(docReasons.filter((d) => uploaded.has(d.docId)).map((d) => [d.docId, d.reason.trim()]));
   const wrong = [...new Set([...docIds, ...perDoc.keys()])].filter((d) => uploaded.has(d));
+  // Ids that were never uploaded are dropped above; with nothing left, every document would stay locked and the
+  // pilot could only resubmit the same files. Refuse before writing anything.
+  if (wrong.length === 0) {
+    throw new AppError('KYC_REJECT_NO_DOCS', 'Select at least one uploaded document for the pilot to re-upload', 400);
+  }
   const updated = await Pilot.findOneAndUpdate(
     { _id: pilotId, kycStatus: 'pending' },
     {

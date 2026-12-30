@@ -38,8 +38,9 @@ const reviewSchema = z.object({
 });
 
 export async function sosRoutes(app: FastifyInstance) {
-  // Legacy rider SOS (kept working for older app builds). Creates the same alert record as /sos/trigger.
-  app.post('/sos', { preHandler: authenticateAppUser }, async (req, reply) => {
+  // Legacy rider SOS (kept working for older app builds; no current app calls it). Creates the same alert record as
+  // /sos/trigger, with the same route rate limit and the same open-alert dedupe (a repeat call reuses the open alert).
+  app.post('/sos', { preHandler: authenticateAppUser, config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
     // Pilots use POST /sos/trigger; say so clearly instead of a generic token error.
     if (req.user.typ !== 'access') {
       throw new AppError('SOS_TRIGGER_REQUIRED', 'Pilots must use POST /sos/trigger', 403);

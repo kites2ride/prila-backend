@@ -129,18 +129,79 @@ describe('OTP rolling 24h caps', () => {
   });
 });
 
-describe('OTP launch defaults (no 24h lockout)', () => {
-  it('with default env, 20 wrong codes across resends never lock the phone; the right code logs in', async () => {
+describe('OTP defaults: 24h wrong-guess lockout (OTP_MAX_FAILED_PER_DAY = 10)', () => {
+  it('with default env, 10 wrong codes across a resend lock the phone: the correct code and new requests are refused', async () => {
     useEnv();
     const phone = '9333333390';
-    for (let round = 0; round < 4; round++) {
-      const { debugCode } = await requestOtp(app, { phone, app: 'customer' });
+    let debugCode: string | undefined;
+    for (let round = 0; round < 2; round++) {
+      ({ debugCode } = await requestOtp(app, { phone, app: 'customer' }));
       for (let i = 0; i < 5; i++) {
         await expect(verifyOtp(app, { phone, app: 'customer', code: wrong(debugCode!) })).rejects.toMatchObject({ code: 'OTP_INVALID' });
       }
     }
+    expect((await OtpPhoneLimit.findOne({ phone: `+91${phone}` }).lean())?.failCount).toBe(10);
+    // Requesting a new code is refused while locked: no SMS is wasted.
+    await expect(requestOtp(app, { phone, app: 'customer' })).rejects.toMatchObject({ code: 'OTP_LOCKED', statusCode: 429 });
+    // Even with per-code attempts left on the live challenge, the daily budget is spent: the CORRECT code is refused.
+    await OtpChallenge.updateOne({ phone: `+91${phone}`, app: 'customer' }, { $set: { attempts: 0 } });
+    const err = await verifyOtp(app, { phone, app: 'customer', code: debugCode! }).catch((e) => e);
+    expect(err).toMatchObject({ code: 'OTP_LOCKED', statusCode: 429 });
+    expect((err.details as { retryAfterSec: number }).retryAfterSec).toBeGreaterThan(23 * 3600);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // The other app is locked too (the budget is per phone).
+    await expect(requestOtp(app, { phone, app: 'pilot' })).rejects.toMatchObject({ code: 'OTP_LOCKED' });
+    // After 24h the window frees up and the right code logs in again.
+    await OtpPhoneLimit.updateOne({ phone: `+91${phone}` }, { $set: { failWindowStart: new Date(Date.now() - 24 * 3_600_000 - 1000) } });
+    ({ debugCode } = await requestOtp(app, { phone, app: 'pilot' }));
+    await expect(verifyOtp(app, { phone, app: 'pilot', code: debugCode! })).resolves.toMatchObject({ accessToken: expect.any(String) });
+  });
+
+  it('parallel wrong verifies never exceed 5 per code nor 10 per day (default env)', async () => {
+    useEnv();
+    const phone = '9333333392';
+    const burst = async (code: string) =>
+      Promise.all(Array.from({ length: 12 }, () => verifyOtp(app, { phone, app: 'customer', code: wrong(code) }).catch((e) => e.code as string)));
+    let { debugCode } = await requestOtp(app, { phone, app: 'customer' });
+    let results = await burst(debugCode!);
+    expect(results.filter((c) => c === 'OTP_INVALID')).toHaveLength(5); // per-code cap
+    expect(results.filter((c) => c === 'OTP_LOCKED')).toHaveLength(7);
+    expect((await OtpPhoneLimit.findOne({ phone: `+91${phone}` }).lean())?.failCount).toBe(5);
+
+    ({ debugCode } = await requestOtp(app, { phone, app: 'customer' }));
+    results = await burst(debugCode!);
+    expect(results.filter((c) => c === 'OTP_INVALID')).toHaveLength(5);
+    expect(results.filter((c) => c === 'OTP_LOCKED')).toHaveLength(7);
+    expect((await OtpPhoneLimit.findOne({ phone: `+91${phone}` }).lean())?.failCount).toBe(10); // daily cap
+
+    await expect(requestOtp(app, { phone, app: 'customer' })).rejects.toMatchObject({ code: 'OTP_LOCKED', statusCode: 429 });
+  });
+
+  it('a correct code raced against wrong guesses at the cap cannot slip past it', async () => {
+    useEnv();
+    const phone = '9333333393';
     const { debugCode } = await requestOtp(app, { phone, app: 'customer' });
-    await expect(verifyOtp(app, { phone, app: 'customer', code: debugCode! })).resolves.toMatchObject({ accessToken: expect.any(String) });
+    // One unit left in the 24h budget.
+    await OtpPhoneLimit.updateOne({ phone: `+91${phone}` }, { $set: { failCount: 9, failWindowStart: new Date() } });
+    const results = await Promise.all([
+      verifyOtp(app, { phone, app: 'customer', code: wrong(debugCode!) }).then(() => 'OK', (e) => e.code as string),
+      verifyOtp(app, { phone, app: 'customer', code: wrong(debugCode!) }).then(() => 'OK', (e) => e.code as string),
+      verifyOtp(app, { phone, app: 'customer', code: debugCode! }).then(() => 'OK', (e) => e.code as string),
+      verifyOtp(app, { phone, app: 'customer', code: wrong(debugCode!) }).then(() => 'OK', (e) => e.code as string),
+    ]);
+    expect(results.filter((c) => c === 'OK').length).toBeLessThanOrEqual(1);
+    if (!results.includes('OK')) {
+      // A wrong guess took the last unit: everything else, including the RIGHT code, was locked out.
+      expect(results.filter((c) => c === 'OTP_INVALID')).toHaveLength(1);
+      expect(results.filter((c) => c === 'OTP_LOCKED')).toHaveLength(3);
+      expect((await OtpPhoneLimit.findOne({ phone: `+91${phone}` }).lean())?.failCount).toBe(10);
+      const late = await verifyOtp(app, { phone, app: 'customer', code: debugCode! }).catch((e) => e);
+      expect(late).toMatchObject({ code: 'OTP_LOCKED', statusCode: 429 });
+    } else {
+      // The right code took the last unit and logged in exactly once (a legitimate login resets the budget, so a wrong
+      // guess that claims only after that reset is not a bypass).
+      expect(results.filter((c) => c === 'OK')).toHaveLength(1);
+    }
   });
 
   it('demo (Play-review) numbers are exempt from the wrong-code cap even when it is on', async () => {

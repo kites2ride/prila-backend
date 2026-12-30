@@ -2,6 +2,7 @@ import { releaseCouponForRide } from '../coupons/service.js';
 import type { FastifyInstance } from 'fastify';
 import { Types } from 'mongoose';
 import { blockedPilotIds } from '../rides/cancelPolicy.js';
+import { isMaintenanceOn } from '../app/maintenance.js';
 import { Ride } from '../rides/model.js';
 import { assertTransition } from '../rides/stateMachine.js';
 import { findCandidates } from './candidates.js';
@@ -48,6 +49,14 @@ export async function runBatchOffer(
     await markNoPilot(rideId);
     emitRider(app, String(ride.riderId), 'ride:no_pilot_found', { rideId });
     await appendLog(rideId, { at: new Date().toISOString(), event: 'no_pilot_found', note: 'max_search' });
+    return;
+  }
+  // Maintenance drains: never a new batch of offers. An offer already out can still be accepted until it times out;
+  // the next batch (or a new search: booking retry, pilot-cancel rematch) ends here as "no pilot found".
+  if (await isMaintenanceOn()) {
+    await markNoPilot(rideId);
+    emitRider(app, String(ride.riderId), 'ride:no_pilot_found', { rideId });
+    await appendLog(rideId, { at: new Date().toISOString(), event: 'no_pilot_found', note: 'maintenance' });
     return;
   }
 

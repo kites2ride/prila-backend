@@ -133,6 +133,7 @@ export async function patchConfig(actor: string, key: ConfigKey, rawValue: unkno
   configCache.invalidate(`cfg:${key}`);
   configCache.invalidatePrefix('bootstrap:');
   configCache.invalidatePrefix('update:');
+  if (key === 'maintenance') configCache.invalidatePrefix('maintenance:'); // booking / go-online / dispatch gate (app/maintenance.ts)
 
   await AdminAuditLog.create({
     actor,

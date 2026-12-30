@@ -12,7 +12,7 @@ import { AppError } from '../../lib/errors.js';
 import { OtpChallenge, OtpPhoneLimit, Pilot, RefreshToken, Rider } from './model.js';
 import { assertAdminNotLocked, clearAdminLoginFailures, recordAdminLoginFailure } from './adminLockout.js';
 import { assertTokenClaims } from '../../plugins/auth.js';
-import { sendOtpSms } from './sms.js';
+import { assertGlobalSmsAvailable, sendOtpSms } from './sms.js';
 import { isCustomerProfileComplete } from './riderProfile.js';
 import { generateCode } from '../referrals/service.js';
 import { assertPhoneNotDeleted } from './phoneHistory.js';
@@ -154,6 +154,11 @@ export async function requestOtp(
   const e = env();
   const phone = normalizePhone(input.phone);
   const demoPhone = isDemoPhone(phone);
+  // SMS-wallet guard: only real Indian mobiles (+91 then 6-9 and 9 more digits) may ever trigger an SMS. Refused before
+  // any DB write or provider call. Allowlisted demo numbers are exempt (they never get an SMS).
+  if (!demoPhone && !/^\+91[6-9]\d{9}$/.test(phone)) {
+    throw new AppError('INVALID_PHONE', 'Enter a valid 10-digit Indian mobile number', 400);
+  }
   // Allowlisted QA / Play-review numbers get the fixed code and no SMS; every other number gets a random one.
   const code = demoPhone ? e.DEMO_OTP_CODE : randomInt(1000, 10000).toString();
   const now = Date.now();
@@ -163,6 +168,9 @@ export async function requestOtp(
   assertIpAllowed(ctx.ip, now);
   // Allowlisted demo (Play-review) numbers are exempt from both 24h caps so reviewers can never be locked out.
   if (!demoPhone) await assertNotFailLocked(phone, now);
+  // Global daily SMS cap (OTP_GLOBAL_MAX_PER_DAY): refuse early, before any per-phone budget is spent. Demo numbers
+  // send no SMS, so they neither count nor get blocked. The atomic claim itself happens right before the MSG91 call.
+  if (!demoPhone) await assertGlobalSmsAvailable(app.log, now);
 
   // Rolling 24h per-phone send cap (not reset by anything but time). 0 = off. Demo numbers send no SMS: exempt.
   if (!demoPhone && e.OTP_MAX_SENDS_PER_DAY > 0) {

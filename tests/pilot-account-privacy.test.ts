@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { City, FareRule } from '../src/modules/app/model.js';
 import { Pilot, RefreshToken } from '../src/modules/auth/model.js';
-import { PayoutRequest } from '../src/modules/ledger/model.js';
+import { PayoutRequest, PilotWallet } from '../src/modules/ledger/model.js';
 import { DeviceToken } from '../src/modules/push/model.js';
 import { Ride, RideQuote } from '../src/modules/rides/model.js';
 import { locationStore } from '../src/modules/dispatch/locationStore.js';
@@ -162,6 +162,41 @@ describe('DELETE /pilot/account', () => {
     // Old access token is dead; a second delete is rejected.
     expect((await call(pilot.token, 'GET', '/pilot/kyc')).statusCode).toBe(401);
     expect((await del(pilot.token)).statusCode).toBe(401);
+  });
+
+  it('409 OUTSTANDING_DUES while the pilot owes cash-ride dues, nothing changes', async () => {
+    const pilot = await newPilot({}, false);
+    await PilotWallet.create({ pilotId: pilot.id, duesPaise: 4500, disputedDuesPaise: 0 });
+    const res = await del(pilot.token);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ ok: false, error: { code: 'OUTSTANDING_DUES' } });
+    expect(res.json().error.message).toMatch(/settle/i);
+    const p = await Pilot.findById(pilot.id).lean();
+    expect(p?.status).toBe('active');
+    expect(p?.name).toBe('Pilot');
+    expect(p?.phone).not.toMatch(/^deleted:/);
+    // Sessions still work: the pilot can go and settle.
+    expect((await call(pilot.token, 'GET', '/pilot/kyc')).statusCode).toBe(200);
+  });
+
+  it('409 OUTSTANDING_DUES while commission is under dispute (disputed dues)', async () => {
+    const pilot = await newPilot({}, false);
+    await PilotWallet.create({ pilotId: pilot.id, duesPaise: 0, disputedDuesPaise: 1200 });
+    const res = await del(pilot.token);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ ok: false, error: { code: 'OUTSTANDING_DUES' } });
+    expect((await Pilot.findById(pilot.id).lean())?.status).toBe('active');
+  });
+
+  it('204 when the wallet exists with zero dues (and when there is no wallet at all)', async () => {
+    const withWallet = await newPilot({}, false);
+    await PilotWallet.create({ pilotId: withWallet.id, balancePaise: 2500, duesPaise: 0, disputedDuesPaise: 0 });
+    expect((await del(withWallet.token)).statusCode).toBe(204);
+    expect((await Pilot.findById(withWallet.id).lean())?.status).toBe('deleted');
+
+    const noWallet = await newPilot({}, false);
+    expect((await del(noWallet.token)).statusCode).toBe(204);
+    expect((await Pilot.findById(noWallet.id).lean())?.status).toBe('deleted');
   });
 
   it('keeps the payout destination while a payout is still pending', async () => {

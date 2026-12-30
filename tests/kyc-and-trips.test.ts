@@ -281,6 +281,40 @@ describe('KYC: sign-up profile, draft documents, submit, per-document review', (
     expect((await Pilot.findById(p.id).lean())!.kycStatus).toBe('pending');
   });
 
+  it('a rejection must flag at least one uploaded document (no empty reject loop)', async () => {
+    const admin = await adminToken();
+    const p = await newPilot();
+    await put(p.token, '/pilot/onboarding/profile', PROFILE);
+    await uploadAll(p, ['selfie', 'dl', 'rc', 'vehicle_photo', 'insurance', 'aadhaar']);
+    expect((await call(p.token, 'POST', '/pilot/kyc/submit', { acceptedRules: true })).statusCode).toBe(200);
+    const statusOf = async () => (await Pilot.findById(p.id).lean())!.kycStatus;
+
+    // Overall reason but nothing ticked: schema refuses it.
+    const none = await patchAdmin(admin, `/admin/kyc/${p.id}/reject`, { reason: 'Documents are not clear', docIds: [] });
+    expect(none.statusCode).toBe(400);
+    expect(none.json().error.code).toBe('VALIDATION_ERROR');
+    expect(JSON.stringify(none.json().error)).toContain('Select at least one document');
+    expect(await statusOf()).toBe('pending');
+
+    // Only ids that were never uploaded (auto-only permit, bogus id): service refuses it before writing.
+    for (const body of [
+      { reason: 'Permit is missing', docIds: ['permit'] },
+      { reason: 'Bad document here', docs: [{ docId: 'nope', reason: 'Not real' }] },
+    ]) {
+      const bad = await patchAdmin(admin, `/admin/kyc/${p.id}/reject`, body);
+      expect(bad.statusCode).toBe(400);
+      expect(bad.json().error.code).toBe('KYC_REJECT_NO_DOCS');
+      expect(await statusOf()).toBe('pending');
+    }
+    expect(await AdminAuditLog.countDocuments({ action: 'kyc.reject', 'meta.pilotId': p.id })).toBe(0);
+
+    // One real document ticked: works as before.
+    const okRej = await patchAdmin(admin, `/admin/kyc/${p.id}/reject`, { reason: 'Selfie is blurry', docIds: ['selfie'] });
+    expect(okRej.statusCode).toBe(200);
+    const seen = (await call(p.token, 'GET', '/pilot/kyc')).json().data;
+    expect(seen).toMatchObject({ status: 'rejected', rejectedDocs: ['selfie'] });
+  });
+
   it('two documents rejected: the aggregate stays rejected until BOTH are replaced', async () => {
     const admin = await adminToken();
     const p = await newPilot();

@@ -62,7 +62,13 @@ const rejectSchema = z.object({
     .array(z.object({ docId: z.string().max(32), reason: z.string().trim().min(3).max(300) }))
     .max(20)
     .default([]),
-});
+})
+  // A rejection must flag at least one document; otherwise every document stays locked and the pilot can only
+  // resubmit the same files (an endless reject loop). A document counts as flagged if ticked or given a reason.
+  .refine((b) => b.docIds.length + b.docs.length > 0, {
+    message: 'Select at least one document for the pilot to re-upload',
+    path: ['docIds'],
+  });
 
 const studentSubmitSchema = z.object({
   collegeName: z.string().trim().min(3, 'Enter your college name').max(120),

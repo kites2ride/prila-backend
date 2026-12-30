@@ -25,7 +25,7 @@ import {
   defaultSurge,
   defaultPilotQuality,
 } from '../src/seeds/defaults.js';
-import { OtpChallenge, OtpPhoneLimit, Pilot, RefreshToken, Rider } from '../src/modules/auth/model.js';
+import { OtpChallenge, OtpPhoneLimit, OtpSmsDailyCounter, Pilot, RefreshToken, Rider } from '../src/modules/auth/model.js';
 import { AdminAuditLog } from '../src/modules/app/model.js';
 
 let mongo: MongoMemoryServer;
@@ -152,6 +152,7 @@ export function setupTestApp() {
       Pilot.deleteMany({}),
       OtpChallenge.deleteMany({}),
       OtpPhoneLimit.deleteMany({}),
+      OtpSmsDailyCounter.deleteMany({}),
       RefreshToken.deleteMany({}),
       ConfigSingleton.deleteMany({}),
       City.deleteMany({}),

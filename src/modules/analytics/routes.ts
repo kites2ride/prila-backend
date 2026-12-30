@@ -1,11 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { ok } from '../../lib/envelope.js';
 import { authenticateAdmin, authenticateAppUser } from '../../plugins/auth.js';
-import { analyticsQuerySchema, trackEventSchema } from './schemas.js';
+import { ANALYTICS_BODY_LIMIT_BYTES, analyticsQuerySchema, trackEventSchema } from './schemas.js';
 import * as analytics from './service.js';
 
 export async function analyticsRoutes(app: FastifyInstance) {
-  app.post('/analytics/events', { preHandler: authenticateAppUser }, async (req, reply) => {
+  app.post('/analytics/events', { preHandler: authenticateAppUser, bodyLimit: ANALYTICS_BODY_LIMIT_BYTES }, async (req, reply) => {
     const body = trackEventSchema.parse(req.body);
     const appKind = req.user.typ === 'pilot' ? 'pilot' : 'customer';
     const data = await analytics.trackEvent({

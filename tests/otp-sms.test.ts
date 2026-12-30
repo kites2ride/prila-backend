@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadEnv, resetEnvCache } from '../src/config/env.js';
 import { AppError } from '../src/lib/errors.js';
-import { normalizeMsisdn, sendOtpSms } from '../src/modules/auth/sms.js';
+import { isIndianMobile, normalizeMsisdn, sendOtpSms } from '../src/modules/auth/sms.js';
 import { requestOtp, resetOtpIpLimiter, verifyOtp } from '../src/modules/auth/service.js';
-import { OtpChallenge } from '../src/modules/auth/model.js';
+import { OtpChallenge, OtpPhoneLimit, OtpSmsDailyCounter } from '../src/modules/auth/model.js';
 import { app, setupTestApp } from './helpers.js';
 
 setupTestApp();
@@ -37,7 +37,7 @@ beforeEach(async () => {
   fetchMock = vi.fn(async () => okRes({ type: 'success', message: 'id' }));
   vi.stubGlobal('fetch', fetchMock);
   resetOtpIpLimiter();
-  await OtpChallenge.deleteMany({});
+  await Promise.all([OtpChallenge.deleteMany({}), OtpSmsDailyCounter.deleteMany({})]);
   useEnv({});
 });
 afterEach(() => {
@@ -68,6 +68,16 @@ describe('MSG91 sender', () => {
       expect(normalizeMsisdn(p)).toBe('919876543210');
     }
     expect(normalizeMsisdn('12345')).toBeNull();
+  });
+
+  it('accepts only Indian mobiles starting 6-9', () => {
+    for (const p of ['9876543210', '8123456789', '7012345678', '6000000000', '+916000000000']) {
+      expect(isIndianMobile(p)).toBe(true);
+    }
+    for (const p of ['5876543210', '0123456789', '1234567890', '+915876543210', '+14155550123', '98765432101']) {
+      expect(normalizeMsisdn(p)).toBeNull();
+      expect(isIndianMobile(p)).toBe(false);
+    }
   });
 
   it('throws SMS_SEND_FAILED on HTTP error, without leaking key/OTP', async () => {
@@ -136,18 +146,33 @@ describe('requestOtp wiring', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('caps OTPs per phone per hour (default 10)', async () => {
+  it('caps OTPs per phone per hour (default 5)', async () => {
     useEnv(MSG91);
-    for (let i = 0; i < 10; i++) await requestOtp(app, { phone: '9111111141', app: 'customer' });
+    for (let i = 0; i < 5; i++) await requestOtp(app, { phone: '9111111141', app: 'customer' });
     await expect(requestOtp(app, { phone: '9111111141', app: 'customer' })).rejects.toMatchObject({ code: 'OTP_REQUEST_LIMIT', statusCode: 429 });
-    expect(fetchMock).toHaveBeenCalledTimes(10);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   it('caps OTPs per phone per hour (OTP_MAX_REQUESTS_PER_HOUR)', async () => {
-    useEnv({ ...MSG91, OTP_MAX_REQUESTS_PER_HOUR: '5' });
-    for (let i = 0; i < 5; i++) await requestOtp(app, { phone: '9111111140', app: 'customer' });
+    useEnv({ ...MSG91, OTP_MAX_REQUESTS_PER_HOUR: '3' });
+    for (let i = 0; i < 3; i++) await requestOtp(app, { phone: '9111111140', app: 'customer' });
     await expect(requestOtp(app, { phone: '9111111140', app: 'customer' })).rejects.toMatchObject({ code: 'OTP_REQUEST_LIMIT', statusCode: 429 });
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('defaults: OTP_MAX_REQUESTS_PER_HOUR=5, OTP_MAX_SENDS_PER_DAY=10, OTP_MAX_FAILED_PER_DAY=10, OTP_GLOBAL_MAX_PER_DAY=500', () => {
+    resetEnvCache();
+    const e = loadEnv({ ...base, NODE_ENV: 'test' });
+    expect(e.OTP_MAX_REQUESTS_PER_HOUR).toBe(5);
+    expect(e.OTP_MAX_SENDS_PER_DAY).toBe(10);
+    expect(e.OTP_MAX_FAILED_PER_DAY).toBe(10);
+    expect(e.OTP_GLOBAL_MAX_PER_DAY).toBe(500);
+    // Still env-configurable.
+    resetEnvCache();
+    const custom = loadEnv({
+      ...base, NODE_ENV: 'test', OTP_MAX_REQUESTS_PER_HOUR: '7', OTP_MAX_SENDS_PER_DAY: '0', OTP_MAX_FAILED_PER_DAY: '0', OTP_GLOBAL_MAX_PER_DAY: '0',
+    });
+    expect(custom).toMatchObject({ OTP_MAX_REQUESTS_PER_HOUR: 7, OTP_MAX_SENDS_PER_DAY: 0, OTP_MAX_FAILED_PER_DAY: 0, OTP_GLOBAL_MAX_PER_DAY: 0 });
   });
 
   it('caps OTP requests per IP', async () => {
@@ -156,6 +181,111 @@ describe('requestOtp wiring', () => {
     await requestOtp(app, { phone: '9111111151', app: 'customer' }, { ip: '1.2.3.4' });
     await expect(requestOtp(app, { phone: '9111111152', app: 'customer' }, { ip: '1.2.3.4' })).rejects.toMatchObject({ code: 'OTP_RATE_LIMITED', statusCode: 429 });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Indian mobile validation (SMS wallet guard)', () => {
+  it('refuses a number not starting 6-9 with 400 INVALID_PHONE, before any DB write or SMS', async () => {
+    useEnv(MSG91);
+    for (const phone of ['5876543210', '0123456789', '1234567890', '+15876543210']) {
+      const err = await requestOtp(app, { phone, app: 'customer' }).catch((e) => e);
+      expect(err).toMatchObject({ code: 'INVALID_PHONE', statusCode: 400 });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await OtpChallenge.countDocuments({})).toBe(0);
+    expect(await OtpPhoneLimit.countDocuments({})).toBe(0);
+  });
+
+  it('HTTP: POST /auth/otp/request with a 5xxxxxxxxx number is a clean 400 envelope', async () => {
+    useEnv(MSG91);
+    const res = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { phone: '5123456789', app: 'pilot' } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ ok: false, error: { code: 'INVALID_PHONE' } });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('accepts 9xxxxxxxxx / 6xxxxxxxxx / +91 spellings and sends the SMS', async () => {
+    useEnv(MSG91);
+    await requestOtp(app, { phone: '9123456701', app: 'customer' });
+    await requestOtp(app, { phone: '6123456702', app: 'customer' });
+    await requestOtp(app, { phone: '+917123456703', app: 'pilot' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('a DEMO_OTP_PHONES number is allowed even with a non-mobile prefix (no SMS)', async () => {
+    useEnv({ ...MSG91, DEMO_OTP_PHONES: '5000000001', DEMO_OTP_CODE: '2468' });
+    await expect(requestOtp(app, { phone: '5000000001', app: 'customer' })).resolves.toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    const v = await verifyOtp(app, { phone: '5000000001', app: 'customer', code: '2468' });
+    expect(v.accessToken).toBeTruthy();
+    // A different invalid number is still refused.
+    await expect(requestOtp(app, { phone: '5000000002', app: 'customer' })).rejects.toMatchObject({ code: 'INVALID_PHONE' });
+  });
+});
+
+describe('global daily SMS cap (OTP_GLOBAL_MAX_PER_DAY)', () => {
+  it('returns 429 OTP_GLOBAL_LIMIT once the day budget is spent; no MSG91 call, no per-phone budget burnt', async () => {
+    useEnv({ ...MSG91, OTP_GLOBAL_MAX_PER_DAY: '2' });
+    await requestOtp(app, { phone: '9111111160', app: 'customer' });
+    await requestOtp(app, { phone: '9111111161', app: 'pilot' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const err = await requestOtp(app, { phone: '9111111162', app: 'customer' }).catch((e) => e);
+    expect(err).toMatchObject({ code: 'OTP_GLOBAL_LIMIT', statusCode: 429 });
+    const retry = (err.details as { retryAfterSec: number }).retryAfterSec;
+    expect(retry).toBeGreaterThan(0);
+    expect(retry).toBeLessThanOrEqual(24 * 3600);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((await OtpPhoneLimit.findOne({ phone: '+919111111162' }).lean())?.sendCount ?? 0).toBe(0);
+    expect(await OtpChallenge.countDocuments({ phone: '+919111111162' })).toBe(0);
+    // HTTP envelope.
+    const res = await app.inject({ method: 'POST', url: '/api/v1/auth/otp/request', payload: { phone: '9111111163', app: 'customer' } });
+    expect(res.statusCode).toBe(429);
+    expect(res.json()).toMatchObject({ ok: false, error: { code: 'OTP_GLOBAL_LIMIT' } });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('demo numbers neither count toward nor get blocked by the global cap', async () => {
+    useEnv({ ...MSG91, OTP_GLOBAL_MAX_PER_DAY: '1', DEMO_OTP_PHONES: '9333333399', DEMO_OTP_CODE: '1357' });
+    await requestOtp(app, { phone: '9333333399', app: 'customer' });
+    await requestOtp(app, { phone: '9111111170', app: 'customer' }); // uses the only unit
+    await expect(requestOtp(app, { phone: '9111111171', app: 'customer' })).rejects.toMatchObject({ code: 'OTP_GLOBAL_LIMIT' });
+    await expect(requestOtp(app, { phone: '9333333399', app: 'pilot' })).resolves.toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('the atomic claim holds under parallel sends and logs a sanitized warning', async () => {
+    useEnv({ ...MSG91, OTP_GLOBAL_MAX_PER_DAY: '3' });
+    await OtpSmsDailyCounter.createIndexes(); // the unique `day` index makes the first-claim race safe; build it now
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => sendOtpSms(`91111112${String(i).padStart(2, '0')}`, '4821', log).then(() => 'sent', (e) => e.code as string)),
+    );
+    expect(results.filter((r) => r === 'sent')).toHaveLength(3);
+    expect(results.filter((r) => r === 'OTP_GLOBAL_LIMIT')).toHaveLength(5);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const counters = await OtpSmsDailyCounter.find({}).lean();
+    expect(counters).toHaveLength(1);
+    expect(counters[0]!.count).toBe(3);
+    const warns = JSON.stringify((log as unknown as { warn: ReturnType<typeof vi.fn> }).warn.mock.calls);
+    expect(warns).toContain('OTP global daily SMS cap reached');
+    expect(warns).not.toContain('4821');
+    expect(warns).not.toContain('9111111200');
+  });
+
+  it('a send MSG91 rejected is refunded (does not burn the global budget)', async () => {
+    useEnv({ ...MSG91, OTP_GLOBAL_MAX_PER_DAY: '1' });
+    fetchMock.mockResolvedValueOnce(okRes({ type: 'error' }));
+    await expect(requestOtp(app, { phone: '9111111180', app: 'customer' })).rejects.toMatchObject({ code: 'SMS_SEND_FAILED' });
+    await expect(requestOtp(app, { phone: '9111111181', app: 'customer' })).resolves.toBeTruthy();
+    await expect(requestOtp(app, { phone: '9111111182', app: 'customer' })).rejects.toMatchObject({ code: 'OTP_GLOBAL_LIMIT' });
+  });
+
+  it('0 disables the cap; the console provider never counts', async () => {
+    useEnv({ ...MSG91, OTP_GLOBAL_MAX_PER_DAY: '0' });
+    for (let i = 0; i < 3; i++) await requestOtp(app, { phone: `911111119${i}`, app: 'customer' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    useEnv({ OTP_GLOBAL_MAX_PER_DAY: '1' }); // console provider
+    for (let i = 0; i < 3; i++) await requestOtp(app, { phone: `911111129${i}`, app: 'customer' });
+    expect(await OtpSmsDailyCounter.countDocuments({})).toBe(0);
   });
 });
 

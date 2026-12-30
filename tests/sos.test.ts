@@ -272,6 +272,52 @@ describe('legacy compatibility', () => {
     expect(ack.body.data.status).toBe('ACKNOWLEDGED');
   });
 
+  it('repeated POST /sos from the same rider reuses one open alert (no N alerts, one admin event / ops push)', async () => {
+    const r = await login('customer', '9800000116');
+    emitted = [];
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await api('POST', '/sos', { token: r.access, body: { lat: 17.9 + i / 100, lng: 79.5, note: 'help' } });
+      expect(res.status).toBe(200);
+      expect(res.body.data.status).toBe('OPEN');
+      ids.push(res.body.data.id);
+    }
+    // a call without a location reuses it too
+    const bare = await api('POST', '/sos', { token: r.access, body: {} });
+    expect(bare.status).toBe(200);
+    ids.push(bare.body.data.id);
+    expect(new Set(ids).size).toBe(1);
+    expect(await SosAlert.countDocuments({ userId: r.id })).toBe(1);
+    expect(emitted.filter((e) => e.event === 'admin:sos_alert')).toHaveLength(1);
+    // the repeats were recorded as location pings on the same alert
+    const doc = await SosAlert.findById(ids[0]).lean();
+    expect(doc!.locationHistory).toHaveLength(4);
+    expect(doc!.latestLocation!.lat).toBeCloseTo(17.93);
+
+    // the newer endpoint dedupes onto the same open alert
+    const trig = await api('POST', '/sos/trigger', { token: r.access, body: { lat: 17.95, lng: 79.5 } });
+    expect(trig.status).toBe(200);
+    expect(trig.body.data.id).toBe(ids[0]);
+
+    // once ops resolve it, a new legacy SOS raises a fresh alert
+    const admin = await adminToken();
+    expect((await api('PATCH', `/admin/sos/${ids[0]}`, { token: admin, body: { status: 'RESOLVED' } })).status).toBe(200);
+    const fresh = await api('POST', '/sos', { token: r.access, body: { lat: 17.9, lng: 79.5 } });
+    expect(fresh.status).toBe(200);
+    expect(fresh.body.data.id).not.toBe(ids[0]);
+    expect(await SosAlert.countDocuments({ userId: r.id })).toBe(2);
+  });
+
+  it('POST /sos is rate limited like /sos/trigger (20/min per client)', async () => {
+    const r = await login('customer', '9800000117');
+    const ip = '10.250.0.17';
+    for (let i = 0; i < 20; i++) {
+      expect((await api('POST', '/sos', { token: r.access, ip, body: { lat: 17.9, lng: 79.5 } })).status).toBe(200);
+    }
+    expect((await api('POST', '/sos', { token: r.access, ip, body: { lat: 17.9, lng: 79.5 } })).status).toBe(429);
+    expect(await SosAlert.countDocuments({ userId: r.id })).toBe(1);
+  });
+
   it('POST /sos with a ride that is not yours is still refused', async () => {
     const { rideId } = await rideWithPilot();
     const other = await login('customer', '9800000115');

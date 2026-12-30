@@ -107,7 +107,7 @@ export async function authRoutes(app: FastifyInstance) {
     handler: async (req, reply) => reply.send(ok(await deleteRiderAccount(req.user.sub))),
   });
 
-  /** Play-Store account deletion for pilots: anonymises the pilot, goes offline, ends every session. 204. 409 ACTIVE_RIDE while on a trip. */
+  /** Play-Store account deletion for pilots: anonymises the pilot, goes offline, ends every session. 204. 409 ACTIVE_RIDE while on a trip; 409 OUTSTANDING_DUES while dues / disputed dues are owed. */
   app.delete('/pilot/account', {
     preHandler: authenticatePilot,
     config: { rateLimit: { max: 5, timeWindow: '1 minute' } },

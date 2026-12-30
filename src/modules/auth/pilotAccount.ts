@@ -1,6 +1,6 @@
 import { AppError } from '../../lib/errors.js';
 import { forgetAccountStatus } from '../../plugins/auth.js';
-import { PayoutRequest } from '../ledger/model.js';
+import { PayoutRequest, PilotWallet } from '../ledger/model.js';
 import { DeviceToken } from '../push/model.js';
 import { Ride } from '../rides/model.js';
 import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
@@ -15,12 +15,27 @@ import { revokeAllRefreshTokens } from './service.js';
  *
  * Kept on purpose: KYC document storage keys + vehicle number (safety / regulatory retention for past
  * trips; private, admin-only) and the payout destination while a payout is still requested/approved
- * (so ops can still pay out what the pilot earned). Outstanding dues stay in the ledger untouched.
+ * (so ops can still pay out what the pilot earned).
+ *
+ * Refused with 409 OUTSTANDING_DUES while the pilot still owes the platform anything (cash-ride commission
+ * `duesPaise` or commission under dispute `disputedDuesPaise`): deleting would walk away from the debt.
  */
 export async function deletePilotAccount(pilotId: string): Promise<void> {
   const active = await Ride.exists({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } });
   if (active) {
     throw new AppError('ACTIVE_RIDE', 'Finish or cancel your current ride before deleting your account', 409);
+  }
+  const wallet = await PilotWallet.findOne({ pilotId }).select('duesPaise disputedDuesPaise').lean();
+  const duesPaise = Math.max(0, wallet?.duesPaise ?? 0);
+  const disputedDuesPaise = Math.max(0, wallet?.disputedDuesPaise ?? 0);
+  if (duesPaise > 0 || disputedDuesPaise > 0) {
+    const owed = ((duesPaise + disputedDuesPaise) / 100).toFixed(2);
+    throw new AppError(
+      'OUTSTANDING_DUES',
+      `You have outstanding platform dues of ₹${owed}. Please settle your dues before deleting your account.`,
+      409,
+      { duesPaise, disputedDuesPaise },
+    );
   }
   const payoutPending = await PayoutRequest.exists({ pilotId, status: { $in: ['requested', 'approved'] } });
 

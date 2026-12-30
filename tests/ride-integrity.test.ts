@@ -211,7 +211,7 @@ describe('sweeper cleans up silent assigned / started rides', () => {
     expect((await Ride.findById(longTrip).lean())?.status).toBe('in_progress');
   });
 
-  it('cancels an in_progress ride only after 6 hours of silence', async () => {
+  it('cancels an in_progress ride after the in-trip silence window (default 3 h)', async () => {
     const pilot = await onlinePilot('Ghost', 'TS03AB2003');
     locationStore.upsert({ ...locationStore.get(pilot.id)!, updatedAt: Date.now() - 8 * 3_600_000 });
     const old = await rideAt('in_progress', pilot.id, 7 * 60);

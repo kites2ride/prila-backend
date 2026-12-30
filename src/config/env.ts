@@ -45,6 +45,10 @@ const envSchema = z.object({
   HOST: z.string().default('0.0.0.0'),
   /** A pilot may mark "arrived" only within this many metres of the pickup point. */
   PICKUP_ARRIVAL_GEOFENCE_METERS: z.coerce.number().int().min(10).max(5000).default(150),
+  /** Ride sweeper: auto-cancel an assigned / arriving / arrived ride after this many minutes with no ride update and no pilot GPS. */
+  STALE_PRE_PICKUP_MINUTES: z.coerce.number().int().min(10).max(1440).default(25),
+  /** Ride sweeper: auto-cancel a started (in_progress) trip after this many minutes with no ride update and no pilot GPS. */
+  STALE_IN_PROGRESS_MINUTES: z.coerce.number().int().min(60).max(1440).default(180),
   LOG_LEVEL: z.string().default('info'),
   /** UPI / online ride payment. OFF until a signed payment-gateway webhook can mark rides paid server-side. */
   UPI_PAYMENTS_ENABLED: z.string().optional().transform((v) => v === 'true' || v === '1'),
@@ -162,14 +166,21 @@ const envSchema = z.object({
    */
   OTP_IP_MAX_PER_HOUR: z.coerce.number().int().min(1).max(1000000).default(300),
   /** Max OTP codes per phone per app per hour (resend window). */
-  OTP_MAX_REQUESTS_PER_HOUR: z.coerce.number().int().min(1).max(1000).default(10),
+  OTP_MAX_REQUESTS_PER_HOUR: z.coerce.number().int().min(1).max(1000).default(5),
   /** Rolling 24h cap on OTP codes sent per phone (both apps). Never reset by a resend. 0 = off. */
-  OTP_MAX_SENDS_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(30),
+  OTP_MAX_SENDS_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(10),
   /**
-   * Rolling 24h cap on wrong OTP guesses per phone; then verify/request return 429 OTP_LOCKED. Reset by a successful
-   * login. 0 = off (launch default: the per-code 5-guess limit + hourly cap still bound guessing).
+   * Rolling 24h cap on OTP verify attempts that were not a successful login, per phone (both apps); then verify/request
+   * return 429 OTP_LOCKED, even for the correct code. Reset by a successful login. 0 = off (not recommended: the
+   * per-code 5-guess limit alone is reset by every resend).
    */
-  OTP_MAX_FAILED_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(0),
+  OTP_MAX_FAILED_PER_DAY: z.coerce.number().int().min(0).max(1000000).default(10),
+  /**
+   * Global cap on OTP SMS actually sent through MSG91 per IST calendar day, across all phones and instances (SMS wallet
+   * protection against number-cycling pumping). Over the cap, OTP requests get 429 OTP_GLOBAL_LIMIT and a warning is
+   * logged. Allowlisted DEMO_OTP_PHONES never count. 0 = off.
+   */
+  OTP_GLOBAL_MAX_PER_DAY: z.coerce.number().int().min(0).max(100000000).default(500),
   /** Max byte size of a presigned upload (signed into the URL as Content-Length). */
   UPLOAD_MAX_BYTES: z.coerce.number().int().min(1024).max(100 * 1024 * 1024).default(5 * 1024 * 1024),
   R2_ACCOUNT_ID: z.string().optional().default(''),

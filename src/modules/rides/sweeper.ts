@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { env } from '../../config/env.js';
 import { createLogger } from '../../lib/logger.js';
 import { releaseOfferOnCancel } from '../dispatch/batchOffer.js';
 import { notifyEvent } from '../push/notificationService.js';
@@ -21,10 +22,21 @@ const EVERY_MS = 45_000;
 const SEARCH_GRACE_MS = 15_000;
 const REQUESTED_MAX_MS = 2 * 60_000;
 const NO_WINDOW_MAX_MS = 15 * 60_000;
-/** Pilot assigned / on the way / at pickup with no ride update and no pilot GPS ping for this long. */
-export const STALE_PRE_PICKUP_MS = 60 * 60_000;
-/** Conservative: a real long trip must never be cut short, so a started trip gets 6 h of total silence. */
-export const STALE_IN_PROGRESS_MS = 6 * 60 * 60_000;
+/**
+ * Staleness clock = the LATEST of (a) the ride's `updatedAt`, which every status change (assigned / arriving /
+ * arrived / start) and the throttled pilot-location write (every ~12 s while moving) bump, and (b) the pilot's
+ * last GPS ping in the live store (stationary pings included). So it restarts at every transition and keeps
+ * running only while both the ride and the pilot's phone are silent: a pilot who takes 18 min to reach pickup
+ * and marks arrived gets a fresh full window from "arrived".
+ */
+/** Default: pilot assigned / on the way / at pickup with no ride update and no pilot GPS ping for 25 min (env STALE_PRE_PICKUP_MINUTES). */
+export const STALE_PRE_PICKUP_MS = 25 * 60_000;
+/** Default: a started trip with 3 h of total silence (env STALE_IN_PROGRESS_MINUTES). A live trip keeps pinging GPS. */
+export const STALE_IN_PROGRESS_MS = 180 * 60_000;
+
+/** Effective thresholds (env-tunable in /opt/prila/.env; bounds are enforced by the env schema). */
+export const stalePrePickupMs = () => env().STALE_PRE_PICKUP_MINUTES * 60_000;
+export const staleInProgressMs = () => env().STALE_IN_PROGRESS_MINUTES * 60_000;
 
 const PRE_PICKUP: RideStatus[] = ['pilot_assigned', 'pilot_arriving', 'pilot_arrived'];
 
@@ -44,7 +56,7 @@ async function cancelSilentRides(
   reasonText: string,
 ): Promise<number> {
   const rows = await Ride.find({ status: { $in: statuses }, updatedAt: { $lt: cutoff } })
-    .select('_id riderId pilotId')
+    .select('_id riderId pilotId status updatedAt')
     .limit(200)
     .lean();
   let n = 0;
@@ -52,11 +64,28 @@ async function cancelSilentRides(
     const live = r.pilotId ? locationStore.get(String(r.pilotId)) : undefined;
     if (live && live.updatedAt >= cutoff.getTime()) continue;
     try {
-      await cancel(app, { id: 'system', role: 'system' }, String(r._id), reasonCode, reasonText, { feePaise: 0 });
+      // Only the silent state judged above (e.g. never a trip that was started a moment ago).
+      await cancel(app, { id: 'system', role: 'system' }, String(r._id), reasonCode, reasonText, {
+        feePaise: 0,
+        expect: { status: r.status, pilotId: r.pilotId ? String(r.pilotId) : null },
+      });
     } catch {
       continue; // moved on meanwhile (completed / cancelled by someone else): leave it
     }
     n += 1;
+    // One greppable ops line per auto-cancel (the ride row also keeps cancelReasonCode + a `system` timeline entry).
+    log().warn(
+      {
+        event: 'ride_auto_cancelled',
+        reasonCode,
+        rideId: String(r._id),
+        pilotId: r.pilotId ? String(r.pilotId) : null,
+        fromStatus: r.status,
+        lastRideUpdateAt: r.updatedAt ?? null,
+        lastPilotPingAt: live ? new Date(live.updatedAt).toISOString() : null,
+      },
+      `ride sweeper auto-cancelled a silent ride (${reasonCode})`,
+    );
     void notifyEvent('RIDE_CANCELLED_BY_PILOT', String(r.riderId), {
       rideId: String(r._id),
       note: 'Your ride was ended by Prila because it was inactive. You were not charged.',
@@ -121,10 +150,10 @@ export async function sweepStaleRides(
   let staleActive = 0;
   if (app) {
     staleActive += await cancelSilentRides(
-      app, PRE_PICKUP, new Date(t - STALE_PRE_PICKUP_MS), 'stale_pre_pickup', 'Auto-cancelled: no activity before pickup',
+      app, PRE_PICKUP, new Date(t - stalePrePickupMs()), 'stale_pre_pickup', 'Auto-cancelled: no activity before pickup',
     );
     staleActive += await cancelSilentRides(
-      app, ['in_progress'], new Date(t - STALE_IN_PROGRESS_MS), 'stale_in_progress', 'Auto-cancelled: no activity during trip',
+      app, ['in_progress'], new Date(t - staleInProgressMs()), 'stale_in_progress', 'Auto-cancelled: no activity during trip',
     );
   }
 

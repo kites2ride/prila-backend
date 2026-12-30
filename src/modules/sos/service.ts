@@ -192,6 +192,21 @@ function notifyOps(doc: { _id: Types.ObjectId }, role: Role, rideId?: string) {
 const RECENT_MS = 10 * 60_000;
 
 /**
+ * The caller's own unresolved alert for the same ride (or for no ride) raised in the last RECENT_MS, if any.
+ * Shared by `/sos/trigger` and the legacy `POST /sos` so a double tap / retry never fans out N alerts and N ops pushes.
+ */
+async function findRecentOpenAlert(userId: string, rideId?: string) {
+  return SosAlert.findOne({
+    userId,
+    status: { $in: [...STORED.OPEN, ...STORED.ACKNOWLEDGED] },
+    createdAt: { $gte: new Date(Date.now() - RECENT_MS) },
+    rideId: rideId ? new Types.ObjectId(rideId) : { $exists: false },
+  })
+    .select('_id status')
+    .lean();
+}
+
+/**
  * Creates an OPEN alert and pushes it to admin clients. A repeat trigger (double tap / retry) for the same ride by
  * the same user while an alert is still unresolved reuses it and just records the new location.
  */
@@ -205,14 +220,7 @@ export async function triggerSos(
   const contact = cleanEmergencyContact(input.emergencyContact);
   const loc: SosPoint = { lat: input.lat, lng: input.lng, accuracyMeters: input.accuracyMeters ?? null, capturedAt: new Date() };
 
-  const existing = await SosAlert.findOne({
-    userId: caller.sub,
-    status: { $in: [...STORED.OPEN, ...STORED.ACKNOWLEDGED] },
-    createdAt: { $gte: new Date(Date.now() - RECENT_MS) },
-    rideId: rideId ? new Types.ObjectId(rideId) : { $exists: false },
-  })
-    .select('_id')
-    .lean();
+  const existing = await findRecentOpenAlert(caller.sub, rideId);
   if (existing) {
     // Fill the contact on the reused alert only if it had none.
     if (contact) await SosAlert.updateOne({ _id: existing._id, 'emergencyContact.phone': { $exists: false } }, { $set: { emergencyContact: contact } });
@@ -338,7 +346,12 @@ export async function reviewSos(
   return alert;
 }
 
-/** Legacy `POST /sos` (rider app builds before the live pipeline): same alert record, optional location. */
+/**
+ * Legacy `POST /sos` (rider app builds before the live pipeline): same alert record, optional location.
+ * Same open-alert dedupe as `triggerSos`: a repeat call by the same rider for the same ride (or no ride) within
+ * RECENT_MS reuses the unresolved alert (location recorded as a ping, contact filled only if it had none) and does
+ * NOT re-send the ops push / admin `admin:sos_alert` / rider notification.
+ */
 export async function legacyRiderSos(
   app: FastifyInstance,
   riderId: string,
@@ -351,6 +364,21 @@ export async function legacyRiderSos(
   const loc: SosPoint | null = valid
     ? { lat: body.lat!, lng: body.lng!, accuracyMeters: null, capturedAt: new Date() }
     : null;
+
+  const existing = await findRecentOpenAlert(riderId, fields.rideId);
+  if (existing) {
+    if (contact) {
+      await SosAlert.updateOne(
+        { _id: existing._id, 'emergencyContact.phone': { $exists: false } },
+        { $set: { emergencyContact: contact } },
+      );
+    }
+    if (!loc) return { _id: existing._id, status: existing.status };
+    // recordPing only throws when the alert was resolved between the lookup and the ping: then raise a fresh one below.
+    const alert = await recordPing(app, String(existing._id), riderId, { lat: loc.lat, lng: loc.lng }).catch(() => null);
+    if (alert) return { _id: existing._id, status: alert.status };
+  }
+
   const doc = await SosAlert.create({
     ...fields,
     ...(contact ? { emergencyContact: contact } : {}),

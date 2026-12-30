@@ -225,6 +225,22 @@ const otpPhoneLimitSchema = new Schema(
 // Idle docs (no activity for 2 days, i.e. both windows long expired) are garbage-collected.
 otpPhoneLimitSchema.index({ touchedAt: 1 }, { expireAfterSeconds: 2 * 86_400 });
 
+/**
+ * Global OTP SMS budget: one doc per IST calendar day (`day` = YYYY-MM-DD), `count` = MSG91 sends claimed that day.
+ * Shared by every API instance (OTP_GLOBAL_MAX_PER_DAY). Only ever changed with atomic conditional `$inc`s.
+ */
+const otpSmsDailyCounterSchema = new Schema(
+  {
+    day: { type: String, required: true, unique: true },
+    count: { type: Number, default: 0 },
+    createdAt: { type: Date, default: () => new Date() },
+  },
+  { timestamps: false },
+);
+
+// A day's counter is useless after it ends: garbage-collect it after 3 days.
+otpSmsDailyCounterSchema.index({ createdAt: 1 }, { expireAfterSeconds: 3 * 86_400 });
+
 const refreshTokenSchema = new Schema(
   {
     jti: { type: String, required: true, unique: true },
@@ -265,5 +281,6 @@ export const Rider = model('Rider', riderSchema);
 export const Pilot = model('Pilot', pilotSchema);
 export const OtpChallenge = model('OtpChallenge', otpChallengeSchema);
 export const OtpPhoneLimit = model('OtpPhoneLimit', otpPhoneLimitSchema);
+export const OtpSmsDailyCounter = model('OtpSmsDailyCounter', otpSmsDailyCounterSchema);
 export const RefreshToken = model('RefreshToken', refreshTokenSchema);
 export const RevokedToken = model('RevokedToken', revokedTokenSchema);

@@ -20,6 +20,7 @@ import {
   arrivedSchema,
 } from './schemas.js';
 import * as rideService from './service.js';
+import { assertNotInMaintenance } from '../app/maintenance.js';
 import { pageSchema } from '../admin/schemas.js';
 import { Pilot } from '../auth/model.js';
 
@@ -48,6 +49,7 @@ export async function rideRoutes(app: FastifyInstance) {
 
   app.post('/rides/estimate', { preHandler: authenticateRider }, async (req, reply) => {
     const body = estimateSchema.parse(req.body);
+    await assertNotInMaintenance(); // no new bookings during maintenance: do not quote (or spend Maps calls) either
     rideService.assertPaymentMethodAvailable(body.paymentMethod);
     const data = await rideService.estimate(req.user.sub, body);
     return reply.send(ok(data));
