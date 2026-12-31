@@ -165,7 +165,7 @@ describe('booking is atomic', () => {
     const fresh = await Ride.create((await mk('searching', { searchExpiresAt: new Date(Date.now() + 60_000) })) as never);
 
     const out = await sweepStaleRides(undefined);
-    expect(out).toEqual({ noPilot: 1, cancelled: 1, staleActive: 0 });
+    expect(out).toEqual({ noPilot: 1, cancelled: 1, staleActive: 0, settled: 0 });
     expect((await Ride.findById(searching._id))?.status).toBe('no_pilot_found');
     expect((await Ride.findById(requested._id))?.status).toBe('cancelled_by_system');
     expect((await Ride.findById(fresh._id))?.status).toBe('searching'); // a live search is left alone

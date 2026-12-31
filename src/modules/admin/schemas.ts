@@ -103,11 +103,27 @@ export const farePreviewSchema = z.object({
   applySurge: z.boolean().default(true),
 });
 
-export const commissionUpsertSchema = z.object({
-  cityId,
-  serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics', 'all']).default('all'),
-  mode: z.enum(['percentage', 'fixed', 'subscription']),
-  value: z.number().int().nonnegative(),
-  subscriptionPeriod: z.enum(['day', 'week', 'month']).optional(),
-  enabled: z.boolean().default(true),
-});
+/** Highest commission per mode. Seeded rate: 1500 basis points (15%), so 30% leaves double the room. */
+export const COMMISSION_PERCENTAGE_MAX_BPS = 3_000; // 30%
+export const COMMISSION_FIXED_MAX_PAISE = 10_000; // ₹100 per ride
+export const COMMISSION_SUBSCRIPTION_MAX_PAISE = 500_000; // ₹5,000 per period
+const COMMISSION_LIMITS = {
+  percentage: { max: COMMISSION_PERCENTAGE_MAX_BPS, message: 'Commission can be at most 30% (3000 basis points)' },
+  fixed: { max: COMMISSION_FIXED_MAX_PAISE, message: 'Fixed commission can be at most ₹100 (10000 paise) per ride' },
+  subscription: { max: COMMISSION_SUBSCRIPTION_MAX_PAISE, message: 'Subscription can be at most ₹5,000 (500000 paise) per period' },
+} as const;
+
+export const commissionUpsertSchema = z
+  .object({
+    cityId,
+    serviceType: z.enum(['bike', 'auto', 'parcel', 'logistics', 'all']).default('all'),
+    mode: z.enum(['percentage', 'fixed', 'subscription']),
+    /** percentage: basis points (1500 = 15%). fixed / subscription: paise. */
+    value: z.number().int().nonnegative(),
+    subscriptionPeriod: z.enum(['day', 'week', 'month']).optional(),
+    enabled: z.boolean().default(true),
+  })
+  .superRefine((v, ctx) => {
+    const limit = COMMISSION_LIMITS[v.mode];
+    if (v.value > limit.max) ctx.addIssue({ code: 'custom', path: ['value'], message: limit.message });
+  });

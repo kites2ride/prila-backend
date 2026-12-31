@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { env, loadEnv, resetEnvCache } from '../src/config/env.js';
 import { RefreshToken } from '../src/modules/auth/model.js';
-import { AdminLoginAttempt } from '../src/modules/auth/adminLockout.js';
+import { AdminLoginAttempt, lockoutKey } from '../src/modules/auth/adminLockout.js';
 import { readSharedRide } from '../src/modules/share/service.js';
 import { RideQuote } from '../src/modules/rides/model.js';
 import { City, FareRule } from '../src/modules/app/model.js';
@@ -36,8 +36,8 @@ async function otpLogin(phone: string, which: 'customer' | 'pilot' = 'customer')
 }
 const refresh = (refreshToken: string) =>
   app.inject({ method: 'POST', url: '/api/v1/auth/refresh', payload: { refreshToken } });
-const adminLogin = (email: string, password: string) =>
-  app.inject({ method: 'POST', url: '/api/v1/admin/login', headers: fresh(), payload: { email, password } });
+const adminLogin = (email: string, password: string, headers = fresh()) =>
+  app.inject({ method: 'POST', url: '/api/v1/admin/login', headers, payload: { email, password } });
 
 function setAdmins(map: Record<string, string>) {
   resetEnvCache();
@@ -144,10 +144,14 @@ describe('refresh reuse detection + logout', () => {
     const r2 = await refresh(t1.refreshToken);
     expect(r2.statusCode).toBe(200);
     const t2 = r2.json().data.refreshToken as string;
-    // Replay straight away (inside the 10 s client-race grace): plain 401, session survives.
-    expect((await refresh(t1.refreshToken)).statusCode).toBe(401);
+    // Replay straight away (the answer was lost on a weak network): the same successor again, never a second one.
+    const again = await refresh(t1.refreshToken);
+    expect(again.statusCode).toBe(200);
+    expect(decodePart(again.json().data.refreshToken as string, 1).jti).toBe(decodePart(t2, 1).jti);
     const r3 = await refresh(t2);
     expect(r3.statusCode).toBe(200);
+    // The successor is in use now: another replay inside the grace gets nothing, but the session survives.
+    expect((await refresh(t1.refreshToken)).statusCode).toBe(401);
     const t3 = r3.json().data.refreshToken as string;
     // Replay after the grace window: theft assumed, every live refresh token of the user dies.
     const jti1 = decodePart(t1.refreshToken, 1).jti as string;
@@ -185,26 +189,71 @@ describe('refresh reuse detection + logout', () => {
 });
 
 describe('admin lockout + live allow-list', () => {
-  it('locks an email for 15 min after 5 failures, even with the right password; success resets', async () => {
-    for (let i = 0; i < 4; i++) expect((await adminLogin('ops@prila.local', 'wrong-pass')).statusCode).toBe(401);
-    expect((await adminLogin('ops@prila.local', 'adminpass')).statusCode).toBe(200); // success resets the counter
-    for (let i = 0; i < 5; i++) expect((await adminLogin('ops@prila.local', 'wrong-pass')).statusCode).toBe(401);
-    const locked = await adminLogin('ops@prila.local', 'adminpass');
+  it('a success resets the failure count for that email + IP', async () => {
+    const ip = fresh();
+    for (let round = 0; round < 2; round++) {
+      for (let i = 0; i < 4; i++) expect((await adminLogin('ops@prila.local', 'wrong-pass', ip)).statusCode).toBe(401);
+      expect((await adminLogin('ops@prila.local', 'adminpass', ip)).statusCode).toBe(200);
+    }
+  });
+
+  it('locks an email + IP for 15 min after 5 failures, even with the right password', async () => {
+    const ip = fresh();
+    for (let i = 0; i < 5; i++) expect((await adminLogin('ops@prila.local', 'wrong-pass', ip)).statusCode).toBe(401);
+    const locked = await adminLogin('ops@prila.local', 'adminpass', ip);
     expect(locked.statusCode).toBe(429);
     expect(locked.json().error.code).toBe('ADMIN_LOCKED');
-    const row = await AdminLoginAttempt.findOne({ email: 'ops@prila.local' }).lean();
+    const key = lockoutKey('ops@prila.local', ip['x-forwarded-for']);
+    const row = await AdminLoginAttempt.findOne({ email: key }).lean();
     expect(row!.lockedUntil!.getTime() - Date.now()).toBeGreaterThan(14 * 60_000);
     // after the lock expires the admin can log in again
-    await AdminLoginAttempt.updateOne({ email: 'ops@prila.local' }, { $set: { lockedUntil: new Date(Date.now() - 1000) } });
-    expect((await adminLogin('ops@prila.local', 'adminpass')).statusCode).toBe(200);
+    await AdminLoginAttempt.updateOne({ email: key }, { $set: { lockedUntil: new Date(Date.now() - 1000) } });
+    expect((await adminLogin('ops@prila.local', 'adminpass', ip)).statusCode).toBe(200);
+  });
+
+  it("one IP's failures never lock the same admin out elsewhere (unique index really built)", async () => {
+    await AdminLoginAttempt.init();
+    const indexes = await AdminLoginAttempt.collection.indexes();
+    expect(indexes.find((i) => JSON.stringify(i.key) === '{"email":1}')?.unique).toBe(true);
+    // A lock written by the old email-only code: must not lock anybody now.
+    await AdminLoginAttempt.create({
+      email: 'ops@prila.local', failures: 5, windowStart: new Date(), lockedUntil: new Date(Date.now() + 600_000), expiresAt: new Date(Date.now() + 600_000),
+    });
+    const [a, b, c] = [fresh(), fresh(), fresh()];
+    for (let i = 0; i < 5; i++) expect((await adminLogin('ops@prila.local', 'wrong-pass', a)).statusCode).toBe(401);
+    expect((await adminLogin('ops@prila.local', 'wrong-pass', b)).statusCode).toBe(401); // a second row for one email
+    expect((await adminLogin('ops@prila.local', 'wrong-pass', c)).statusCode).toBe(401);
+    expect(await AdminLoginAttempt.countDocuments({ email: /\|ops@prila\.local$/ })).toBe(3);
+    expect((await adminLogin('ops@prila.local', 'adminpass', b)).statusCode).toBe(200);
+    // The success cleared only its own row: A is still locked, C keeps its count.
+    expect((await adminLogin('ops@prila.local', 'adminpass', a)).json().error.code).toBe('ADMIN_LOCKED');
+    expect(await AdminLoginAttempt.countDocuments({ email: /\|ops@prila\.local$/ })).toBe(2);
+  });
+
+  it('a public client cannot dodge its lock by sending X-Forwarded-For', async () => {
+    const attempt = (i: number, password: string) =>
+      app.inject({
+        method: 'POST', url: '/api/v1/admin/login', remoteAddress: '203.0.113.77',
+        headers: { 'x-forwarded-for': `198.51.100.${i}` }, payload: { email: 'ops@prila.local', password },
+      });
+    for (let i = 1; i <= 5; i++) expect((await attempt(i, 'wrong-pass')).statusCode).toBe(401);
+    expect((await attempt(6, 'adminpass')).json().error.code).toBe('ADMIN_LOCKED');
+  });
+
+  it('the key groups IPv6 per /64 and unwraps mapped IPv4, like the rate limiter', () => {
+    const key = (ip: string) => lockoutKey(' Ops@Prila.local ', ip);
+    expect(key('2001:db8:1:2::1')).toBe(key('2001:db8:1:2:ffff::9'));
+    expect(key('2001:db8:1:2::1')).not.toBe(key('2001:db8:1:3::1'));
+    expect(key('::ffff:203.0.113.5')).toBe('203.0.113.5|ops@prila.local');
   });
 
   it('also locks unknown emails (no enumeration) with the same response', async () => {
-    for (let i = 0; i < 5; i++) expect((await adminLogin('ghost@prila.local', 'whatever-pass')).statusCode).toBe(401);
-    const ghost = await adminLogin('ghost@prila.local', 'whatever-pass');
+    const ip = fresh();
+    for (let i = 0; i < 5; i++) expect((await adminLogin('ghost@prila.local', 'whatever-pass', ip)).statusCode).toBe(401);
+    const ghost = await adminLogin('ghost@prila.local', 'whatever-pass', ip);
     expect(ghost.statusCode).toBe(429);
     expect(ghost.json().error.code).toBe('ADMIN_LOCKED');
-    expect((await adminLogin('GHOST@prila.local', 'whatever-pass')).statusCode).toBe(429); // case-insensitive key
+    expect((await adminLogin('GHOST@prila.local', 'whatever-pass', ip)).statusCode).toBe(429); // case-insensitive key
   });
 
   it('a removed admin is rejected on the very next request', async () => {

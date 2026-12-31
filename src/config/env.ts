@@ -142,6 +142,11 @@ const envSchema = z.object({
   /** DLT-approved Flow template id; its variable is literally `number` (the OTP, OTP_LENGTH digits). Required when SMS_PROVIDER=msg91. */
   MSG91_TEMPLATE_ID: z.string().optional().default(''),
   /**
+   * Second DLT-approved Flow template: the SMS that alerts ops (admin "SOS alert phone") when somebody presses SOS.
+   * Variables `role` and `phone`. Empty = no SOS SMS (an error is logged on every SOS).
+   */
+  MSG91_SOS_TEMPLATE_ID: z.string().optional().default(''),
+  /**
    * Explicit QA / Play-Store-review allowlist: these numbers (comma list) skip SMS and always get DEMO_OTP_CODE.
    * Real numbers are never affected.
    */

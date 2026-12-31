@@ -1,5 +1,6 @@
 import { isRestoreUsed } from './phoneHistory.js';
 import { z } from 'zod';
+import { HEAVY_QUERY_MAX_MS } from '../../lib/db.js';
 import { AppError } from '../../lib/errors.js';
 import { getAgeConfig } from '../app/service.js';
 import { AdminAuditLog } from '../app/model.js';
@@ -203,12 +204,13 @@ export async function listRidersForAdmin(search: string | undefined, page: numbe
   }
   const [rows, total] = await Promise.all([
     Rider.find(filter as never)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 }) // `_id` breaks ties, so no rider repeats or goes missing between pages
       .skip((page - 1) * limit)
       .limit(limit)
       .select('phone name gender dob dobLocked status createdAt studentStatus studentVerifiedUntil studentCollegeName')
+      .maxTimeMS(HEAVY_QUERY_MAX_MS)
       .lean(),
-    Rider.countDocuments(filter as never),
+    Rider.countDocuments(filter as never).maxTimeMS(HEAVY_QUERY_MAX_MS),
   ]);
   const counts = await rideCountsByRider(rows.map((r) => r._id));
   return {

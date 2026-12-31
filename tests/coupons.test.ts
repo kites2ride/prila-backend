@@ -294,7 +294,7 @@ describe('pilot payout on a discounted ride', () => {
     // pilot holds (original - 1000) cash and keeps `net`, so owes platform + discount-adjusted cut
     expect(wallet.duesPaise).toBe(exp.platform - 1000);
     expect(wallet.duesPaise + exp.net).toBe(original - 1000);
-    expect(ride.platformRevenuePaise).toBe(500 + exp.platform - 1000);
+    expect(ride.platformRevenuePaise).toBe(exp.platform - 1000); // commission + platform fee, less the discount Prila absorbed
     expect((await CouponRedemption.findOne({ rideId }))!.status).toBe('redeemed');
     expect((await Coupon.findOne({ code: 'SAVE10' }))!.usedCount).toBe(1);
   });

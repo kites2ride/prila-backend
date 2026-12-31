@@ -43,8 +43,10 @@ export async function deleteRiderAccount(riderId: string): Promise<{ deleted: tr
         studentIdFrontUrl: null,
         studentIdBackUrl: null,
         studentCollegeName: null,
+        gender: 'unspecified',
+        dobLocked: false,
       },
-      $unset: { name: '', email: '', ridePin: '', referredByCode: '' },
+      $unset: { name: '', email: '', dob: '', ridePin: '', referredByCode: '' },
     },
   );
   if (res.matchedCount === 0) throw new AppError('UNAUTHORIZED', 'Account not found', 401);

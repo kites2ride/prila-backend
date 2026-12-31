@@ -16,10 +16,12 @@ import {
   startSchema,
   pilotCancelSchema,
   resolvePaymentIssueSchema,
+  waiveCancelFeeSchema,
   boostSchema,
   arrivedSchema,
 } from './schemas.js';
 import * as rideService from './service.js';
+import { waiveCancelFee } from './cancelDues.js';
 import { assertNotInMaintenance } from '../app/maintenance.js';
 import { pageSchema } from '../admin/schemas.js';
 import { Pilot } from '../auth/model.js';
@@ -98,14 +100,16 @@ export async function rideRoutes(app: FastifyInstance) {
   app.post('/rides/:id/rate', { preHandler: authenticateRider }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = rateSchema.parse(req.body);
-    const data = await rideService.rate({ id: req.user.sub, role: 'rider' }, id, body.rating, body.tags);
+    const data = await rideService.rate(app, { id: req.user.sub, role: 'rider' }, id, body.rating, body.tags);
     return reply.send(ok(data));
   });
 
   // Pilot
+  /** Online toggle. `online: false` withdraws the pilot's open offers; during a live ride: 409 ACTIVE_RIDE, nothing changes. */
   app.post('/pilot/online', { preHandler: authenticatePilot }, async (req, reply) => {
     const body = pilotOnlineSchema.parse(req.body);
     const data = await rideService.setPilotOnline(
+      app,
       req.user.sub,
       body.online,
       { lat: body.lat, lng: body.lng },
@@ -228,7 +232,7 @@ export async function rideRoutes(app: FastifyInstance) {
   app.post('/pilot/rides/:id/rate', { preHandler: authenticatePilot }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = rateSchema.parse(req.body);
-    const data = await rideService.rate({ id: req.user.sub, role: 'pilot' }, id, body.rating, body.tags);
+    const data = await rideService.rate(app, { id: req.user.sub, role: 'pilot' }, id, body.rating, body.tags);
     return reply.send(ok(data));
   });
 
@@ -252,6 +256,13 @@ export async function rideRoutes(app: FastifyInstance) {
     const id = (req.params as { id: string }).id;
     const body = resolvePaymentIssueSchema.parse(req.body);
     return reply.send(ok(await rideService.resolvePaymentIssue(req.user.sub, id, body.note, body.outcome)));
+  });
+
+  /** Forgive a late-cancel fee that has not been collected yet. */
+  app.post('/admin/rides/:id/cancel-fee/waive', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const id = (req.params as { id: string }).id;
+    await waiveCancelFee(req.user.sub, id, waiveCancelFeeSchema.parse(req.body).note);
+    return reply.send(ok(await rideService.getRideForAdmin(id, req.user.sub)));
   });
 
   app.get('/admin/rides/:id', { preHandler: authenticateAdmin }, async (req, reply) => {

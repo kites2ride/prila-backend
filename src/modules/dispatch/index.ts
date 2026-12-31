@@ -5,8 +5,8 @@ import { getDispatchConfig } from './config.js';
 import { startDispatchWorkers } from './persistence.js';
 
 export { locationStore } from './locationStore.js';
-export { ingestPilotLocation, markPilotOffline, markPilotOnRide, markPilotIdle } from './intake.js';
-export { runBatchOffer, releaseOtherOffers, releaseOfferOnCancel, scheduleDispatch } from './batchOffer.js';
+export { ingestPilotLocation, markPilotOffline, markPilotOnRide, markPilotIdle, setLiveOnline } from './intake.js';
+export { runBatchOffer, releaseOtherOffers, releaseOfferOnCancel, scheduleDispatch, withdrawPilotOffers } from './batchOffer.js';
 export { findCandidates } from './candidates.js';
 export { dispatchStats } from './stats.js';
 export { shakthiPilotAllowed, shakthiMongoFilter, isShakthiDaytime } from './shakthi.js';

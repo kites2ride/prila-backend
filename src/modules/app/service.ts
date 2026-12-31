@@ -59,6 +59,8 @@ export type CustomerOfferConfig = {
   studentOffersEnabled: boolean;
   studentPromptMaxAge: number;
   differentRideOtpPerRide: boolean;
+  /** Late-cancel fees are added to the rider's next trip. */
+  collectCancelFees: boolean;
   /** Global kill switch for admin-managed coupons. false = coupon endpoints and booking reject with COUPONS_DISABLED. */
   couponsEnabled: boolean;
   studentPerkSlides: StudentPerkSlide[];
@@ -75,7 +77,8 @@ function offerConfigFrom(v: Record<string, unknown> | undefined): CustomerOfferC
   return {
     studentOffersEnabled: v?.studentOffersEnabled !== false,
     studentPromptMaxAge: typeof age === 'number' && Number.isFinite(age) ? age : 24,
-    differentRideOtpPerRide: v?.differentRideOtpPerRide === true,
+    differentRideOtpPerRide: v?.differentRideOtpPerRide !== false,
+    collectCancelFees: v?.collectCancelFees === true,
     couponsEnabled: v?.couponsEnabled === true,
     studentPerkSlides: perkSlidesFrom(v?.studentPerkSlides),
   };

@@ -41,5 +41,7 @@ const supportTicketSchema = new Schema(
   { timestamps: true },
 );
 supportTicketSchema.index({ riderId: 1, createdAt: -1 });
+/** Admin inbox: one status, newest first. */
+supportTicketSchema.index({ status: 1, createdAt: -1 });
 
 export const SupportTicket = model('SupportTicket', supportTicketSchema);

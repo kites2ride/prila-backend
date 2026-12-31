@@ -89,9 +89,11 @@ describe('2. forged / tampered / expired JWTs', () => {
     const res = await api('GET', '/rider/me', { token: rider.refresh });
     expect(res.status).toBe(401);
   });
-  it('a used refresh token cannot be replayed', async () => {
+  it('a used refresh token cannot be replayed once its successor is in use', async () => {
     const rider = await login('customer', '9100000012');
-    expect((await api('POST', '/auth/refresh', { body: { refreshToken: rider.refresh } })).status).toBe(200);
+    const next = await api('POST', '/auth/refresh', { body: { refreshToken: rider.refresh } });
+    expect(next.status).toBe(200);
+    expect((await api('POST', '/auth/refresh', { body: { refreshToken: next.body.data.refreshToken } })).status).toBe(200);
     expect((await api('POST', '/auth/refresh', { body: { refreshToken: rider.refresh } })).status).toBe(401);
   });
   it('an access token cannot be used to refresh', async () => {

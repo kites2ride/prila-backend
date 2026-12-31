@@ -18,13 +18,18 @@ pipeline {
     stage('Build') {
       steps {
         script {
-          env.PREV_IMAGE_ID = sh(
-            script: "docker images -q ${IMAGE}:previous || true",
-            returnStdout: true
-          ).trim()
+          // Built under its own tag, so a failed build leaves :latest and :previous exactly as they were.
+          sh "docker build -t ${IMAGE}:candidate ."
+          // The build worked. Remember both tags, then move them; post { failure } puts them back if we stop before Deploy.
+          env.OLD_LATEST_ID = sh(script: "docker images -q --no-trunc ${IMAGE}:latest", returnStdout: true).trim()
+          env.OLD_PREVIOUS_ID = sh(script: "docker images -q --no-trunc ${IMAGE}:previous", returnStdout: true).trim()
+          env.TAGS_MOVED = 'true'
+          if (env.OLD_LATEST_ID) {
+            sh "docker tag ${IMAGE}:latest ${IMAGE}:previous"
+          }
           sh """
-            docker tag ${IMAGE}:latest ${IMAGE}:previous || true
-            docker build -t ${IMAGE}:latest .
+            docker tag ${IMAGE}:candidate ${IMAGE}:latest
+            docker rmi ${IMAGE}:candidate || true
           """
         }
       }
@@ -78,21 +83,30 @@ pipeline {
   post {
     failure {
       script {
-        if (env.DEPLOYED != 'true') {
-          // Failed before the swap (e.g. config check): old container is still running; just undo the :latest tag.
-          echo 'Failed before deploy — running container untouched'
-          sh "docker image inspect ${IMAGE}:previous >/dev/null 2>&1 && docker tag ${IMAGE}:previous ${IMAGE}:latest || true"
+        if (env.DEPLOYED == 'true') {
+          echo 'Deploy or Health failed — rolling back to previous image'
+          sh """
+            if docker image inspect ${IMAGE}:previous >/dev/null 2>&1; then
+              docker tag ${IMAGE}:previous ${IMAGE}:latest
+              cd ${COMPOSE_DIR} && docker compose up -d --no-deps --force-recreate ${SERVICE}
+            else
+              echo 'No previous image available for rollback'
+            fi
+          """
           return
         }
-        echo 'Health failed — rolling back to previous image'
-        sh """
-          if docker image inspect ${IMAGE}:previous >/dev/null 2>&1; then
-            docker tag ${IMAGE}:previous ${IMAGE}:latest
-            cd ${COMPOSE_DIR} && docker compose up -d --no-deps --force-recreate ${SERVICE}
-          else
-            echo 'No previous image available for rollback'
-          fi
-        """
+        // Failed before the swap: the old container is still running, so never touch containers here.
+        if (env.TAGS_MOVED == 'true') {
+          echo 'Failed before deploy — running container untouched, restoring the image tags'
+          if (env.OLD_LATEST_ID) {
+            sh "docker tag ${env.OLD_LATEST_ID} ${IMAGE}:latest"
+          }
+          if (env.OLD_PREVIOUS_ID) {
+            sh "docker tag ${env.OLD_PREVIOUS_ID} ${IMAGE}:previous || true"
+          }
+          return
+        }
+        echo 'Failed before any image tag changed — running container and image tags untouched'
       }
     }
   }

@@ -72,11 +72,16 @@ const riderSchema = new Schema(
     referredByCode: { type: String, uppercase: true, trim: true },
     /** True once the rider requested their first ride. Riders with any ride count as onboarded (lazy check). */
     onboardingCompleted: { type: Boolean, default: false },
+    /** When this rider last booked a ride (null = never). Kept so the win-back nudge never has to scan rides. */
+    lastRideAt: { type: Date, default: null },
   },
   { timestamps: true },
 );
 /** Push-token registration and dead-token cleanup look accounts up by token. */
 riderSchema.index({ 'devices.pushToken': 1 }, { sparse: true });
+riderSchema.index({ status: 1, lastRideAt: 1 });
+/** Admin Customers list, newest first (`_id` breaks ties). Without it Mongo reads and sorts ALL riders for every page. */
+riderSchema.index({ createdAt: -1, _id: -1 });
 riderSchema.index({ referralCode: 1 }, { unique: true, partialFilterExpression: { referralCode: { $type: 'string' } } });
 
 const pilotSchema = new Schema(
@@ -187,6 +192,8 @@ const pilotSchema = new Schema(
   { timestamps: true },
 );
 
+/** Admin Pilots list, newest first (`_id` breaks ties). Without it Mongo reads and sorts ALL pilots for every page. */
+pilotSchema.index({ createdAt: -1, _id: -1 });
 pilotSchema.index({ location: '2dsphere' });
 pilotSchema.index({ 'devices.pushToken': 1 }, { sparse: true });
 pilotSchema.index({ referralCode: 1 }, { unique: true, partialFilterExpression: { referralCode: { $type: 'string' } } });
@@ -257,7 +264,10 @@ const refreshTokenSchema = new Schema(
     familyId: { type: String, index: true },
     expiresAt: { type: Date, required: true },
     revokedAt: { type: Date },
-    revokedBy: { type: String, enum: ['rotation', 'logout', 'reuse', 'admin'] },
+    /** `superseded`: issued by a rotation whose answer never reached the app, then replaced by another token. */
+    revokedBy: { type: String, enum: ['rotation', 'logout', 'reuse', 'admin', 'superseded'] },
+    /** `jti` of the token that took over from this one (rotation / superseded). */
+    replacedBy: { type: String },
   },
   { timestamps: true },
 );

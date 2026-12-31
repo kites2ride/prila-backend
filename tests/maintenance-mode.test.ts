@@ -85,7 +85,7 @@ describe('maintenance mode draining', () => {
     expect(retry.statusCode, retry.body).toBe(200);
     expect(retry.json().data.id).toBe(a.rideId);
 
-    // Going online: refused for a new pilot; going offline always works.
+    // Going online: refused for a new pilot; going offline works without a live ride.
     const fresh = await newPilot({}, false);
     const on = await call(fresh.token, 'POST', '/pilot/online', { online: true, lat: PICKUP.lat, lng: PICKUP.lng });
     expect(on.statusCode).toBe(503);

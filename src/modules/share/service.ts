@@ -7,18 +7,17 @@ function sign(payload: string): string {
   return createHmac('sha256', env().SHARE_TOKEN_SECRET).update(payload).digest('base64url');
 }
 
+/** A ride can be followed from assignment until it ends. */
+const SHAREABLE = ['pilot_assigned', 'pilot_arriving', 'pilot_arrived', 'in_progress'];
+/** The pilot cancelled and we are finding another one: the link works again with the next pilot. */
+const PAUSED = ['requested', 'searching'];
+
 export async function createShareToken(riderId: string, rideId: string) {
   const ride = await Ride.findById(rideId).lean();
   if (!ride || String(ride.riderId) !== riderId) {
     throw new AppError('NOT_FOUND', 'Ride not found', 404);
   }
-  const shareable = [
-    'pilot_assigned',
-    'pilot_arriving',
-    'pilot_arrived',
-    'in_progress',
-  ].includes(ride.status as string);
-  if (!shareable) {
+  if (!SHAREABLE.includes(ride.status)) {
     throw new AppError('RIDE_STATE_INVALID', 'Ride not shareable', 400);
   }
   const exp = Math.floor(Date.now() / 1000) + 60 * 60 * 6; // 6h
@@ -49,6 +48,10 @@ export async function readSharedRide(token: string) {
   }
   const ride = await Ride.findById(rideId).lean();
   if (!ride) throw new AppError('NOT_FOUND', 'Ride not found', 404);
+  // Over: whoever kept the link has no reason to see where the rider was going any more.
+  if (!SHAREABLE.includes(ride.status) && !PAUSED.includes(ride.status)) {
+    throw new AppError('SHARE_EXPIRED', 'This trip has ended', 410);
+  }
   const pickup = ride.pickup as { name?: string; location?: { coordinates?: number[] } } | undefined;
   const drop = ride.drop as { name?: string } | undefined;
   return {

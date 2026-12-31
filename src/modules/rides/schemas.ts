@@ -64,6 +64,8 @@ export const resolvePaymentIssueSchema = z.object({
   outcome: z.enum(['collected', 'waived']).default('collected'),
 });
 
+export const waiveCancelFeeSchema = z.object({ note: z.string().trim().min(3).max(300) });
+
 export const cancelSchema = z.object({
   reasonCode: z.string().min(1),
   reasonText: z.string().optional(),

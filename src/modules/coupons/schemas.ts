@@ -2,6 +2,12 @@ import { z } from 'zod';
 
 const rupees = (v: number) => v % 100 === 0;
 
+/** Ceilings that catch a rupees-vs-paise or extra-zero typo before it costs money. Seeded coupons use at most ₹50. */
+export const COUPON_PERCENT_MAX = 100;
+export const COUPON_FLAT_MAX_PAISE = 50_000; // ₹500 off
+export const COUPON_MAX_DISCOUNT_MAX_PAISE = 50_000; // ₹500 cap on a percentage coupon
+export const COUPON_MIN_FARE_MAX_PAISE = 500_000; // ₹5,000
+
 export const validateCouponSchema = z.object({
   code: z.string().trim().min(1).max(32),
   cityId: z.string().optional(),
@@ -82,14 +88,37 @@ type Rules = {
   expiresAt?: Date | null;
 };
 
+const inr = (paise: number) => `₹${(paise / 100).toLocaleString('en-IN')}`;
+
+/**
+ * Limits on a complete set of terms. Create runs it here; PATCH runs it in the service on the MERGED coupon, because
+ * discountType and discountValue can arrive in separate requests.
+ */
+export function couponTermErrors(v: Rules): Array<{ path: 'discountValue' | 'maxDiscountPaise' | 'minFarePaise'; message: string }> {
+  const out: ReturnType<typeof couponTermErrors> = [];
+  if (v.discountType === 'percentage' && v.discountValue !== undefined && v.discountValue > COUPON_PERCENT_MAX) {
+    out.push({ path: 'discountValue', message: `Percentage must be 1-${COUPON_PERCENT_MAX}` });
+  }
+  if (v.discountType === 'flat' && v.discountValue !== undefined) {
+    if (!rupees(v.discountValue)) out.push({ path: 'discountValue', message: 'Flat discount must be whole rupees' });
+    if (v.discountValue > COUPON_FLAT_MAX_PAISE) {
+      out.push({ path: 'discountValue', message: `Flat discount can be at most ${inr(COUPON_FLAT_MAX_PAISE)}` });
+    }
+  }
+  if (v.maxDiscountPaise != null && v.maxDiscountPaise > COUPON_MAX_DISCOUNT_MAX_PAISE) {
+    out.push({ path: 'maxDiscountPaise', message: `Maximum discount can be at most ${inr(COUPON_MAX_DISCOUNT_MAX_PAISE)}` });
+  }
+  if (v.minFarePaise != null && v.minFarePaise > COUPON_MIN_FARE_MAX_PAISE) {
+    out.push({ path: 'minFarePaise', message: `Minimum fare can be at most ${inr(COUPON_MIN_FARE_MAX_PAISE)}` });
+  }
+  return out;
+}
+
 function rules(v: Rules, ctx: z.RefinementCtx, partial: boolean) {
   const add = (path: string, message: string) => ctx.addIssue({ code: 'custom', path: [path], message });
-  if (v.discountType === 'percentage') {
-    if (v.discountValue !== undefined && v.discountValue > 100) add('discountValue', 'Percentage must be 1-100');
-    if (!partial && !v.maxDiscountPaise) add('maxDiscountPaise', 'Percentage coupons need a maximum discount');
-  }
-  if (v.discountType === 'flat' && v.discountValue !== undefined && !rupees(v.discountValue)) {
-    add('discountValue', 'Flat discount must be whole rupees');
+  if (!partial) {
+    for (const e of couponTermErrors(v)) add(e.path, e.message);
+    if (v.discountType === 'percentage' && !v.maxDiscountPaise) add('maxDiscountPaise', 'Percentage coupons need a maximum discount');
   }
   if (v.maxDiscountPaise != null && !rupees(v.maxDiscountPaise)) add('maxDiscountPaise', 'Maximum discount must be whole rupees');
   if (v.minFarePaise !== undefined && !rupees(v.minFarePaise)) add('minFarePaise', 'Minimum fare must be whole rupees');

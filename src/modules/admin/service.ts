@@ -65,7 +65,8 @@ export async function getOverview(fromYmd: string, toYmd: string) {
       { $group: { _id: null, total: { $sum: '$fareTotalPaise' } } },
     ]).option({ maxTimeMS: HEAVY_QUERY_MAX_MS }),
     Ride.aggregate<{ total: number }>([
-      { $match: { ...created, status: { $in: ['completed', 'paid'] } } },
+      // Trips, plus late-cancel fees that were really collected (they stay on the cancelled ride).
+      { $match: { ...created, $or: [{ status: { $in: ['completed', 'paid'] } }, { cancelFeeStatus: 'collected' }] } },
       { $group: { _id: null, total: { $sum: '$platformRevenuePaise' } } },
     ]).option({ maxTimeMS: HEAVY_QUERY_MAX_MS }),
     getLiveOnlinePilotIds().then((ids) => ids.size),
@@ -225,12 +226,31 @@ export async function upsertCity(actor: string, body: z.infer<typeof cityUpsertS
     before,
     after: doc.toObject(),
   });
-  return { id: String(doc._id), slug: doc.slug, center: { lat: center.lat, lng: center.lng } };
+  return { id: String(doc._id), slug: doc.slug, center: { lat: center.lat, lng: center.lng }, version: doc.version };
+}
+
+/** What counts as an active service zone: the same rule zonesConfigured() uses to decide whether enforcement is on. */
+const ACTIVE_SERVICE_ZONE = { enabled: true, type: { $ne: 'blocked' as const } };
+
+/**
+ * Last-zone guard: with no enabled service zone left, enforcement switches itself OFF and booking opens everywhere.
+ * Never let one admin action do that by accident. `remaining` selects the zones that stay after the action.
+ */
+async function assertServiceZoneRemains(
+  remaining: { _id: { $ne: string } } | { cityId: { $ne: string } },
+  what: string,
+): Promise<void> {
+  if (await Zone.exists({ ...remaining, ...ACTIVE_SERVICE_ZONE })) return;
+  throw new AppError(
+    'LAST_SERVICE_ZONE',
+    `${what} would turn the service area off and open booking everywhere. Add another service zone first.`,
+    409,
+  );
 }
 
 /**
- * Delete a city and its zones/fare/commission rules, only if it never had rides or pilots (history stays intact).
- * Otherwise 409: disable it instead.
+ * Delete a city and its zones/fare/commission rules, only if it never had rides or pilots (history stays intact)
+ * and it does not hold the last active service zones. Otherwise 409 and nothing is deleted: disable it instead.
  */
 export async function deleteCity(actor: string, id: string) {
   if (!Types.ObjectId.isValid(id)) throw new AppError('NOT_FOUND', 'City not found', 404);
@@ -243,6 +263,9 @@ export async function deleteCity(actor: string, id: string) {
       'This city has existing rides or pilots and cannot be deleted. Disable it instead.',
       409,
     );
+  }
+  if (await Zone.exists({ cityId: id, ...ACTIVE_SERVICE_ZONE })) {
+    await assertServiceZoneRemains({ cityId: { $ne: id } }, 'This city has the last active service zone. Deleting it');
   }
   const [zones, fares, commissions] = await Promise.all([
     Zone.deleteMany({ cityId: id }),
@@ -333,17 +356,8 @@ export async function upsertZone(actor: string, body: z.infer<typeof zoneUpsertS
   };
   const before = id ? await Zone.findById(id).lean() : null;
   if (id && !before) throw new AppError('NOT_FOUND', 'Zone not found', 404);
-  // Last-zone guard: with no enabled service zone left, enforcement switches itself OFF and booking opens
-  // everywhere. Never let one edit do that by accident.
   if (before && before.enabled && (before.type ?? 'service') === 'service' && (!payload.enabled || payload.type === 'blocked')) {
-    const others = await Zone.countDocuments({ _id: { $ne: id }, enabled: true, type: { $ne: 'blocked' } });
-    if (others === 0) {
-      throw new AppError(
-        'LAST_SERVICE_ZONE',
-        'This is the last active service zone. Switching it off would turn the service area off and open booking everywhere. Add another service zone first.',
-        409,
-      );
-    }
+    await assertServiceZoneRemains({ _id: { $ne: String(before._id) } }, 'This is the last active service zone. Switching it off');
   }
   if (before && body.expectedVersion !== undefined && (before.version ?? 1) !== body.expectedVersion) {
     throw new AppError('VERSION_CONFLICT', 'Someone else changed this zone. Reload and try again.', 409);
@@ -377,14 +391,7 @@ export async function deleteZone(actor: string, id: string, expectedVersion?: nu
     throw new AppError('VERSION_CONFLICT', 'Someone else changed this zone. Reload and try again.', 409);
   }
   if (before.enabled && (before.type ?? 'service') === 'service') {
-    const others = await Zone.countDocuments({ _id: { $ne: id }, enabled: true, type: { $ne: 'blocked' } });
-    if (others === 0) {
-      throw new AppError(
-        'LAST_SERVICE_ZONE',
-        'This is the last active service zone. Deleting it would turn the service area off and open booking everywhere. Add another service zone first.',
-        409,
-      );
-    }
+    await assertServiceZoneRemains({ _id: { $ne: id } }, 'This is the last active service zone. Deleting it');
   }
   // version-checked delete: loses cleanly if someone edited it between our read and now
   const res = await Zone.deleteOne({ _id: id, ...(before.version == null ? { version: { $exists: false } } : { version: before.version }) });

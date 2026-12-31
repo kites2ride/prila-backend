@@ -51,13 +51,16 @@ async function riderWithDevice(token: string, extra: Record<string, unknown> = {
 }
 const session = (riderId: string, lat: number, lng: number, checkedAt: Date, extra: Record<string, unknown> = {}) =>
   RideSearchSession.create({ riderId, serviceType: 'bike', pickup: { type: 'Point', coordinates: [lng, lat] }, checkedAt, nudgedAt: null, ...extra });
-const rideAt = (riderId: string, when: Date, lat = 17.97, lng = 79.59) =>
-  Ride.collection.insertOne({
+/** A past ride, plus the `lastRideAt` that booking would have written. */
+const rideAt = async (riderId: string, when: Date, lat = 17.97, lng = 79.59) => {
+  await Ride.collection.insertOne({
     riderId: new Types.ObjectId(riderId),
     status: 'completed',
     createdAt: when,
     pickup: { location: { type: 'Point', coordinates: [lng, lat] } },
   });
+  await Rider.updateOne({ _id: riderId }, { $max: { lastRideAt: when } });
+};
 const campaign = (over: Record<string, unknown> = {}) =>
   NotificationCampaign.create({
     adminId: 'admin',

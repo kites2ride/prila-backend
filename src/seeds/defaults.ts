@@ -37,7 +37,8 @@ export const defaultCustomerConfig: z.infer<typeof appConfigCustomerValueSchema>
     studentOffersEnabled: true,
     studentPromptMaxAge: 24,
     studentPerkSlides: DEFAULT_STUDENT_PERK_SLIDES,
-    differentRideOtpPerRide: false,
+    differentRideOtpPerRide: true,
+    collectCancelFees: false,
     couponsEnabled: false,
     home: {
       tilesOrder: ['bike', 'auto', 'parcel', 'logistics'],

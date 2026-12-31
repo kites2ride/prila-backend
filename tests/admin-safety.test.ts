@@ -1,6 +1,6 @@
 import { decryptRidePin } from '../src/modules/auth/ridePin.js';
 import { describe, expect, it } from 'vitest';
-import { AdminAuditLog, City, ServiceType, Zone } from '../src/modules/app/model.js';
+import { AdminAuditLog, City, CommissionRule, FareRule, ServiceType, Zone } from '../src/modules/app/model.js';
 import { Types } from 'mongoose';
 import { Ride } from '../src/modules/rides/model.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
@@ -58,6 +58,21 @@ describe('saves are compare-and-swap', () => {
     const dup = await admin('POST', '/admin/cities', { ...body, name: 'Another' });
     expect(dup.statusCode).toBe(409);
     expect(dup.json().error.code).toBe('CITY_SLUG_TAKEN');
+  });
+
+  it('cities: a stale pricing save cannot switch a disabled city back on; the response carries the next version', async () => {
+    const city = (await City.findOne())!;
+    const list = (await admin('GET', '/admin/cities')).json().data.items as Array<{ id: string; version: number; pricing: object }>;
+    const { version, pricing } = list.find((c) => c.id === String(city._id))!;
+    const body = { name: 'Warangal', slug: 'warangal', center: { lat: 17.9689, lng: 79.5941 }, services: ['bike', 'auto'] };
+    const off = await admin('PATCH', `/admin/cities/${city._id}`, { ...body, enabled: false, expectedVersion: version });
+    expect(off.json().data.version).toBe(version + 1);
+    const stale = await admin('PATCH', `/admin/cities/${city._id}`, { ...body, enabled: true, pricing, expectedVersion: version });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('VERSION_CONFLICT');
+    expect((await City.findById(city._id).lean())!.enabled).toBe(false);
+    const next = await admin('PATCH', `/admin/cities/${city._id}`, { ...body, enabled: false, pricing, expectedVersion: off.json().data.version });
+    expect(next.statusCode).toBe(200); // a second save with the returned version does not conflict with itself
   });
 
   it('service icon must be https', async () => {
@@ -206,9 +221,48 @@ describe('cities: delete', () => {
     return r.json().data.id as string;
   };
 
+  const zone = (cityId: string, over: object = {}) =>
+    admin('POST', '/admin/zones', { cityId, name: 'Z', type: 'service', enabled: true, services: [], district: '', coordinates: [ring], ...over });
+  const otherCityZone = async () => zone(String((await City.findOne({ slug: 'warangal' }))!._id), { name: 'Other' });
+
+  it('refuses to delete the city with the last active service zones, and deletes nothing', async () => {
+    const id = await newCity('lasttown');
+    expect((await zone(id)).statusCode).toBe(200);
+    expect((await zone(id, { name: 'Z2' })).statusCode).toBe(200);
+    // Neither a switched-off nor a blocked zone elsewhere keeps the service area on.
+    const elsewhere = String((await City.findOne({ slug: 'warangal' }))!._id);
+    await zone(elsewhere, { name: 'Off', enabled: false });
+    await zone(elsewhere, { name: 'Blk', type: 'blocked' });
+    const [fares, commissions] = [await FareRule.countDocuments({ cityId: id }), await CommissionRule.countDocuments({})];
+    expect(fares).toBeGreaterThan(0);
+
+    const refused = await admin('DELETE', `/admin/cities/${id}`);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().error.code).toBe('LAST_SERVICE_ZONE');
+    expect(await City.exists({ _id: id })).toBeTruthy();
+    expect(await Zone.countDocuments({ cityId: id })).toBe(2);
+    expect(await FareRule.countDocuments({ cityId: id })).toBe(fares);
+    expect(await CommissionRule.countDocuments({})).toBe(commissions);
+    expect(await AdminAuditLog.exists({ action: 'city.delete' })).toBeNull();
+
+    await otherCityZone();
+    expect((await admin('DELETE', `/admin/cities/${id}`)).statusCode).toBe(200);
+  });
+
+  it('a city without an active service zone can go, also when no zone exists anywhere', async () => {
+    const bare = await newCity('baretown');
+    expect(await Zone.countDocuments({})).toBe(0);
+    expect((await admin('DELETE', `/admin/cities/${bare}`)).statusCode).toBe(200);
+    const off = await newCity('offtown');
+    await zone(off, { enabled: false });
+    await zone(off, { name: 'Blk', type: 'blocked' });
+    expect((await admin('DELETE', `/admin/cities/${off}`)).statusCode).toBe(200);
+  });
+
   it('0 rides and 0 pilots: removes the city, its zones and rules; audit-logged', async () => {
     const id = await newCity('emptytown');
     await admin('POST', '/admin/zones', { cityId: id, name: 'Z', type: 'service', enabled: true, services: [], district: '', coordinates: [ring] });
+    await otherCityZone(); // the last active service zone cannot go (own test below)
     const res = await admin('DELETE', `/admin/cities/${id}`);
     expect(res.statusCode).toBe(200);
     expect(res.json().data.deleted).toBe(true);

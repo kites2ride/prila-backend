@@ -238,7 +238,7 @@ export async function unpausePilot(actor: string, pilotId: string) {
   return { id: pilotId, safetyPaused: false };
 }
 
-export async function suspendPilotFromAlert(actor: string, pilotId: string, reason: string, app?: { io?: unknown }) {
+export async function suspendPilotFromAlert(actor: string, pilotId: string, reason: string, app?: FastifyInstance) {
   assertId(pilotId, 'Pilot');
   const { suspendPilot } = await import('../ledger/service.js');
   if (!(await Pilot.exists({ _id: pilotId }))) throw new AppError('NOT_FOUND', 'Pilot not found', 404);

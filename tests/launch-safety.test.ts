@@ -3,6 +3,7 @@ import { City, ConfigSingleton } from '../src/modules/app/model.js';
 import { Pilot, Rider } from '../src/modules/auth/model.js';
 import { runBatchOffer } from '../src/modules/dispatch/batchOffer.js';
 import { getDispatchConfig } from '../src/modules/dispatch/config.js';
+import { invalidatePilotProfile, markPilotOffline } from '../src/modules/dispatch/intake.js';
 import { toCell } from '../src/modules/dispatch/h3.js';
 import { locationStore } from '../src/modules/dispatch/locationStore.js';
 import { RiderPilotBlock, blockedPilotIds } from '../src/modules/rides/cancelPolicy.js';
@@ -402,6 +403,12 @@ describe('arrived cannot be faked from far away', () => {
     expect(haversineM(FAR, PICKUP)).toBeGreaterThan(2900);
     const arrived = () => call(pilot.token, 'POST', `/pilot/rides/${rideId}/arrived`, { lat: PICKUP.lat, lng: PICKUP.lng });
     const online = (on: boolean, at: { lat: number; lng: number } = PICKUP) => call(pilot.token, 'POST', '/pilot/online', { online: on, lat: at.lat, lng: at.lng });
+    /** Offline mid-trip: the toggle refuses it (409 ACTIVE_RIDE), but an accept right after going offline still ends up here. */
+    const forceOffline = async () => {
+      await Pilot.updateOne({ _id: pilot.id }, { $set: { online: false, idle: false } });
+      invalidatePilotProfile(pilot.id);
+      markPilotOffline(pilot.id);
+    };
     const ping = (at: { lat: number; lng: number }, extra: object = {}) => call(pilot.token, 'POST', '/pilot/location', { lat: at.lat, lng: at.lng, ...extra });
     const refused = async () => {
       const res = await arrived();
@@ -411,25 +418,31 @@ describe('arrived cannot be faked from far away', () => {
       expect(ride.status).toBe('pilot_arriving');
       expect(ride.arrivedAt ?? null).toBeNull(); // paid waiting did not start
     };
-    return { rider, pilot, rideId, pin, arrived, online, ping, refused };
+    return { rider, pilot, rideId, pin, arrived, online, forceOffline, ping, refused };
   }
 
   it('switching offline and "online at the pickup" (the audit attack) is refused', async () => {
     const s = await acceptedFarAway();
     await s.refused();
-    expect((await s.online(false, FAR)).statusCode).toBe(200);
+    const off = await s.online(false, FAR);
+    expect(off.statusCode, off.body).toBe(409);
+    expect(off.json().error.code).toBe('ACTIVE_RIDE');
+    expect((await s.online(true)).statusCode).toBe(200);
+    await s.refused();
+    // Same result for a pilot who did end up offline during the trip.
+    await s.forceOffline();
     expect((await s.online(true)).statusCode).toBe(200);
     await s.refused();
     // The claimed point is stored nowhere, so it cannot become the reference for the next try either.
     expect((await Pilot.findById(s.pilot.id))!.location!.coordinates[1]).toBeCloseTo(FAR.lat, 4);
-    await s.online(false);
+    await s.forceOffline();
     await s.online(true);
     await s.refused();
   });
 
   it('pings sent while offline are checked like any other', async () => {
     const s = await acceptedFarAway();
-    await s.online(false, FAR);
+    await s.forceOffline();
     await s.ping(PICKUP);
     await s.ping(PICKUP);
     await s.refused();
@@ -441,7 +454,7 @@ describe('arrived cannot be faked from far away', () => {
     clearStore();
     await s.ping(PICKUP);
     await s.refused();
-    await s.online(false);
+    await s.forceOffline();
     clearStore();
     await s.ping(PICKUP);
     await s.refused();
@@ -464,12 +477,12 @@ describe('arrived cannot be faked from far away', () => {
     await s.refused(); // ...but still not a possible drive since accepting
   });
 
-  it('a real drive is accepted, also with an offline toggle and a restart on the way', async () => {
+  it('a real drive is accepted, also with an offline spell and a restart on the way', async () => {
     const s = await acceptedFarAway();
     const fiveMinAgo = new Date(Date.now() - 5 * 60_000);
     await Ride.updateOne({ _id: s.rideId }, { $set: { 'timeline.$[].at': fiveMinAgo } });
     locationStore.setStatus(s.pilot.id, 'on_ride', { updatedAt: fiveMinAgo.getTime() });
-    await s.online(false, FAR); // accidentally offline
+    await s.forceOffline();
     const half = { lat: PICKUP.lat + 0.013, lng: PICKUP.lng };
     await s.ping(half);
     expect((await Ride.findById(s.rideId))!.lastPilotLocation!.coordinates[1]).toBeCloseTo(half.lat, 5); // the rider still sees the vehicle
@@ -499,7 +512,7 @@ describe('arrived cannot be faked from far away', () => {
 
   it('an offline pilot on a trip gets no offers, and is idle-free once the ride ends', async () => {
     const s = await acceptedFarAway();
-    await s.online(false, FAR);
+    await s.forceOffline();
     const other = await newRider();
     const book = await estimateAndBook(other);
     expect((await Ride.findById(book.json().data.id))!.offeredPilotIds ?? []).toHaveLength(0);

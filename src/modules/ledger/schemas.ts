@@ -14,10 +14,20 @@ export const payoutRequestSchema = z.object({
   upiId: z.string().max(256).optional(),
 });
 
-export const payoutProcessSchema = z.object({
-  action: z.enum(['approve', 'pay', 'reject']),
-  adminNote: z.string().max(500).optional(),
-});
+const adminNote = z.string().max(500).optional();
+
+/** `pay` needs the bank / UPI reference (UTR); for the other actions a `paymentRef` in the body is ignored. */
+export const payoutProcessSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('pay'),
+    adminNote,
+    paymentRef: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9/_-]{6,40}$/, 'Enter the bank / UPI reference (6 to 40 letters, digits, / _ -)'),
+  }),
+  z.object({ action: z.enum(['approve', 'reject']), adminNote }),
+]);
 
 export const duesSettleSchema = z.object({
   amountPaise: z.number().int().positive(),

@@ -5,7 +5,7 @@ import { releaseOfferOnCancel } from '../dispatch/batchOffer.js';
 import { notifyEvent } from '../push/notificationService.js';
 import { locationStore } from '../dispatch/locationStore.js';
 import { Ride, type RideStatus } from './model.js';
-import { cancel } from './service.js';
+import { cancel, finishCompletion } from './service.js';
 import { releaseCouponForRide } from '../coupons/service.js';
 
 /**
@@ -15,6 +15,7 @@ import { releaseCouponForRide } from '../coupons/service.js';
  *  - cancels `requested` rides that never made it to searching (the booking died half-way).
  *  - cancels zombie rides after a pilot was assigned (pilot app died / walked away), see STALE_* below,
  *    through the same `cancel()` an admin uses (zero fee, pilot freed, both apps told).
+ *  - settles finished trips whose money was never recorded (see settleFinishedTrips).
  * It runs once at startup and then every 45 s. Every change is a guarded update, so it is safe to run
  * next to the normal dispatch loop and from several processes.
  */
@@ -94,10 +95,45 @@ async function cancelSilentRides(
   return n;
 }
 
+/** complete() normally settles within a second; this leaves room for a slow one and for the pilot app's own retry. */
+const SETTLE_AFTER_MS = 2 * 60_000;
+/** Older trips are left for a person to look at. */
+const SETTLE_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * A crash or database error right after the trip was marked completed leaves it without a settlement: no commission, no
+ * dues, no earnings, unless the pilot's app happens to retry. Runs the same idempotent steps again.
+ */
+async function settleFinishedTrips(t: number): Promise<number> {
+  const rows = await Ride.find({
+    status: { $in: ['completed', 'paid'] },
+    completedAt: { $gte: new Date(t - SETTLE_MAX_AGE_MS), $lt: new Date(t - SETTLE_AFTER_MS) },
+    pilotNetPaise: null,
+    pilotId: { $ne: null },
+  })
+    .select('_id pilotId')
+    .sort({ completedAt: -1 })
+    .limit(50)
+    .lean();
+  let n = 0;
+  for (const r of rows) {
+    const rideId = String(r._id);
+    try {
+      await finishCompletion(rideId, String(r.pilotId));
+      if (await Ride.exists({ _id: r._id, pilotNetPaise: null })) continue; // being settled elsewhere right now
+      n += 1;
+      log().warn({ event: 'ride_settled_late', rideId }, 'ride sweeper settled a finished trip whose money was not recorded');
+    } catch (err) {
+      log().error({ event: 'ride_settle_failed', rideId, err }, 'ride sweeper could not settle a finished trip');
+    }
+  }
+  return n;
+}
+
 export async function sweepStaleRides(
   app?: FastifyInstance,
   now: Date = new Date(),
-): Promise<{ noPilot: number; cancelled: number; staleActive: number }> {
+): Promise<{ noPilot: number; cancelled: number; staleActive: number; settled: number }> {
   const t = now.getTime();
   let noPilot = 0;
   let cancelled = 0;
@@ -157,8 +193,10 @@ export async function sweepStaleRides(
     );
   }
 
+  const settled = await settleFinishedTrips(t);
+
   if (noPilot || cancelled || staleActive) log().info({ noPilot, cancelled, staleActive }, 'ride sweeper cleaned up stale rides');
-  return { noPilot, cancelled, staleActive };
+  return { noPilot, cancelled, staleActive, settled };
 }
 
 export function startRideSweeper(app: FastifyInstance) {

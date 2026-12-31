@@ -69,6 +69,24 @@ const pilotWalletSchema = new Schema(
      * in the list", so a ride can never be credited twice even if two settle calls run at the same instant.
      */
     settledRides: { type: [String], default: [], select: false },
+    /**
+     * One entry per payout that ever reached this wallet, written in the SAME update as the money it describes:
+     * `debited` = money taken, payout not fully closed yet; `settled` = paid and recorded; `void` = rejected (any
+     * debit given back). Never trimmed: while an entry exists that payout can not be debited (again).
+     */
+    payoutDebits: {
+      type: [
+        new Schema(
+          {
+            payoutId: { type: String, required: true },
+            state: { type: String, enum: ['debited', 'settled', 'void'], required: true },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+      select: false,
+    },
   },
   { timestamps: true },
 );
@@ -104,6 +122,15 @@ const payoutRequestSchema = new Schema(
     adminNote: { type: String },
     processedAt: { type: Date },
     processedBy: { type: String },
+    /** Who approved / who paid, kept apart (`processedBy` is only the last one to act). Admin eyes only. */
+    approvedBy: { type: String },
+    approvedAt: { type: Date },
+    paidBy: { type: String },
+    paidAt: { type: Date },
+    /** Bank / UPI reference (UTR) of the transfer, typed by the admin who marked it paid. */
+    paymentRef: { type: String },
+    /** Status the payout was paid / rejected from (audit `before`). */
+    previousStatus: { type: String, enum: ['requested', 'approved'] },
     /**
      * true while the payout is requested/approved. Backs a partial UNIQUE index so a pilot can never have two
      * open payouts, even when requests arrive in parallel. Cleared (false) when paid or rejected.

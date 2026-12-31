@@ -3,7 +3,7 @@ import { AppError } from '../../lib/errors.js';
 import { AdminAuditLog } from '../app/model.js';
 import { Rider } from '../auth/model.js';
 import { ageFromDob, isRiderEligibleForStudentCoupon } from '../auth/age.js';
-import { signedGetUrl } from '../uploads/service.js';
+import { assertRealKycFile, signedGetUrl } from '../uploads/service.js';
 
 const VALID_DAYS = 365;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -46,6 +46,7 @@ export async function submitStudentId(
   if (body.frontKey === body.backKey) {
     throw new AppError('VALIDATION_ERROR', 'Front and back must be two different photos', 400);
   }
+  await Promise.all([assertRealKycFile(body.frontKey, 'Front photo'), assertRealKycFile(body.backKey, 'Back photo')]);
 
   // Allowed from none / rejected / expired-approved. Atomic so two taps can't double-submit.
   const updated = await Rider.findOneAndUpdate(

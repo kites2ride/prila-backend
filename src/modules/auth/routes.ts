@@ -104,7 +104,11 @@ export async function authRoutes(app: FastifyInstance) {
   app.delete('/rider/account', {
     preHandler: authenticateRider,
     config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
-    handler: async (req, reply) => reply.send(ok(await deleteRiderAccount(req.user.sub))),
+    handler: async (req, reply) => {
+      const data = await deleteRiderAccount(req.user.sub);
+      await authService.closeLiveSockets(app, 'rider', req.user.sub);
+      return reply.send(ok(data));
+    },
   });
 
   /** Play-Store account deletion for pilots: anonymises the pilot, goes offline, ends every session. 204. 409 ACTIVE_RIDE while on a trip; 409 OUTSTANDING_DUES while dues / disputed dues are owed. */
@@ -113,6 +117,7 @@ export async function authRoutes(app: FastifyInstance) {
     config: { rateLimit: { max: 5, timeWindow: '1 minute' } },
     handler: async (req, reply) => {
       await deletePilotAccount(req.user.sub);
+      await authService.closeLiveSockets(app, 'pilot', req.user.sub);
       return reply.code(204).send();
     },
   });
@@ -246,7 +251,7 @@ export async function authRoutes(app: FastifyInstance) {
     config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
     handler: async (req, reply) => {
       const body = adminLoginSchema.parse(req.body);
-      const data = await authService.adminLogin(app, body.email, body.password);
+      const data = await authService.adminLogin(app, body.email, body.password, req.ip);
       return reply.send(ok(data));
     },
   });

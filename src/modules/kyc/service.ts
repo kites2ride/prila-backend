@@ -4,7 +4,7 @@ import { AdminAuditLog, City, Zone } from '../app/model.js';
 import { getConfigValue } from '../app/service.js';
 import { Pilot } from '../auth/model.js';
 import { ageFromDob } from '../auth/age.js';
-import { signedGetUrl } from '../uploads/service.js';
+import { assertRealKycFile, signedGetUrl } from '../uploads/service.js';
 import { checkReferralCode, commitReferralCode, reevaluatePilotReferral } from '../referrals/service.js';
 import { resolveDocs, validateMeta, type DocDef } from './docs.js';
 
@@ -155,6 +155,9 @@ export async function saveDocument(
   // were not flagged stay exactly as they are.
   if (pilot.kycStatus === 'rejected') assertResubmittable(pilot, docId, def.label);
 
+  // Last check before writing: the uploaded bytes really are the photo / PDF the key claims (not HTML named .pdf).
+  await assertRealKycFiles(body, def);
+
   // A fresh upload is always `pending` with no rejection reason.
   const doc = { docId, key: body.key, backKey: body.backKey, meta, status: 'pending' as const, uploadedAt: new Date() };
   // Only THIS document is written, and only while the application is still editable. Two uploads at the same
@@ -178,6 +181,13 @@ export async function saveDocument(
   }
   if (pilot.kycStatus === 'rejected') await resubmitIfFixed(pilotId);
   return status(pilotId);
+}
+
+function assertRealKycFiles(doc: { key: string; backKey?: string | null }, def: DocDef) {
+  return Promise.all([
+    assertRealKycFile(doc.key, doc.backKey ? `${def.label} (front)` : def.label),
+    doc.backKey ? assertRealKycFile(doc.backKey, `${def.label} (back)`) : null,
+  ]);
 }
 
 /** While `rejected`, only a document the admin flagged (or one never uploaded) may be replaced or removed. */
@@ -246,6 +256,13 @@ export async function submit(pilotId: string) {
   const wrong = new Set(pilot.kycRejectedDocs ?? []);
   const missing = defs.filter((d) => d.required && (!have.has(d.id) || wrong.has(d.id))).map((d) => d.label);
   if (missing.length) throw new AppError('KYC_DOCS_MISSING', `Please upload: ${missing.join(', ')}`, 400);
+
+  // Look at the files again: an upload link stays usable for 10 minutes, so a file can be replaced after it was saved
+  // (this also covers drafts saved before the check existed). Not after a rejection: documents that were not sent back
+  // are locked there, so the pilot could not fix one.
+  if (pilot.kycStatus !== 'rejected') {
+    await Promise.all(defs.map((d) => (have.has(d.id) ? assertRealKycFiles(have.get(d.id)!, d) : null)));
+  }
 
   // The RC plate is the vehicle number everywhere else (rides, admin).
   const rcPlate = metaObj(have.get('rc')?.meta).vehicleNumber;

@@ -3,7 +3,7 @@ import { Schema, Types, model } from 'mongoose';
 /**
  * Rider-side cancellation policy (reasons, fee rule, 30-minute pilot rematch block).
  * Fee amount itself comes from the fare rule (`fare.cancellationFeePaise`, admin-configurable per
- * city/service, default 0), so fees can be switched on later without code changes.
+ * city/service). How it is collected: cancelDues.ts.
  */
 
 /** Reasons that are the pilot's fault or a wait issue: always free, and the pilot is blocked for this rider. */

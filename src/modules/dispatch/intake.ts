@@ -28,12 +28,17 @@ const FAR_FUTURE_MS = 10 * 60_000;
 
 /**
  * Evidence that a pilot's phone reported a mocked location: counter on the pilot + one fraud flag per pilot per hour
- * (so a stuck spoofing app cannot flood the review queue). Never throws.
+ * (so a stuck spoofing app cannot flood the review queue). Only pilots who may drive: anybody can sign up in the pilot
+ * app, and an account without approved documents has nothing to fake. Never throws.
  */
 export async function flagMockLocation(pilotId: string, details: Record<string, unknown> = {}) {
   dispatchStats.recordMockRejected();
   try {
-    await Pilot.updateOne({ _id: pilotId }, { $set: { locationMockFlagged: true }, $inc: { mockLocationCount: 1 } });
+    const res = await Pilot.updateOne(
+      { _id: pilotId, status: 'active', kycStatus: 'approved' },
+      { $set: { locationMockFlagged: true }, $inc: { mockLocationCount: 1 } },
+    );
+    if (!res.matchedCount) return;
   } catch {
     /* evidence only */
   }
@@ -70,7 +75,7 @@ export type IntakeResult =
   | {
       ok: false;
       reason: string;
-      /** Offline toggle in the middle of a trip: the fix passed every check and was stored, but gets no offers. */
+      /** Offline in the middle of a trip: the fix passed every check and was stored, but gets no offers. */
       tracked?: boolean;
     };
 
@@ -133,7 +138,7 @@ export async function ingestPilotLocation(
     return { ok: false, reason: 'impossible_speed' };
   }
 
-  // Offline toggle during a trip: keep following the pilot (every fix still speed-checked against the last one), so
+  // Offline during a trip: keep following the pilot (every fix still speed-checked against the last one), so
   // switching offline and back cannot be used to reappear at the pickup. No offers: the entry stays `online: false`.
   const trackOffline = (entry: PilotLiveState): IntakeResult => {
     locationStore.upsert({
@@ -324,6 +329,12 @@ export function markPilotOffline(pilotId: string) {
   } else {
     locationStore.remove(pilotId);
   }
+}
+
+/** Flip only the live Online flag, keeping position and status: dispatch skips the pilot from this moment on. */
+export function setLiveOnline(pilotId: string, online: boolean) {
+  const p = locationStore.get(pilotId);
+  if (p) locationStore.setStatus(pilotId, p.status, { online });
 }
 
 export function markPilotOnRide(pilotId: string, rideId: string) {

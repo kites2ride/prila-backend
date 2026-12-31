@@ -7,6 +7,8 @@ import { attachSocket } from './modules/socket/index.js';
 import { startDispatch } from './modules/dispatch/index.js';
 import { startRideSweeper } from './modules/rides/sweeper.js';
 import { backfillRideIsActive } from './modules/rides/backfill.js';
+import { backfillRiderLastRideAt } from './modules/nudges/backfill.js';
+import { ensureDefaultNudgeRules } from './modules/nudges/defaults.js';
 import { startNudgeCron } from './modules/nudges/service.js';
 import { startCampaignScheduler } from './modules/push/scheduler.js';
 import { migrateAnalyticsIndexes } from './modules/analytics/indexes.js';
@@ -81,6 +83,8 @@ async function main() {
   await ensureLegalUrls(app.log);
   await ensureDefaultCoupons(app.log);
   await backfillRideIsActive(app.log);
+  await ensureDefaultNudgeRules();
+  await backfillRiderLastRideAt(app.log);
   attachSocket(app);
   await startDispatch(app);
   startRideSweeper(app);

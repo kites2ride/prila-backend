@@ -87,6 +87,59 @@ function fail(log: FastifyBaseLogger, phone: string, reason: Record<string, unkn
   throw new AppError('SMS_SEND_FAILED', 'Could not send the OTP SMS. Please try again.', status);
 }
 
+/** One MSG91 Flow request (built-in fetch, 8s timeout). Throws on timeout / network failure. */
+function postFlow(templateId: string, recipient: Record<string, string>): Promise<Response> {
+  const e = env();
+  return fetch(e.MSG91_FLOW_URL, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      authkey: e.MSG91_AUTH_KEY,
+    },
+    body: JSON.stringify({
+      template_id: templateId,
+      short_url: '0',
+      realTimeResponse: '1',
+      recipients: [recipient],
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+}
+
+type Msg91Body = { type?: string; message?: string };
+const readFlowBody = (res: Response): Promise<Msg91Body | null> => res.json().then((j) => j as Msg91Body, () => null);
+
+/**
+ * Alerts the ops phone that somebody pressed SOS. Never throws and is never awaited by the SOS itself. One retry, since a
+ * second SMS does no harm and a missing one might. Whatever stops the SMS is logged as an error (`sos_sms_*`).
+ */
+export async function sendSosSms(opsPhone: string, input: { role: string; phone: string | null }, log: FastifyBaseLogger): Promise<boolean> {
+  const e = env();
+  if (e.SMS_PROVIDER !== 'msg91' || !e.MSG91_SOS_TEMPLATE_ID.trim()) {
+    log.error({ event: 'sos_sms_not_configured' }, 'SOS raised but NO SMS was sent to ops: set SMS_PROVIDER=msg91 and MSG91_SOS_TEMPLATE_ID');
+    return false;
+  }
+  const mobiles = normalizeMsisdn(opsPhone);
+  if (!mobiles) {
+    log.error({ event: 'sos_sms_bad_phone' }, 'SOS raised but NO SMS was sent to ops: the SOS alert phone is missing or is not an Indian mobile number');
+    return false;
+  }
+  let reason = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await postFlow(e.MSG91_SOS_TEMPLATE_ID, { mobiles, role: input.role, phone: input.phone ?? 'unknown' });
+      const json = await readFlowBody(res);
+      if (res.ok && json?.type === 'success') return true;
+      reason = `rejected (${res.status})`;
+    } catch (err) {
+      reason = (err as Error).name;
+    }
+  }
+  log.error({ event: 'sos_sms_failed', phone: maskPhone(opsPhone), reason }, 'SOS raised but the SMS to ops could not be sent');
+  return false;
+}
+
 /**
  * Sends the login OTP. `console` provider makes no HTTP call; `msg91` uses the Flow API (built-in fetch, 8s timeout),
  * after counting the SMS towards the global daily alert (OTP_GLOBAL_MAX_PER_DAY).
@@ -110,21 +163,7 @@ export async function sendOtpSms(
 
   let res: Response;
   try {
-    res = await fetch(e.MSG91_FLOW_URL, {
-      method: 'POST',
-      headers: {
-        accept: 'application/json',
-        'content-type': 'application/json',
-        authkey: e.MSG91_AUTH_KEY,
-      },
-      body: JSON.stringify({
-        template_id: e.MSG91_TEMPLATE_ID,
-        short_url: '0',
-        realTimeResponse: '1',
-        recipients: [{ mobiles, number: code }],
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
+    res = await postFlow(e.MSG91_TEMPLATE_ID, { mobiles, number: code });
   } catch (err) {
     const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     // A timed-out request may still have been delivered (and billed): only a hard network failure is refunded.
@@ -132,8 +171,7 @@ export async function sendOtpSms(
     return fail(log, phone, { reason: timedOut ? 'timeout' : 'network_error' }, 503);
   }
 
-  type Msg91Body = { type?: string; message?: string };
-  const json: Msg91Body | null = await res.json().then((j) => j as Msg91Body, () => null);
+  const json = await readFlowBody(res);
   if (!(res.ok && json?.type === 'success')) {
     await refundGlobalSms(globalDay);
     return fail(log, phone, { reason: 'rejected', httpStatus: res.status, msg91Type: json?.type, msg91Message: typeof json?.message === 'string' ? json.message.slice(0, 200) : undefined });

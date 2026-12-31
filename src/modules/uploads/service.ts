@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { env } from '../../config/env.js';
 import { TtlCache } from '../../lib/cache.js';
 import { AppError } from '../../lib/errors.js';
+import { createLogger } from '../../lib/logger.js';
 
 function r2Configured(): boolean {
   const e = env();
@@ -116,11 +117,87 @@ export async function createPresignedUpload(
   return { uploadUrl, publicUrl, key, expiresInSec: 600 };
 }
 
-/** Short-lived download link for a private object (KYC documents, pilot photo). */
+/** Content type by key extension: the reverse of EXT_BY_TYPE, plus `jpeg`. Undefined for anything else. */
+function typeForKey(key: string): string | undefined {
+  const ext = /\.([a-z0-9]+)$/i.exec(key)?.[1]?.toLowerCase();
+  return Object.keys(EXT_BY_TYPE).find((t) => EXT_BY_TYPE[t] === (ext === 'jpeg' ? 'jpg' : ext));
+}
+
+/**
+ * Short-lived download link for a private object (KYC documents, pilot photo).
+ * The presigned PUT does not bind Content-Type, so the stored type is whatever the uploader sent (even text/html).
+ * The link therefore always overrides it: a safe type from the key's extension, and `attachment` so a browser saves
+ * the file instead of opening it. `<img>` and the apps' image widgets ignore the disposition.
+ */
 export async function signedGetUrl(key: string, expiresInSec = 300): Promise<string | null> {
   if (!r2Configured() || !key) return null;
-  const command = new GetObjectCommand({ Bucket: bucketForKey(key), Key: key });
+  const command = new GetObjectCommand({
+    Bucket: bucketForKey(key),
+    Key: key,
+    ResponseContentDisposition: 'attachment',
+    ResponseContentType: typeForKey(key) ?? 'application/octet-stream',
+  });
   return getSignedUrl(r2Client(), command, { expiresIn: expiresInSec });
+}
+
+/** The longest signature below (WEBP) is 12 bytes. */
+const HEAD_BYTES = 16;
+/** Whole check, SDK retries included. */
+const HEAD_TIMEOUT_MS = 5_000;
+
+let logger: ReturnType<typeof createLogger> | null = null;
+function log() {
+  logger ??= createLogger();
+  return logger;
+}
+
+/** Real file type from its first bytes, or null (HTML, empty, truncated, anything not allowed). */
+function detectType(head: Uint8Array): string | null {
+  const s = Buffer.from(head).toString('latin1');
+  if (s.startsWith('%PDF-')) return 'application/pdf';
+  if (s.startsWith('\xff\xd8\xff')) return 'image/jpeg';
+  if (s.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png';
+  if (s.startsWith('RIFF') && s.slice(8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+/**
+ * Reads the first bytes of an uploaded KYC object and refuses it unless they are a real PDF under a .pdf key or a real
+ * photo under a photo key. JPEG / PNG / WEBP may stand in for each other: Android's image picker re-encodes gallery
+ * photos as JPEG but keeps their .png / .webp name. Missing or wrong file: 400. Storage failing: 503, never "accept
+ * unverified".
+ * Without R2 (local dev, tests) nothing can have been uploaded, so there is nothing to read; production refuses instead.
+ */
+export async function assertRealKycFile(key: string, label: string): Promise<void> {
+  if (!r2Configured()) {
+    if (env().NODE_ENV === 'production') throw new AppError('UPLOADS_DISABLED', 'R2 is not configured', 503);
+    return;
+  }
+  let head: Uint8Array;
+  try {
+    const res = await r2Client().send(
+      new GetObjectCommand({ Bucket: bucketForKey(key), Key: key, Range: `bytes=0-${HEAD_BYTES - 1}` }),
+      { abortSignal: AbortSignal.timeout(HEAD_TIMEOUT_MS) },
+    );
+    head = (await res.Body?.transformToByteArray()) ?? new Uint8Array();
+  } catch (err) {
+    const name = (err as Error | undefined)?.name;
+    if (name === 'NoSuchKey') {
+      throw new AppError('VALIDATION_ERROR', `${label}: we did not receive this file. Please upload it again`, 400);
+    }
+    // InvalidRange = an empty object: it falls through to "not a valid photo or PDF".
+    if (name !== 'InvalidRange') {
+      const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+      log().error({ errName: name, status }, 'KYC file check failed: storage error');
+      throw new AppError('UPLOAD_FAILED', 'We could not check your file right now. Please try again in a moment.', 503);
+    }
+    head = new Uint8Array();
+  }
+  const kind = (type: string | null | undefined) => type?.split('/')[0]; // 'image' or 'application' (PDF)
+  const detected = detectType(head);
+  if (!detected || kind(detected) !== kind(typeForKey(key))) {
+    throw new AppError('VALIDATION_ERROR', `${label}: this is not a valid photo or PDF. Please upload the file again`, 400);
+  }
 }
 
 const PHOTO_URL_TTL_SEC = 3600;

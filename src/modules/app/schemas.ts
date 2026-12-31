@@ -23,8 +23,9 @@ export const bootstrapQuerySchema = z.object({
   app: z.enum(['customer', 'pilot']),
   platform: z.enum(['android', 'ios', 'web']).default('android'),
   build: z.coerce.number().int().nonnegative().default(0),
-  lat: z.coerce.number().optional(),
-  lng: z.coerce.number().optional(),
+  // An impossible position is ignored, never refused: start-up must always answer.
+  lat: z.coerce.number().min(-90).max(90).optional().catch(undefined),
+  lng: z.coerce.number().min(-180).max(180).optional().catch(undefined),
 });
 
 export const configKeySchema = z.enum([
@@ -137,8 +138,10 @@ export const appConfigCustomerValueSchema = z.object({
   studentPromptMaxAge: z.number().int().min(L.studentPromptMaxAge.min).max(L.studentPromptMaxAge.max).default(24),
   /** Student Perks showcase shown after Basic Details. imageUrl is optional; the app draws a default card per key. */
   studentPerkSlides: studentPerkSlidesSchema.default(DEFAULT_STUDENT_PERK_SLIDES),
-  /** false = one fixed 4-digit ride PIN per rider; true = fresh random OTP per booking. Ride start only, never login. */
-  differentRideOtpPerRide: z.boolean().default(false),
+  /** true = fresh random OTP per booking; false = one fixed 4-digit ride PIN per rider. Ride start only, never login. */
+  differentRideOtpPerRide: z.boolean().default(true),
+  /** true = a late-cancel fee is added to the rider's next trip (rides/cancelDues.ts). Off until ops turns it on. */
+  collectCancelFees: z.boolean().default(false),
   /** Master switch for admin-managed coupons (Growth -> Coupons). Off until ops turns it on. */
   couponsEnabled: z.boolean().default(false),
   home: z

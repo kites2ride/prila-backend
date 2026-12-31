@@ -5,7 +5,8 @@ import { ConfigSingleton } from './model.js';
 /**
  * Maintenance-mode draining. While the admin `maintenance` config is on, nothing NEW starts (booking, a pilot
  * going online, a new dispatch search / offer batch), but everything an already-live ride needs keeps working
- * (status, GPS, arrived, start, complete, cancel, SOS, chat, rating, going offline) so ongoing trips finish.
+ * (status, GPS, arrived, start, complete, cancel, SOS, chat, rating) so ongoing trips finish. A pilot without a live
+ * ride can still go offline.
  */
 export const MAINTENANCE_CACHE_KEY = 'maintenance:state';
 /** Short on purpose: other API processes see an admin flip within a few seconds (this process: immediately). */

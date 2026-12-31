@@ -7,6 +7,8 @@ import { Ride } from '../rides/model.js';
 import { emitToAdmins } from '../socket/admin.js';
 import { sendPush } from '../push/service.js';
 import { notifyEvent } from '../push/notificationService.js';
+import { sendSosSms } from '../auth/sms.js';
+import { SupportConfig } from '../support/model.js';
 import { normalizeIndianNumber } from '../support/schemas.js';
 import { ACTIVE_PILOT_STATUSES, ACTIVE_RIDER_STATUSES } from '../rides/stateMachine.js';
 import { SOS_HISTORY_CAP, SosAlert, type SosStatus } from './model.js';
@@ -180,7 +182,14 @@ async function identityFor(caller: Caller, rideId?: string) {
   };
 }
 
-function notifyOps(doc: { _id: Types.ObjectId }, role: Role, rideId?: string) {
+/** Tells the ops team about a NEW alert, on every channel. Best effort: never awaited, never fails the SOS. */
+function notifyOps(app: FastifyInstance, doc: { _id: Types.ObjectId }, role: Role, userPhone?: string | null, rideId?: string) {
+  // The SMS is the channel that reaches somebody when no admin panel is open.
+  void SupportConfig.findById('default')
+    .select('sosNotifyPhone')
+    .lean()
+    .then((cfg) => sendSosSms(cfg?.sosNotifyPhone ?? '', { role: role === 'PILOT' ? 'Pilot' : 'Customer', phone: userPhone ?? null }, app.log))
+    .catch((err: Error) => app.log.error({ event: 'sos_sms_failed', reason: err.name }, 'SOS raised but the SMS to ops could not be sent'));
   void sendPush({
     topic: 'ops_sos',
     title: 'SOS alert',
@@ -239,7 +248,7 @@ export async function triggerSos(
   } as never);
   const alert = serializeSos(doc.toObject() as unknown as Doc);
   emitToAdmins(app, 'admin:sos_alert', alert); // admins get the full record, pilot phone included
-  notifyOps(doc, role, rideId);
+  notifyOps(app, doc, role, fields.userPhone, rideId);
   if (role === 'CUSTOMER') void notifyEvent('SOS_CONFIRMED', caller.sub, { rideId });
   return { created: true as const, alert: userFacing(alert, role, ride?.status) };
 }
@@ -391,7 +400,7 @@ export async function legacyRiderSos(
       : {}),
   } as never);
   emitToAdmins(app, 'admin:sos_alert', serializeSos(doc.toObject() as unknown as Doc));
-  notifyOps(doc, 'CUSTOMER', body.rideId);
+  notifyOps(app, doc, 'CUSTOMER', fields.userPhone, body.rideId);
   void notifyEvent('SOS_CONFIRMED', riderId, { rideId: body.rideId });
   return doc;
 }

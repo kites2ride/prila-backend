@@ -290,7 +290,9 @@ describe('customer referral: 1 trip -> QUALIFIED -> CREDITED with two private co
     expect(book.statusCode).toBe(200);
     const rideId = book.json().data.id as string;
     // Booking closes the first-time window.
-    expect((await Rider.findById(friend.id).lean())?.onboardingCompleted).toBe(true);
+    const booked = await Rider.findById(friend.id).lean();
+    expect(booked?.onboardingCompleted).toBe(true);
+    expect(booked?.lastRideAt).toEqual((await Ride.findById(rideId).lean())?.createdAt); // win-back nudge reads this
     expect((await ReferralRecord.findOne({ referredUserId: friend.id }).lean())?.status).toBe('PENDING');
 
     await call(pilot.token, 'POST', `/pilot/rides/${rideId}/accept`, { idempotencyKey: `acc-${seq++}-ref` });

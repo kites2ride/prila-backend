@@ -206,6 +206,12 @@ export async function pushRoutes(app: FastifyInstance) {
         data: dataPayload,
       });
       const r = { sent: sent.success, attempted: sent.targeted, ...(sent.disabled ? { reason: 'fcm_disabled' } : {}) };
+      await AdminAuditLog.create({
+        actor: req.user.sub,
+        action: 'notification.send_one',
+        after: { title: body.title, body: body.body, sent: sent.success },
+        meta: { userId: body.userId, userTyp: typ },
+      });
       await inbox.createInboxNotification({
         userId: body.userId,
         typ,

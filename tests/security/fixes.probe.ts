@@ -50,10 +50,14 @@ describe('16. regression probes for the Batch 1 fixes', () => {
     expect((await api('POST', '/analytics/events', { token: p.refresh, body: {} })).status).toBe(401);
   });
 
-  it('parallel refresh of the same token: exactly one wins', async () => {
+  it('parallel refresh of the same token: only ONE new session comes out of it', async () => {
     const r = await login('customer', '9800000005');
     const res = await Promise.all(Array.from({ length: 6 }, () => api('POST', '/auth/refresh', { body: { refreshToken: r.refresh } })));
-    expect(res.filter((x) => x.status === 200)).toHaveLength(1);
+    const ok = res.filter((x) => x.status === 200);
+    expect(ok.length).toBeGreaterThanOrEqual(1);
+    const jti = (t: string) => JSON.parse(Buffer.from(t.split('.')[1]!, 'base64url').toString()).jti as string;
+    expect(new Set(ok.map((x) => jti(x.body.data.refreshToken))).size).toBe(1);
+    expect(await RefreshToken.countDocuments({ userId: r.id as never, revokedAt: { $exists: false } })).toBe(1);
   });
 
   it('OTP request cap: the 6th code request for one phone within the hour is 429 OTP_REQUEST_LIMIT', async () => {
@@ -81,7 +85,7 @@ describe('16. regression probes for the Batch 1 fixes', () => {
     const pr = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000 } });
     expect(pr.status).toBe(200);
     const admin = await adminToken();
-    const res = await Promise.all(Array.from({ length: 6 }, () => api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'pay' } })));
+    const res = await Promise.all(Array.from({ length: 6 }, () => api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'pay', paymentRef: 'UTR1234567' } })));
     expect(res.filter((x) => x.status === 200)).toHaveLength(1);
     expect((await PilotWallet.findOne({ pilotId: p.id as never }).lean())!.balancePaise).toBe(0);
     expect(await LedgerEntry.countDocuments({ type: 'payout', pilotId: p.id as never })).toBe(1);
@@ -97,7 +101,7 @@ describe('16. regression probes for the Batch 1 fixes', () => {
     const pr = await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 5000 } });
     await PilotWallet.updateOne({ pilotId: p.id as never }, { $set: { balancePaise: 100 } });
     const admin = await adminToken();
-    expect((await api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'pay' } })).status).toBe(400);
+    expect((await api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'pay', paymentRef: 'UTR1234567' } })).status).toBe(400);
     expect((await PilotWallet.findOne({ pilotId: p.id as never }).lean())!.balancePaise).toBe(100);
     expect((await api('POST', `/admin/payouts/${pr.body.data.id}/process`, { token: admin, body: { action: 'reject' } })).status).toBe(200);
     expect((await api('POST', '/pilot/payouts', { token: p.access, body: { amountPaise: 100 } })).status).toBe(200);

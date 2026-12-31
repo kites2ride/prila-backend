@@ -1,12 +1,13 @@
 import { Types } from 'mongoose';
 import { AppError } from '../../lib/errors.js';
 import { getCouponsEnabled, writeAudit } from '../app/service.js';
-import { City } from '../app/model.js';
+import { AdminAuditLog, City } from '../app/model.js';
 import { Rider } from '../auth/model.js';
 import { isRiderEligibleForStudentCoupon, istToday } from '../auth/age.js';
 import { deviceReusedByRiderWithRide } from '../fraud/service.js';
 import { Ride } from '../rides/model.js';
 import { Coupon, CouponRedemption } from './model.js';
+import { couponTermErrors } from './schemas.js';
 
 /**
  * Admin-managed coupons.
@@ -506,8 +507,16 @@ export async function adminCreate(actor: string, input: CouponInput) {
     const doc = (await Coupon.create(
       { ...input, code: normalizeCode(input.code), usedCount: 0, isSystemDefault: false, presetKey: null } as never,
     )) as unknown as { toObject(): CouponDoc };
-    const out = view(doc.toObject());
-    await writeAudit(actor, 'coupon.create', { id: out.id, code: out.code });
+    const created = doc.toObject();
+    const out = view(created);
+    await AdminAuditLog.create({
+      actor,
+      action: 'coupon.create',
+      key: `coupon:${out.code}`,
+      before: null,
+      after: created,
+      meta: { id: out.id, code: out.code },
+    });
     return out;
   } catch (e) {
     if (isDup(e)) throw new AppError('COUPON_CODE_EXISTS', 'A coupon with this code already exists.', 409);
@@ -517,6 +526,23 @@ export async function adminCreate(actor: string, input: CouponInput) {
 
 /** What defines a system default's rule. Admins tune its limits, not what it is. */
 const DEFAULT_LOCKED_FIELDS = ['discountType', 'discountValue', 'daysOfWeek', 'requiresShakthi', 'audience'] as const;
+
+/**
+ * PATCH: checks the merged coupon against the limits, but only the terms this edit changes. A coupon saved above a limit
+ * before the limits existed can still be renamed or lowered (the panel re-sends every field), never raised.
+ */
+function assertCouponTerms(before: CouponInput, next: CouponInput): void {
+  const typeChanged = next.discountType !== before.discountType;
+  const checked = {
+    discountValue: typeChanged || next.discountValue !== before.discountValue,
+    // Also when the discount itself goes up: it must not grow under an old, too high cap.
+    maxDiscountPaise:
+      typeChanged || next.discountValue > before.discountValue || (next.maxDiscountPaise ?? null) !== (before.maxDiscountPaise ?? null),
+    minFarePaise: (next.minFarePaise ?? 0) !== (before.minFarePaise ?? 0),
+  };
+  const errors = couponTermErrors(next).filter((e) => checked[e.path]);
+  if (errors.length) throw new AppError('VALIDATION_ERROR', 'Invalid request', 400, errors);
+}
 
 export async function adminUpdate(actor: string, id: string, input: Partial<CouponInput>) {
   if (!Types.ObjectId.isValid(id)) throw new AppError('NOT_FOUND', 'Coupon not found', 404);
@@ -531,6 +557,7 @@ export async function adminUpdate(actor: string, id: string, input: Partial<Coup
   }
   const next = { ...before, ...input } as unknown as CouponInput;
   // Merged result must still be a valid coupon (the route validates the patch alone).
+  assertCouponTerms(before as unknown as CouponInput, next);
   if (next.discountType === 'percentage' && !next.maxDiscountPaise) {
     throw new AppError('VALIDATION_ERROR', 'Percentage coupons need a maximum discount', 400);
   }
@@ -552,8 +579,19 @@ export async function adminUpdate(actor: string, id: string, input: Partial<Coup
     { ...(Object.keys(set).length ? { $set: set } : {}), ...(Object.keys(unset).length ? { $unset: unset } : {}) },
     { returnDocument: 'after', runValidators: true },
   ).lean();
-  await writeAudit(actor, 'coupon.update', { id, code: before.code, changed: Object.keys(rest) });
-  return view(doc as unknown as CouponDoc);
+  const out = view(doc as unknown as CouponDoc);
+  const was = view(before as unknown as CouponDoc) as Record<string, unknown>;
+  const changed = Object.keys(rest).filter((k) => JSON.stringify(was[k]) !== JSON.stringify((out as Record<string, unknown>)[k]));
+  const pick = (from: Record<string, unknown>) => Object.fromEntries(changed.map((k) => [k, from[k]]));
+  await AdminAuditLog.create({
+    actor,
+    action: 'coupon.update',
+    key: `coupon:${before.code}`,
+    before: pick(was),
+    after: pick(out),
+    meta: { id, code: before.code, changed },
+  });
+  return out;
 }
 
 /** Pause only. Switching a coupon ON again always goes through adminReactivate (typed confirmation). */

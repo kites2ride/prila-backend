@@ -59,6 +59,8 @@ const fareBreakdownSchema = new Schema(
     discountPaise: { type: Number, default: 0 },
     /** Extra the rider added to attract a pilot. Already included in totalPaise. */
     boostPaise: { type: Number, default: 0 },
+    /** Earlier late-cancel fees collected with this trip. Already included in totalPaise; goes to Prila, not the pilot. */
+    cancelDuesPaise: Number,
     couponCode: String,
     totalPaise: Number,
     configVersion: Number,
@@ -186,6 +188,11 @@ const rideSchema = new Schema(
     cancelReasonText: { type: String },
     /** Fee charged to the rider for cancelling (paise). 0 = free. */
     cancellationFeePaise: { type: Number, default: 0 },
+    /** What happened to that fee (rides/cancelDues.ts). Not set = never collected (switch was off, or no fee). */
+    cancelFeeStatus: { type: String, enum: ['due', 'billed', 'collected', 'waived'] },
+    /** The later ride whose fare carries the fee. */
+    cancelFeeRideId: { type: Schema.Types.ObjectId, ref: 'Ride' },
+    cancelFeeBilledAt: { type: Date },
     riderRating: { type: Number, min: 1, max: 5 },
     pilotRating: { type: Number, min: 1, max: 5 },
     riderRatingTags: [String],
@@ -262,6 +269,8 @@ rideSchema.index({ riderId: 1, status: 1 });
 /** A rider's newest rides first: recent places, trip history. Without it Mongo loads and sorts ALL of a rider's rides. */
 rideSchema.index({ riderId: 1, createdAt: -1 });
 rideSchema.index({ pilotId: 1, status: 1 });
+/** Admin: one pilot's ride history, newest first (`_id` breaks ties). Without it Mongo can load and sort ALL of a pilot's rides. */
+rideSchema.index({ pilotId: 1, createdAt: -1, _id: -1 });
 /** One booking per (rider, idempotency key): a retried or double-tapped Book returns the same ride, never a second one. */
 rideSchema.index(
   { riderId: 1, idempotencyKey: 1 },
@@ -283,6 +292,10 @@ rideSchema.index(
   { riderId: 1 },
   { name: 'one_active_ride_per_rider', unique: true, partialFilterExpression: { isActive: true } },
 );
+/** Pilot cancel rate (last 7 days): these rides went to another pilot, so `pilotId` no longer finds them. */
+rideSchema.index({ 'pilotCancellations.pilotId': 1, 'pilotCancellations.at': -1 }, { sparse: true });
+/** Sweeper: finished trips whose money was never settled. */
+rideSchema.index({ status: 1, completedAt: -1 });
 /** Sweeper: stale searching / requested rides. */
 rideSchema.index({ status: 1, searchExpiresAt: 1 });
 

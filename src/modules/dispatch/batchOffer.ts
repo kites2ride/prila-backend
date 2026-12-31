@@ -83,7 +83,7 @@ export async function runBatchOffer(
   // The pilots are claimed (idle -> offered for THIS ride) inside findCandidates, in the same synchronous step
   // that picks them: no await in between, so a parallel search can never be handed the same pilot.
   const deadline = new Date(Date.now() + cfg.offerTimeoutSec * 1000);
-  const { candidates, log } = await findCandidates({
+  const { candidates: claimedPilots, log } = await findCandidates({
     pickupLat: lat,
     pickupLng: lng,
     serviceType: ride.serviceType ?? 'bike',
@@ -94,7 +94,7 @@ export async function runBatchOffer(
   });
   // From here on every early exit must give the claimed pilots back (only ones still offered for this ride).
   const release = () => {
-    for (const c of candidates) {
+    for (const c of claimedPilots) {
       if (locationStore.releaseOffer(c.pilotId, rideId)) markDirty(c.pilotId);
     }
   };
@@ -105,7 +105,7 @@ export async function runBatchOffer(
     throw err;
   }
 
-  if (!candidates.length) {
+  if (!claimedPilots.length) {
     emitRider(app, String(ride.riderId), 'dispatch:matching', { rideId, waiting: true });
     scheduleDispatch(app, cfg.researchDelaySec * 1000, async () => {
       const cur = await Ride.findById(rideId).select('status dispatchGen').lean();
@@ -114,8 +114,8 @@ export async function runBatchOffer(
     return;
   }
 
-  const ids = candidates.map((c) => new Types.ObjectId(c.pilotId));
-  for (const c of candidates) markDirty(c.pilotId);
+  const ids = claimedPilots.map((c) => new Types.ObjectId(c.pilotId));
+  for (const c of claimedPilots) markDirty(c.pilotId);
 
   // Only if this loop is still the current one and the ride is still searching: otherwise a late loop would
   // overwrite a newer deadline or re-offer a ride someone just accepted.
@@ -145,10 +145,20 @@ export async function runBatchOffer(
   const pilotNetPaise = await estimatePilotNetPaise(ride).catch(() => null);
   const payload = buildOfferPayload(ride, deadline, cfg.offerTimeoutSec, pilotNetPaise);
 
+  // A pilot picked above may have gone offline before the offer was written: withdraw it instead of ringing them.
+  const holds = (id: string) => {
+    const p = locationStore.get(id);
+    return p?.online === true && p.offerRideId === rideId;
+  };
+  for (const c of claimedPilots.filter((p) => !holds(p.pilotId))) await withdrawOffer(app, c.pilotId, rideId);
+  const candidates = claimedPilots.filter((c) => holds(c.pilotId));
+
   for (const c of candidates) {
     emitPilot(app, c.pilotId, 'ride:offer', payload);
   }
-  if (dataOnlyRideOffersEnabled()) {
+  if (!candidates.length) {
+    // Nobody left to ring. The timer below still runs: it does nothing if the withdrawal already moved the ride on.
+  } else if (dataOnlyRideOffersEnabled()) {
     // Data-only, 22 s TTL: the pilot app's background handler rings and posts the alert.
     pushIncomingRide(candidates, {
       rideId,
@@ -274,6 +284,50 @@ async function onBatchTimeout(
   });
 
   await runBatchOffer(app, rideId);
+}
+
+/** The pilot went offline: take back every offer they still hold. */
+export async function withdrawPilotOffers(app: FastifyInstance, pilotId: string) {
+  const held = await Ride.find({ status: 'searching', currentBatchPilotIds: new Types.ObjectId(pilotId) }).select('_id').lean();
+  for (const r of held) await withdrawOffer(app, pilotId, String(r._id));
+}
+
+/**
+ * Takes one pilot out of a ride's open offer (same release as a timeout, for this pilot only). The offer lives on the
+ * ride document and accept requires the pilot to be in it, so exactly one of the two wins. When nobody is left in the
+ * batch the next one goes out now instead of at the deadline.
+ */
+async function withdrawOffer(app: FastifyInstance, pilotId: string, rideId: string) {
+  const me = new Types.ObjectId(pilotId);
+  const ride = await Ride.findOneAndUpdate(
+    { _id: rideId, status: 'searching', currentBatchPilotIds: me },
+    {
+      $pull: { currentBatchPilotIds: me },
+      $push: { dispatchLog: { at: new Date().toISOString(), event: 'offer_withdrawn', pilotIds: [pilotId], note: 'pilot_offline' } },
+    },
+    { returnDocument: 'after' },
+  );
+  if (locationStore.releaseOffer(pilotId, rideId)) markDirty(pilotId);
+  if (!ride) return; // accepted, timed out or already withdrawn
+  emitPilot(app, pilotId, 'ride:offer_cancelled', { rideId, reason: 'pilot_offline' });
+  pushRideRequestDismiss([pilotId], rideId); // stop a phone still ringing
+
+  if (ride.currentBatchPilotIds?.length) return; // other pilots can still take it
+  // The rollback path (dispatch.enabled=false) has no generations to retire its timer with: that timer goes on alone.
+  if (!(await getDispatchConfig()).enabled) return;
+  // Close the empty batch exactly once: the new generation retires its timeout timer, and if that timer closed it
+  // first (deadline already cleared) the timer is the one that carries on.
+  const closed = await Ride.updateOne(
+    {
+      _id: rideId,
+      status: 'searching',
+      dispatchGen: ride.dispatchGen,
+      currentBatchPilotIds: { $size: 0 },
+      acceptDeadlineAt: { $ne: null },
+    },
+    { $set: { acceptDeadlineAt: null }, $inc: { dispatchGen: 1 } },
+  );
+  if (closed.modifiedCount) scheduleDispatch(app, 0, () => runBatchOffer(app, rideId));
 }
 
 /** After first accept: release other offered pilots and notify taken. */

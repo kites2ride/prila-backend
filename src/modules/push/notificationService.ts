@@ -335,6 +335,17 @@ export const TEMPLATES = {
     title: () => 'Emergency alert activated',
     body: () => 'Prila safety has been alerted. Stay where you are if it is safe to.',
   },
+  // The answer itself is not in the push (lock screen); the app has no link to one ticket, so these open the inbox.
+  SUPPORT_REPLY: {
+    role: 'rider', category: 'account', channel: CHANNELS.offers, kind: 'realtime', route: 'notifications',
+    title: () => 'Prila support replied',
+    body: (v) => `We answered your request ${s(v.ticketCode)}. Open Help > My Conversations to read it.`,
+  },
+  SUPPORT_RESOLVED: {
+    role: 'rider', category: 'account', channel: CHANNELS.offers, kind: 'realtime', route: 'notifications',
+    title: () => 'Your request is resolved',
+    body: (v) => `${s(v.ticketCode)} is closed. See Help > My Conversations.`,
+  },
   // ── pilot
   RIDE_CANCELLED_BY_RIDER: {
     role: 'pilot', category: 'ride', channel: CHANNELS.pilotTrips, kind: 'realtime', route: 'home',

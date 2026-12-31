@@ -41,7 +41,7 @@ export async function adminPilotRideHistory(pilotId: string, q: z.infer<typeof p
   const done = (v: unknown) => ({ $cond: [{ $in: ['$status', COMPLETED] }, v, 0] });
   const [rows, total, agg] = await Promise.all([
     Ride.find(filter)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 }) // `_id` breaks ties, so no ride repeats or goes missing between pages
       .skip((q.page - 1) * q.limit)
       .limit(q.limit)
       .select(

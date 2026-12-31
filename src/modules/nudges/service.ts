@@ -3,6 +3,7 @@ import cron, { type ScheduledTask } from 'node-cron';
 import { Pilot, Rider } from '../auth/model.js';
 import { Ride } from '../rides/model.js';
 import { blockedUserIds, isQuietHours, ruleCooldownMs, sendNudge, type NudgeOutcome } from '../push/notificationService.js';
+import { getMessaging } from '../push/service.js';
 import { NudgeRule, RideSearchSession } from './model.js';
 import { Types } from 'mongoose';
 
@@ -86,19 +87,23 @@ async function idlePilotIds(rule: { code: string; threshold?: number | null }): 
 
 /**
  * Candidate riders: at least one ride ever, and the LAST ride is older than `threshold` days.
- * (Not `Rider.updatedAt`, which moves on any profile / device write.)
+ * Reads `Rider.lastRideAt` through its index, most recently lapsed first. (Not `Rider.updatedAt`, which moves on any
+ * profile / device write.) The picked riders are then checked against their rides, because `lastRideAt` is written
+ * best-effort at booking and must never cause a "come back" push to someone who has just booked.
  */
 async function lapsedRiderIds(rule: { code: string; threshold?: number | null }): Promise<string[]> {
   const cutoff = new Date(Date.now() - (rule.threshold ?? 7) * 86_400_000);
   const skip = await blockedUserIds('rider', { ruleKey: rule.code });
-  const lapsed = await Ride.aggregate<{ _id: unknown }>([
-    { $group: { _id: '$riderId', lastRideAt: { $max: '$createdAt' } } },
-    { $match: { lastRideAt: { $lt: cutoff } } },
-    { $limit: PER_RUN_LIMIT * 4 + skip.size },
-  ]);
-  const ids = lapsed.map((l) => String(l._id)).filter((id) => !skip.has(id));
-  const active = await Rider.find({ _id: { $in: ids }, status: 'active' }).limit(PER_RUN_LIMIT).select('_id').lean();
-  return active.map((r) => String(r._id));
+  const lapsed = await Rider.find({ status: 'active', lastRideAt: { $lt: cutoff }, _id: { $nin: [...skip] } })
+    .sort({ lastRideAt: -1 })
+    .limit(PER_RUN_LIMIT)
+    .select('_id')
+    .lean();
+  if (!lapsed.length) return [];
+  const rode = new Set(
+    (await Ride.distinct('riderId', { riderId: { $in: lapsed.map((r) => r._id) }, createdAt: { $gte: cutoff } })).map(String),
+  );
+  return lapsed.map((r) => String(r._id)).filter((id) => !rode.has(id));
 }
 
 /** `{dropName}` placeholder in rule copy. No usable drop name -> "Still heading to {dropName}?" becomes "Still heading out?". */
@@ -175,6 +180,12 @@ export async function runNudges(log: FastifyBaseLogger) {
     return;
   }
   const rules = await NudgeRule.find({ enabled: true, trigger: { $ne: 'manual' } }).lean();
+  if (!rules.length) return;
+  if (!getMessaging()) {
+    // Nothing can be delivered: leave `lastRunAt` alone (Admin shows it as "Last run") and claim no search sessions.
+    log.warn({ rules: rules.map((r) => r.code) }, 'nudges skipped: FCM is not initialized, no push can be sent');
+    return;
+  }
   for (const rule of rules) {
     let tally: Record<string, number> | null = null;
     let candidates = 0;

@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { Server } from 'socket.io';
+import { Server, type Socket } from 'socket.io';
 import { env } from '../../config/env.js';
 import * as rideService from '../rides/service.js';
 import { Ride } from '../rides/model.js';
@@ -10,6 +10,44 @@ import { assertAccountActive, assertAdminTokenActive, assertTokenClaims, isRefre
 import { ADMIN_ROOM } from './admin.js';
 
 export type PrilaSocketServer = Server;
+
+/** Longest delay setTimeout accepts; anything above it fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Drop a socket when its token expires (`expSec` = JWT `exp`). The handshake refuses the expired token afterwards. */
+function disconnectAtExpiry(socket: Socket, expSec: number): void {
+  let timer: NodeJS.Timeout | undefined;
+  const check = () => {
+    const left = expSec * 1000 - Date.now();
+    if (left <= 0) {
+      socket.disconnect(true);
+      return;
+    }
+    timer = setTimeout(check, Math.min(left, MAX_TIMER_MS)); // a longer lifetime is waited out in steps
+    timer.unref();
+  };
+  socket.on('disconnect', () => clearTimeout(timer));
+  check();
+}
+
+/** The pilot app sends a ping every 3-5 s; this leaves plenty of room for bursts after a reconnect. */
+const EVENTS_PER_WINDOW = 30;
+const EVENT_WINDOW_MS = 10_000;
+let eventWindowStart = 0;
+const eventCounts = new Map<string, number>();
+
+/** Messages of one account, over all its sockets. Above the limit they are dropped before any other work. */
+function allowEvent(app: FastifyInstance, key: string): boolean {
+  const now = Date.now();
+  if (now - eventWindowStart >= EVENT_WINDOW_MS) {
+    eventWindowStart = now;
+    eventCounts.clear();
+  }
+  const n = (eventCounts.get(key) ?? 0) + 1;
+  eventCounts.set(key, n);
+  if (n === EVENTS_PER_WINDOW + 1) app.log.warn({ key }, 'socket messages over the limit: dropping');
+  return n <= EVENTS_PER_WINDOW;
+}
 
 export function attachSocket(app: FastifyInstance): Server {
   const io = new Server(app.server, {
@@ -26,7 +64,7 @@ export function attachSocket(app: FastifyInstance): Server {
   const authenticate = async (token: string | undefined) => {
     if (!token) throw new Error('missing token');
     const bare = token.startsWith('Bearer ') ? token.slice(7) : token;
-    const user = app.jwt.verify<{ sub: string; typ: string; jti?: string; iss?: string; aud?: string | string[] }>(bare);
+    const user = app.jwt.verify<{ sub: string; typ: string; jti?: string; iss?: string; aud?: string | string[]; exp?: number }>(bare);
     assertTokenClaims(user);
     if (isRefreshToken(user)) throw new Error('refresh token not accepted');
     return user;
@@ -54,7 +92,10 @@ export function attachSocket(app: FastifyInstance): Server {
     });
 
     nsp.on('connection', (socket) => {
-      const user = socket.data.user as { sub: string; typ: string };
+      const user = socket.data.user as { sub: string; typ: string; exp?: number };
+      // The connection lives as long as the access token it was opened with; the app connects again with a fresh one.
+      if (user.exp) disconnectAtExpiry(socket, user.exp);
+      if (!socket.connected) return; // the token ran out during the handshake
       app.log.info({ nsp: nspName, sub: user.sub }, 'socket connected');
 
       if (nspName === '/rider') {
@@ -83,6 +124,7 @@ export function attachSocket(app: FastifyInstance): Server {
       // Only the ride's own rider (on /rider) or its assigned pilot (on /pilot) may listen to the ride room,
       // which carries the live pilot location.
       socket.on('join_ride', async (rideId: string) => {
+        if (!allowEvent(app, `${nspName}:${user.sub}`)) return;
         if (typeof rideId !== 'string' || !/^[a-f\d]{24}$/i.test(rideId)) return;
         try {
           const owner = nspName === '/rider' ? { riderId: user.sub } : { pilotId: user.sub };
@@ -96,6 +138,7 @@ export function attachSocket(app: FastifyInstance): Server {
       if (nspName === '/pilot') {
         void socket.join(`pilot:${user.sub}`);
         const onLocation = (payload: unknown) => {
+          if (!allowEvent(app, `${nspName}:${user.sub}`)) return;
           void (async () => {
             try {
               const res = await rideService.updatePilotLocation(app, user.sub, payload as {
@@ -138,6 +181,8 @@ export function attachSocket(app: FastifyInstance): Server {
         (socket.handshake.headers.authorization as string | undefined);
       const user = await authenticate(token);
       if (user.typ !== 'admin') return next(new Error('forbidden'));
+      // Every admin login token has an `exp`; one without it could never be timed out, so it gets no live SOS feed.
+      if (typeof user.exp !== 'number') return next(new Error('unauthorized'));
       // Removed admins and logged-out (revoked jti) tokens cannot (re)connect.
       await assertAdminTokenActive(user);
       socket.data.user = user;
@@ -147,6 +192,8 @@ export function attachSocket(app: FastifyInstance): Server {
     }
   });
   adminNsp.on('connection', (socket) => {
+    disconnectAtExpiry(socket, (socket.data.user as { exp: number }).exp);
+    if (!socket.connected) return; // the token ran out during the handshake
     void socket.join(ADMIN_ROOM);
   });
 
@@ -155,7 +202,7 @@ export function attachSocket(app: FastifyInstance): Server {
   return io;
 }
 
-/** Force-disconnect every socket of one rider / pilot (e.g. on suspension). They cannot silently reconnect: the handshake re-checks status. */
+/** Force-disconnect every socket of one rider / pilot (suspension, logout, account deletion). They cannot silently reconnect: the handshake re-checks status. */
 export function disconnectUserSockets(io: Server, role: 'rider' | 'pilot', id: string): void {
   try {
     io.of(role === 'rider' ? '/rider' : '/pilot').in(`${role}:${id}`).disconnectSockets(true);

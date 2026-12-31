@@ -74,7 +74,7 @@ export async function ledgerRoutes(app: FastifyInstance) {
   app.post('/admin/payouts/:id/process', { preHandler: authenticateAdmin }, async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const body = payoutProcessSchema.parse(req.body);
-    const data = await ledger.processPayout(req.user.sub, id, body.action, body.adminNote);
+    const data = await ledger.processPayout(req.user.sub, id, body.action, body.adminNote, body.action === 'pay' ? body.paymentRef : undefined);
     return reply.send(ok(data));
   });
 

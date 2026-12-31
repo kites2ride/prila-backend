@@ -166,7 +166,7 @@ describe('dues cap (pilot_quality.maxCashDuesPaise, default 30000)', () => {
     expect(p.statusCode).toBe(200);
     await PilotWallet.updateOne({ pilotId: pilot.id }, { $set: { duesPaise: 3000 } });
     const admin = await adminToken();
-    const pay = await api('POST', `/admin/payouts/${p.json().data.id}/process`, { token: admin, body: { action: 'pay' } });
+    const pay = await api('POST', `/admin/payouts/${p.json().data.id}/process`, { token: admin, body: { action: 'pay', paymentRef: 'UTR1234567' } });
     expect(pay.status).toBe(400);
     expect((await PilotWallet.findOne({ pilotId: pilot.id }))!.balancePaise).toBe(10000);
   });

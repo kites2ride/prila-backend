@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { TICKET_CATEGORIES } from './model.js';
+import { TICKET_CATEGORIES, TICKET_STATUSES } from './model.js';
 
 /**
  * Indian mobile (6-9 start, 10 digits; optional +91 / 91 / 0 prefix) -> "+91XXXXXXXXXX".
@@ -75,6 +75,20 @@ export const supportConfigUpdateSchema = z
   })
   .partial()
   .refine((o) => Object.keys(o).length > 0, { message: 'Provide at least one field' });
+
+export const adminTicketsQuerySchema = z.object({
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().positive().max(50).default(20),
+  status: z.enum(TICKET_STATUSES).optional(),
+});
+
+export const adminTicketUpdateSchema = z
+  .object({
+    status: z.enum(TICKET_STATUSES).optional(),
+    /** Shown to the rider in the app. */
+    reply: z.string().trim().min(1).max(1000).optional(),
+  })
+  .refine((b) => b.status !== undefined || b.reply !== undefined, { message: 'Send a reply or a status' });
 
 export const ticketCreateSchema = z.object({
   category: z.enum(TICKET_CATEGORIES),

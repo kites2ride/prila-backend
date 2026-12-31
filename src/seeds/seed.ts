@@ -25,6 +25,7 @@ import {
 } from './defaults.js';
 import { IncentiveRule } from '../modules/ledger/model.js';
 import { ensureDefaultCoupons } from '../modules/coupons/service.js';
+import { ensureDefaultNudgeRules } from '../modules/nudges/defaults.js';
 
 async function seed() {
   loadEnv();
@@ -178,49 +179,7 @@ async function seed() {
     { upsert: true },
   );
 
-  const { NudgeRule } = await import('../modules/nudges/model.js');
-  // Copy is ride-availability only: no discounts, money or promo claims. Everything is written ONLY on first
-  // insert, so re-running the seed never overwrites a rule (or its wording) an admin already edited.
-  const nudgeRules = [
-    {
-      code: 'IDLE_PILOT',
-      title: 'Riders are nearby',
-      body: 'Stay online — demand is picking up in your area.',
-      audience: 'pilot',
-      trigger: 'idle_pilot_online',
-      threshold: 30,
-    },
-    {
-      code: 'RIDER_COMEBACK',
-      title: 'Need a ride today?',
-      body: "Prila Captains are nearby whenever you're ready to head out.",
-      audience: 'rider',
-      trigger: 'rider_inactive_days',
-      threshold: 7,
-      deepLink: 'prila://home',
-    },
-    {
-      code: 'WELCOME_24H_NO_RIDE',
-      title: 'Your first Prila ride is waiting',
-      body: 'Book a quick Bike or Auto ride in minutes.',
-      audience: 'rider',
-      trigger: 'rider_no_ride_24h',
-      threshold: 24,
-      deepLink: 'prila://home',
-    },
-    {
-      code: 'ABANDONED_SEARCH_CHECK',
-      title: 'Still heading to {dropName}?',
-      body: "Prila Captains are available nearby whenever you're ready.",
-      audience: 'rider',
-      trigger: 'abandoned_search',
-      threshold: 20,
-      deepLink: 'prila://home',
-    },
-  ];
-  for (const rule of nudgeRules) {
-    await NudgeRule.findOneAndUpdate({ code: rule.code }, { $setOnInsert: { ...rule, enabled: false } }, { upsert: true });
-  }
+  await ensureDefaultNudgeRules();
 
   await ensureDefaultCoupons();
 

@@ -51,8 +51,11 @@ async function riderWithDevice(token: string) {
 }
 
 const withClock = (d: Date) => vi.useFakeTimers({ now: d, toFake: ['Date'] });
-const rideAt = (riderId: string, when: Date) =>
-  Ride.collection.insertOne({ riderId: new Types.ObjectId(riderId), status: 'completed', createdAt: when });
+/** A past ride, plus the `lastRideAt` that booking would have written. */
+const rideAt = async (riderId: string, when: Date) => {
+  await Ride.collection.insertOne({ riderId: new Types.ObjectId(riderId), status: 'completed', createdAt: when });
+  await Rider.updateOne({ _id: riderId }, { $max: { lastRideAt: when } });
+};
 
 describe('guardrails: quiet hours, caps, cooldowns', () => {
   afterEach(() => {

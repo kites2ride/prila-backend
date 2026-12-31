@@ -1,16 +1,24 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
 import { Types } from 'mongoose';
 import { getLiveOnlinePilotIds } from '../dispatch/liveOnline.js';
+import { HEAVY_QUERY_MAX_MS } from '../../lib/db.js';
 import { AppError } from '../../lib/errors.js';
-import { ConfigSingleton } from '../app/model.js';
+import { createLogger } from '../../lib/logger.js';
+import { AdminAuditLog, ConfigSingleton } from '../app/model.js';
 import { Pilot } from '../auth/model.js';
 import { banPilotPhone, unbanPilotPhone } from '../auth/phoneHistory.js';
+import { cancelDuesOf, markCancelDuesCollected, releaseCancelDues } from '../rides/cancelDues.js';
 import { Ride } from '../rides/model.js';
+import { ACTIVE_PILOT_STATUSES } from '../rides/stateMachine.js';
 import { recordFlag } from '../fraud/service.js';
 import { pilotRideCounts } from './pilotRideHistory.js';
 import { istDayBounds } from '../admin/ist.js';
 import { resolveCommission } from './commission.js';
 import { IncentiveRule, LedgerEntry, PilotWallet, PayoutRequest, SettlementClaim } from './model.js';
+
+let logger: ReturnType<typeof createLogger> | undefined;
+const log = () => (logger ??= createLogger());
 
 async function ensureWallet(pilotId: string) {
   const w = await PilotWallet.findOne({ pilotId });
@@ -38,6 +46,7 @@ async function appendLedger(input: {
   balanceAfterPaise?: number;
   duesAfterPaise?: number;
   status?: 'posted' | 'pending' | 'disputed' | 'resolved';
+  createdAt?: Date;
 }) {
   try {
     return await LedgerEntry.create(input as never);
@@ -70,10 +79,11 @@ export async function estimatePilotNetPaise(ride: {
     platformFeePaise?: number | null;
     discountPaise?: number | null;
     waitingPaise?: number | null;
+    cancelDuesPaise?: number | null;
   } | null;
 }): Promise<number> {
-  // Pilot pay is on the PRE-discount fare: Prila absorbs any coupon discount.
-  const gross = (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) + discountOf(ride);
+  // Pilot pay is on the PRE-discount fare: Prila absorbs any coupon discount. Earlier cancel fees are Prila's money.
+  const gross = (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) - cancelDuesOf(ride) + discountOf(ride);
   const boost = Math.min(ride.boostPaise ?? 0, gross);
   // Pickup waiting (already inside the fare total) is commission-free too, like the boost.
   const waiting = Math.min(Math.max(0, ride.fare?.waitingPaise ?? 0), gross - boost);
@@ -100,7 +110,7 @@ export async function settleRideCompletion(rideId: string) {
   if (!ride?.pilotId) return null;
   const key = `settle:${rideId}`;
   const summary = () => ({
-    grossPaise: (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) + discountOf(ride),
+    grossPaise: (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) - cancelDuesOf(ride) + discountOf(ride),
     netPaise: ride.pilotNetPaise ?? 0,
     commissionPaise: ride.commissionPaise ?? 0,
   });
@@ -122,7 +132,9 @@ export async function settleRideCompletion(rideId: string) {
   // What the rider paid + what Prila absorbed (coupon). Pilot pay and commission use this PRE-discount fare.
   // A trip flagged as suspicious (fake / zero movement) gets NO coupon subsidy from Prila: pilot pay is on what the rider paid.
   const discountPaise = ride.suspiciousTrip ? 0 : discountOf(ride);
-  const riderPaidPaise = ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0;
+  // Earlier late-cancel fees collected with this trip belong to Prila: they are no part of the trip's own fare.
+  const cancelDuesPaise = cancelDuesOf(ride);
+  const riderPaidPaise = (ride.fareTotalPaise ?? ride.fare?.totalPaise ?? 0) - cancelDuesPaise;
   const grossPaise = riderPaidPaise + discountPaise;
   const cityId = String(ride.cityId);
   // A rider's fare boost goes to the pilot in full: commission is taken on the fare WITHOUT it.
@@ -142,7 +154,8 @@ export async function settleRideCompletion(rideId: string) {
   // Cash: the pilot holds what the rider paid (gross - discount) and is owed `netPaise`, so the dues are
   // totalPlatform - discount. If the discount is bigger than Prila's cut, Prila owes the pilot the difference:
   // it is credited to the withdrawable balance instead of going negative on dues.
-  const cashDuesPaise = totalPlatform - discountPaise;
+  // Cancel fees sit in the same cash, so the pilot owes them on top.
+  const cashDuesPaise = totalPlatform - discountPaise + cancelDuesPaise;
   const inc: Record<string, number> = {
     lifetimeGrossPaise: grossPaise,
     lifetimeNetPaise: netPaise,
@@ -215,6 +228,10 @@ export async function settleRideCompletion(rideId: string) {
       note: 'Discount absorbed by Prila; pilot paid on the pre-discount fare',
     });
   }
+  if (cancelDuesPaise > 0) {
+    if (ride.paymentStatus === 'paid') await recordCancelDuesPaid(ride);
+    else if (ride.paymentMethod === 'cash' && disputedPaise === 0) await releaseCancelDues(ride.riderId, rideId); // no dispute to settle later
+  }
   await appendLedger({
     type: 'platform_commission',
     party: 'platform',
@@ -250,8 +267,9 @@ export async function settleRideCompletion(rideId: string) {
     { _id: rideId, pilotNetPaise: null },
     {
       $set: {
-        // Prila's real revenue on a coupon ride is its cut minus the discount it absorbed.
-        platformRevenuePaise: (ride.platformRevenuePaise ?? 0) + totalPlatform - discountPaise,
+        // Prila's cut (commission + platform fee) minus the discount it absorbed. Set, not added: rides booked before
+        // 2026-12-31 already carry the platform fee here, which used to be counted twice.
+        platformRevenuePaise: totalPlatform - discountPaise,
         pilotNetPaise: netPaise,
         commissionPaise: totalPlatform,
         commissionMode: commission.mode,
@@ -264,31 +282,94 @@ export async function settleRideCompletion(rideId: string) {
   return { grossPaise, netPaise, commissionPaise: totalPlatform };
 }
 
+/** The rider paid their earlier late-cancel fees with this ride. Idempotent. */
+async function recordCancelDuesPaid(ride: {
+  _id: Types.ObjectId;
+  riderId: Types.ObjectId;
+  pilotId?: Types.ObjectId | null;
+  fare?: { cancelDuesPaise?: number | null } | null;
+}) {
+  const rideId = String(ride._id);
+  await appendLedger({
+    type: 'cancellation_fee',
+    party: 'platform',
+    amountPaise: cancelDuesOf(ride),
+    riderId: String(ride.riderId),
+    rideId,
+    idempotencyKey: `settle:${rideId}:cancel_dues`,
+    // Not in `pilotId`: the pilot app lists every row with the pilot's id and would show this one as earnings.
+    meta: { collectedByPilotId: ride.pilotId ? String(ride.pilotId) : null },
+    note: 'Earlier cancellation fee, paid by the rider with this trip',
+  });
+  await markCancelDuesCollected(ride.riderId, rideId);
+}
+
+const disputeMarkers = (rideId: string) => [`dispute:${rideId}`, `dispute:${rideId}:collected`, `dispute:${rideId}:waived`];
+
+/**
+ * The commission held (or already moved) for a cash ride reported "not collected", or null. `amountPaise` is what
+ * resolveDisputedDues returns for this ride, so the admin panel can show it before anyone confirms. `movedAs` is the
+ * outcome the money already moved with ('unknown' on rows from before the outcome was kept).
+ */
+async function disputeOf(rideId: string, pilotId: string | Types.ObjectId) {
+  // Make sure the settlement ran (it records the disputed amount); idempotent.
+  await settleRideCompletion(rideId);
+  const entry = await LedgerEntry.findOne({ idempotencyKey: `settle:${rideId}:disputed` }).lean();
+  if (!entry || entry.amountPaise <= 0) return null;
+  const wallet = await PilotWallet.findOne({ pilotId }).select('+settledRides').lean();
+  const markers = disputeMarkers(rideId);
+  const marker = wallet?.settledRides?.find((m) => markers.includes(m));
+  if (marker || entry.status === 'resolved') {
+    const row = await LedgerEntry.findOne({ idempotencyKey: `dispute_resolution:${rideId}` }).select('meta').lean();
+    const movedAs =
+      marker === markers[1] ? 'collected' : marker === markers[2] ? 'waived' : (row?.meta as { outcome?: 'collected' | 'waived' } | undefined)?.outcome;
+    return { entry, amountPaise: entry.amountPaise, movedAs: movedAs ?? ('unknown' as const) };
+  }
+  if ((wallet?.disputedDuesPaise ?? 0) < entry.amountPaise) return null; // not held
+  return { entry, amountPaise: entry.amountPaise, movedAs: null };
+}
+
+/** What resolving this ride's open payment issue would move (paise), 0 when nothing is held. Admin ride detail. */
+export async function getDisputedPaise(rideId: string, pilotId: string | null): Promise<number> {
+  return pilotId ? ((await disputeOf(rideId, pilotId))?.amountPaise ?? 0) : 0;
+}
+
 /**
  * Admin outcome for a cash ride the pilot reported as "not collected" (see settleRideCompletion):
  *  - 'collected': ops confirmed the money was paid -> the disputed commission becomes real `duesPaise` the pilot owes.
  *  - 'waived': ops accepted the refusal -> the disputed liability is cleared (audited, no dues).
- * Idempotent: the wallet move is conditioned on a per-ride marker and on the disputed amount still being there.
- * Returns the paise moved (0 if there was nothing disputed for the ride).
+ * Idempotent: the wallet move is conditioned on a per-ride marker, which also keeps the OUTCOME, and on the disputed
+ * amount still being there. Returns the paise moved for the ride, by this call or an earlier one (0 if nothing was
+ * disputed). Throws 409 PAYMENT_ISSUE_CONFLICT if the money already moved with the other outcome.
  */
 export async function resolveDisputedDues(actor: string, rideId: string, outcome: 'collected' | 'waived', note?: string): Promise<number> {
-  const ride = await Ride.findById(rideId).select('pilotId riderId');
+  const ride = await Ride.findById(rideId).select('pilotId riderId fare');
   if (!ride?.pilotId) return 0;
-  // Make sure the settlement ran (it records the disputed amount); idempotent.
-  await settleRideCompletion(rideId);
-  const entry = await LedgerEntry.findOne({ idempotencyKey: `settle:${rideId}:disputed` }).lean();
-  const amt = entry?.amountPaise ?? 0;
-  if (!entry || amt <= 0) return 0;
-  const marker = `dispute:${rideId}`;
-  const inc: Record<string, number> = { disputedDuesPaise: -amt };
-  if (outcome === 'collected') inc.duesPaise = amt;
-  const wallet = await PilotWallet.findOneAndUpdate(
-    { pilotId: ride.pilotId, settledRides: { $ne: marker }, disputedDuesPaise: { $gte: amt } },
-    { $inc: inc, $push: { settledRides: { $each: [marker], $slice: -500 } } },
-    { returnDocument: 'after' },
-  );
-  if (!wallet) return 0; // already resolved (or never held)
-  await LedgerEntry.updateOne({ _id: entry._id }, { $set: { status: 'resolved' } });
+  let dispute = await disputeOf(rideId, ride.pilotId);
+  if (!dispute) return 0;
+  const amt = dispute.amountPaise;
+  let wallet = null;
+  if (!dispute.movedAs) {
+    const inc: Record<string, number> = { disputedDuesPaise: -amt };
+    if (outcome === 'collected') inc.duesPaise = amt;
+    wallet = await PilotWallet.findOneAndUpdate(
+      { pilotId: ride.pilotId, settledRides: { $nin: disputeMarkers(rideId) }, disputedDuesPaise: { $gte: amt } },
+      { $inc: inc, $push: { settledRides: { $each: [`dispute:${rideId}:${outcome}`], $slice: -500 } } },
+      { returnDocument: 'after' },
+    );
+    // A parallel call moved it first: see which way.
+    if (!wallet) dispute = await disputeOf(rideId, ride.pilotId);
+    if (!dispute) return 0;
+    if (!wallet && !dispute.movedAs) throw new AppError('CONFLICT', 'The dues changed while settling. Try again.', 409);
+  }
+  if (!wallet && dispute.movedAs && dispute.movedAs !== 'unknown' && dispute.movedAs !== outcome) {
+    throw new AppError(
+      'PAYMENT_ISSUE_CONFLICT',
+      `This payment issue was already settled as "${dispute.movedAs}". Refresh the ride before doing anything else.`,
+      409,
+      { outcome: dispute.movedAs },
+    );
+  }
   await appendLedger({
     type: 'dues_dispute_resolution',
     party: 'platform',
@@ -297,11 +378,17 @@ export async function resolveDisputedDues(actor: string, rideId: string, outcome
     riderId: String(ride.riderId),
     rideId,
     idempotencyKey: `dispute_resolution:${rideId}`,
-    duesAfterPaise: wallet.duesPaise,
+    ...(wallet ? { duesAfterPaise: wallet.duesPaise } : {}),
     status: 'resolved',
     meta: { outcome, actor },
     note: note ?? (outcome === 'collected' ? 'Disputed cash confirmed collected: commission added to dues' : 'Disputed cash waived by ops'),
   });
+  if (cancelDuesOf(ride) > 0) {
+    if (outcome === 'collected') await recordCancelDuesPaid(ride);
+    else await releaseCancelDues(ride.riderId, rideId); // not paid: the fee is due again
+  }
+  // Last: 'resolved' on the held row means the resolution row above exists.
+  await LedgerEntry.updateOne({ _id: dispute.entry._id }, { $set: { status: 'resolved' } });
   return amt;
 }
 
@@ -321,7 +408,7 @@ export async function checkIncentives(pilotId: string, cityId: string, completed
     completedAt: { $gte: from, $lte: to },
     suspiciousTrip: { $ne: true }, // fake / zero-movement trips never count toward incentives
   })
-    .select('riderId distanceM actualDistanceMeters fareTotalPaise completedAt')
+    .select('riderId distanceM actualDistanceMeters fareTotalPaise fare.cancelDuesPaise completedAt')
     .sort({ completedAt: 1, _id: 1 }) // stable: which trip is "the extra one" must not depend on insert timing
     .lean();
 
@@ -345,6 +432,7 @@ type CountedRide = {
   distanceM?: number | null;
   actualDistanceMeters?: number | null;
   fareTotalPaise?: number | null;
+  fare?: { cancelDuesPaise?: number | null } | null;
 };
 
 /**
@@ -366,7 +454,7 @@ async function countEligibleTrips(
   for (const r of rides) {
     const distance = r.actualDistanceMeters ?? r.distanceM ?? 0;
     if (distance < minDistance) continue;
-    if ((r.fareTotalPaise ?? 0) < minFare) continue;
+    if ((r.fareTotalPaise ?? 0) - cancelDuesOf(r) < minFare) continue;
     const pair = String(r.riderId);
     const n = (perPair.get(pair) ?? 0) + 1;
     perPair.set(pair, n);
@@ -447,6 +535,8 @@ export async function creditReferralReward(pilotId: string, recordId: string, am
 }
 
 export async function getWallet(pilotId: string) {
+  // Never blocks reading the wallet: what is left undone is picked up by the next read.
+  await finishStoppedPayouts(pilotId).catch((err: unknown) => log().error({ err, pilotId }, 'could not finish a stopped payout'));
   const wallet = await ensureWallet(pilotId);
   return {
     balancePaise: wallet.balancePaise,
@@ -578,6 +668,12 @@ export async function requestPayout(pilotId: string, amountPaise: number) {
   if (!destOk) {
     throw new AppError('PAYOUT_DESTINATION_MISSING', 'Add your UPI ID or bank account before requesting a payout.', 400);
   }
+  // Before the balance: an open payout may already have been debited (a stopped "pay"), and "not enough balance" would mislead.
+  const pending = await PayoutRequest.findOne({
+    pilotId,
+    status: { $in: ['requested', 'approved'] },
+  });
+  if (pending) throw new AppError('PAYOUT_PENDING', 'You already have a pending payout', 409);
   const wallet = await ensureWallet(pilotId);
   if (amountPaise > wallet.balancePaise) {
     throw new AppError('INSUFFICIENT_BALANCE', 'Not enough wallet balance', 400);
@@ -590,11 +686,6 @@ export async function requestPayout(pilotId: string, amountPaise: number) {
       maxPayoutPaise: Math.max(0, wallet.balancePaise - outstanding),
     });
   }
-  const pending = await PayoutRequest.findOne({
-    pilotId,
-    status: { $in: ['requested', 'approved'] },
-  });
-  if (pending) throw new AppError('PAYOUT_PENDING', 'You already have a pending payout', 409);
 
   let payout;
   try {
@@ -640,50 +731,25 @@ export async function listAdminPayouts(status: string | undefined, page: number,
       .limit(limit),
     PayoutRequest.countDocuments(filter as never),
   ]);
-  return { items: items.map((p) => serializePayout(p as InstanceType<typeof PayoutRequest>)), page, limit, total };
+  return { items: items.map((p) => serializeAdminPayout(p as InstanceType<typeof PayoutRequest>)), page, limit, total };
 }
 
-export async function processPayout(
-  actor: string,
-  payoutId: string,
-  action: 'approve' | 'pay' | 'reject',
-  adminNote?: string,
-) {
-  const payout = await PayoutRequest.findById(payoutId);
-  if (!payout) throw new AppError('NOT_FOUND', 'Payout not found', 404);
+type PayoutDoc = InstanceType<typeof PayoutRequest>;
 
-  // Every transition is one conditional update on the current status, so two admins (or a double click)
-  // can never both act on the same payout.
-  if (action === 'approve') {
-    const updated = await PayoutRequest.findOneAndUpdate(
-      { _id: payoutId, status: 'requested' },
-      { $set: { status: 'approved', adminNote, processedBy: actor } },
-      { returnDocument: 'after' },
-    );
-    if (!updated) throw new AppError('INVALID_STATE', 'Not requested', 409);
-    return serializePayout(updated);
-  }
-
-  if (action === 'reject') {
-    const updated = await PayoutRequest.findOneAndUpdate(
-      { _id: payoutId, status: { $in: ['requested', 'approved'] } },
-      { $set: { status: 'rejected', adminNote, processedBy: actor, processedAt: new Date(), isOpen: false } },
-      { returnDocument: 'after' },
-    );
-    if (!updated) throw new AppError('INVALID_STATE', 'Cannot reject', 409);
-    return serializePayout(updated);
-  }
-
-  // pay — debit wallet atomically: the balance check and the decrement are ONE update, so parallel pays
-  // cannot overdraw. If the payout was already settled by a parallel call, the debit is given back.
-  if (!['requested', 'approved'].includes(payout.status)) {
-    throw new AppError('INVALID_STATE', 'Cannot pay', 409);
-  }
-  await ensureWallet(String(payout.pilotId));
-  // The balance must also still cover the pilot's platform dues after this payout (dues grow after the request).
+/**
+ * Takes the payout amount out of the wallet at most once EVER: the balance check, the decrement and the marker
+ * (`payoutDebits`) are one update. Returns the balance after it, or undefined when an earlier call (one that stopped
+ * before closing the payout) already took the money: then the balance is not checked again, the money has left.
+ */
+async function debitForPayout(payout: PayoutDoc): Promise<number | undefined> {
+  const pilotId = String(payout.pilotId);
+  const payoutId = String(payout._id);
+  await ensureWallet(pilotId);
   const wallet = await PilotWallet.findOneAndUpdate(
     {
-      pilotId: payout.pilotId,
+      pilotId,
+      'payoutDebits.payoutId': { $ne: payoutId },
+      // The balance must also still cover the pilot's platform dues after this payout (dues grow after the request).
       $expr: {
         $gte: [
           '$balancePaise',
@@ -691,33 +757,208 @@ export async function processPayout(
         ],
       },
     },
-    { $inc: { balancePaise: -payout.amountPaise } },
+    { $inc: { balancePaise: -payout.amountPaise }, $push: { payoutDebits: { payoutId, state: 'debited' } } },
     { returnDocument: 'after' },
   );
-  if (!wallet) throw new AppError('INSUFFICIENT_BALANCE', 'Pilot balance too low after platform dues', 400);
-  const claimed = await PayoutRequest.findOneAndUpdate(
-    { _id: payoutId, status: { $in: ['requested', 'approved'] } },
-    { $set: { status: 'paid', adminNote, processedBy: actor, processedAt: new Date(), isOpen: false } },
-    { returnDocument: 'after' },
+  if (wallet) return wallet.balancePaise;
+  // `void` (rejected meanwhile) passes too: closing the payout then fails, which is what decides pay against reject.
+  if (await PilotWallet.exists({ pilotId, 'payoutDebits.payoutId': payoutId })) return undefined;
+  throw new AppError('INSUFFICIENT_BALANCE', 'Pilot balance too low after platform dues', 400);
+}
+
+/**
+ * Only for a REJECTED payout: gives back its debit, if there is one. The refund and the marker change are one update,
+ * so it happens once however many calls get here. With no debit it leaves a `void` marker, so a slow "pay" that read
+ * the payout before the rejection can not take the money any more.
+ */
+async function voidPayoutDebit(payout: PayoutDoc): Promise<void> {
+  const pilotId = String(payout.pilotId);
+  const payoutId = String(payout._id);
+  const refund = () =>
+    PilotWallet.updateOne(
+      { pilotId, payoutDebits: { $elemMatch: { payoutId, state: 'debited' } } },
+      { $inc: { balancePaise: payout.amountPaise }, $set: { 'payoutDebits.$.state': 'void' } },
+    );
+  if ((await refund()).modifiedCount) return;
+  const blocked = await PilotWallet.updateOne(
+    { pilotId, 'payoutDebits.payoutId': { $ne: payoutId } },
+    { $push: { payoutDebits: { payoutId, state: 'void' } } },
   );
-  if (!claimed) {
-    await PilotWallet.updateOne({ pilotId: payout.pilotId }, { $inc: { balancePaise: payout.amountPaise } });
-    throw new AppError('INVALID_STATE', 'Cannot pay', 409);
+  if (!blocked.modifiedCount) await refund(); // already void, or debited between the two updates
+}
+
+/**
+ * Pays or rejects: the one conditional update that decides who wins when two admins act on the same payout.
+ * Null = someone else closed it. `requested` is tried first because a payout only moves requested -> approved.
+ */
+async function closePayout(payout: PayoutDoc, set: Record<string, unknown>): Promise<PayoutDoc | null> {
+  // Approved before `approvedBy` existed: the approver is still in `processedBy`, which this update overwrites.
+  const approver = payout.status === 'approved' && !payout.approvedBy && payout.processedBy ? { approvedBy: payout.processedBy } : {};
+  for (const from of ['requested', 'approved'] as const) {
+    const closed = await PayoutRequest.findOneAndUpdate(
+      { _id: payout._id, status: from },
+      { $set: { ...set, ...approver, isOpen: false, previousStatus: from } },
+      { returnDocument: 'after' },
+    );
+    if (closed) return closed;
   }
-  await appendLedger({
-    type: 'payout',
-    party: 'pilot',
-    amountPaise: -payout.amountPaise,
-    pilotId: String(payout.pilotId),
-    payoutId: String(payout._id),
-    idempotencyKey: `payout:${payout._id}`,
-    balanceAfterPaise: wallet.balancePaise,
-    note: 'Payout paid',
+  return null;
+}
+
+/**
+ * Audit row that is written once per `key` (its `_id` is derived from the key), so a retry can add a missing row
+ * without ever duplicating one. A failed write is thrown, like every other admin audit write. Returns the stored row.
+ */
+export async function auditOnce(key: string, row: { actor: string; action: string; key: string; before: object; after: object; meta: object; createdAt?: Date }) {
+  const _id = new Types.ObjectId(createHash('sha256').update(key).digest('hex').slice(0, 24));
+  try {
+    return (await AdminAuditLog.create({ _id, ...row })).toObject();
+  } catch (e: unknown) {
+    if (!(e && typeof e === 'object' && (e as { code?: number }).code === 11000)) throw e;
+    return (await AdminAuditLog.findById(_id).lean())!;
+  }
+}
+
+/**
+ * Everything that follows from the payout's status: refund (rejected), ledger row (paid) and audit rows. Never debits,
+ * and every step happens once, so any later call can run it to complete what a crashed one left out. `live` = details
+ * only the call that made the change knows. Rows of payouts closed before the audit trail existed are left alone.
+ */
+async function finishPayout(p: PayoutDoc, live?: { balanceAfterPaise?: number; adminNote?: string }): Promise<void> {
+  const payoutId = String(p._id);
+  const audit = (action: 'approve' | 'pay' | 'reject', actor: string, before: string, after: string, at: Date, extra: object) =>
+    auditOnce(`payout.${action}:${payoutId}`, {
+      actor,
+      action: `payout.${action}`,
+      key: 'payout',
+      before: { status: before },
+      after: { status: after },
+      meta: { payoutId, pilotId: String(p.pilotId), amountPaise: p.amountPaise, ...extra },
+      createdAt: at,
+    });
+  const adminNote = live ? live.adminNote : (p.adminNote ?? undefined);
+
+  if (p.status === 'rejected') await voidPayoutDebit(p);
+  if (p.status === 'paid') {
+    await appendLedger({
+      type: 'payout',
+      party: 'pilot',
+      amountPaise: -p.amountPaise,
+      pilotId: String(p.pilotId),
+      payoutId,
+      idempotencyKey: `payout:${payoutId}`,
+      ...(live?.balanceAfterPaise != null ? { balanceAfterPaise: live.balanceAfterPaise } : {}),
+      note: 'Payout paid',
+      createdAt: p.processedAt ?? undefined, // a row added late still belongs to the day it was paid
+    });
+  }
+  if (p.approvedBy && p.approvedAt) {
+    // Once closed, the note on the payout may be the payer's, not the approver's.
+    await audit('approve', p.approvedBy, 'requested', 'approved', p.approvedAt, p.status === 'approved' && adminNote ? { adminNote } : {});
+  }
+  if (p.previousStatus && p.processedBy && p.processedAt && (p.status === 'paid' || p.status === 'rejected')) {
+    await audit(p.status === 'paid' ? 'pay' : 'reject', p.processedBy, p.previousStatus, p.status, p.processedAt, {
+      ...(adminNote ? { adminNote } : {}),
+      ...(p.paymentRef ? { paymentRef: p.paymentRef } : {}),
+    });
+  }
+  if (p.status === 'paid') {
+    await PilotWallet.updateOne(
+      { pilotId: p.pilotId, payoutDebits: { $elemMatch: { payoutId, state: 'debited' } } },
+      { $set: { 'payoutDebits.$.state': 'settled' } },
+    );
+  }
+}
+
+/**
+ * A payout call that died after the payout was closed but before its refund / rows were done leaves a `debited` marker
+ * behind, and the panel no longer offers a button to retry it. Opening the wallet completes it. The minute of grace
+ * leaves calls that are still running alone.
+ */
+async function finishStoppedPayouts(pilotId: string): Promise<void> {
+  const wallet = await PilotWallet.findOne({ pilotId, 'payoutDebits.state': 'debited' }).select('+payoutDebits').lean();
+  const ids = (wallet?.payoutDebits ?? []).filter((d) => d.state === 'debited').map((d) => d.payoutId);
+  if (!ids.length) return;
+  const stopped = await PayoutRequest.find({
+    _id: { $in: ids },
+    status: { $in: ['paid', 'rejected'] },
+    processedAt: { $lt: new Date(Date.now() - 60_000) },
   });
+  for (const p of stopped) await finishPayout(p);
+}
+
+function payoutHandledError(p: PayoutDoc | null): AppError {
+  const message =
+    p?.status === 'paid'
+      ? `This payout was already marked paid${p.paymentRef ? ` (reference ${p.paymentRef})` : ''}. No money was moved again.`
+      : p?.status === 'rejected'
+        ? 'This payout was already rejected.'
+        : 'This payout was already approved.';
+  return new AppError('INVALID_STATE', message, 409);
+}
+
+/**
+ * Admin approve / pay / reject. The payout's status decides the outcome (one conditional update each); the wallet
+ * marker makes the money follow it exactly once. Pay = debit, then close; reject = close, then give back any debit.
+ * Calling it again after a crash completes the first call; on a payout that is already handled it only fills in what
+ * is missing (see finishPayout) and answers 409, so a repeat never reads as a second payment.
+ */
+export async function processPayout(
+  actor: string,
+  payoutId: string,
+  action: 'approve' | 'pay' | 'reject',
+  adminNote?: string,
+  paymentRef?: string,
+) {
+  if (action === 'pay' && !paymentRef) throw new AppError('VALIDATION_ERROR', 'Enter the bank / UPI reference', 400);
+  const payout = await PayoutRequest.findById(payoutId);
+  if (!payout) throw new AppError('NOT_FOUND', 'Payout not found', 404);
+  if (payout.status !== 'requested' && (action === 'approve' || payout.status !== 'approved')) {
+    await finishPayout(payout);
+    throw payoutHandledError(payout);
+  }
+  const now = new Date();
+
+  if (action === 'approve') {
+    const updated = await PayoutRequest.findOneAndUpdate(
+      { _id: payoutId, status: 'requested' },
+      { $set: { status: 'approved', adminNote, processedBy: actor, approvedBy: actor, approvedAt: now } },
+      { returnDocument: 'after' },
+    );
+    if (!updated) throw payoutHandledError(await PayoutRequest.findById(payoutId));
+    await finishPayout(updated, { adminNote });
+    return serializeAdminPayout(updated);
+  }
+
+  if (action === 'reject') {
+    const updated = await closePayout(payout, { status: 'rejected', adminNote, processedBy: actor, processedAt: now });
+    if (!updated) throw payoutHandledError(await PayoutRequest.findById(payoutId));
+    await finishPayout(updated, { adminNote });
+    return serializeAdminPayout(updated);
+  }
+
+  const balanceAfterPaise = await debitForPayout(payout);
+  const paid = await closePayout(payout, {
+    status: 'paid',
+    adminNote,
+    processedBy: actor,
+    processedAt: now,
+    paidBy: actor,
+    paidAt: now,
+    paymentRef,
+  });
+  if (!paid) {
+    // Closed by a parallel call. Paid: that `paid` stands on the one debit, whoever took it, so it stays.
+    // Rejected: the debit goes back (once: the rejecting call may be doing the same).
+    const other = await PayoutRequest.findById(payoutId);
+    if (other?.status === 'rejected') await voidPayoutDebit(other);
+    throw payoutHandledError(other);
+  }
+  await finishPayout(paid, { balanceAfterPaise, adminNote });
   void import('../push/notificationService.js').then((m) =>
-    m.notifyEvent('PAYOUT_SETTLED', String(payout.pilotId), { amount: Math.round(payout.amountPaise / 100) }),
+    m.notifyEvent('PAYOUT_SETTLED', String(paid.pilotId), { amount: Math.round(paid.amountPaise / 100) }),
   );
-  return serializePayout(claimed);
+  return serializeAdminPayout(paid);
 }
 
 /**
@@ -754,6 +995,14 @@ export async function settleDues(actor: string, pilotId: string, amountPaise: nu
         duesAfterPaise: updated.duesPaise,
         note: note ?? `Settled by ${actor}`,
         meta: { actor },
+      });
+      await AdminAuditLog.create({
+        actor,
+        action: 'pilot.dues_settle',
+        key: 'pilot',
+        before: { duesPaise: updated.duesPaise + amt },
+        after: { duesPaise: updated.duesPaise },
+        meta: { pilotId, amountPaise: amt, note: note ?? null },
       });
       return getWallet(pilotId);
     }
@@ -891,6 +1140,41 @@ export async function assertDuesWithinCap(pilotId: string) {
   }
 }
 
+type QualityConfig = Awaited<ReturnType<typeof getQualityConfig>>;
+
+/** Which admin quality limit this pilot is past (few ratings / trips never count), or null. */
+async function qualityBreach(pilotId: string, pilot: { ratingAvg?: number | null; ratingCount?: number | null }, cfg: QualityConfig) {
+  if ((pilot.ratingCount ?? 0) >= 5 && pilot.ratingAvg != null && pilot.ratingAvg < cfg.minRatingToGoOnline) {
+    return { limit: 'rating' as const, message: `Rating too low (${pilot.ratingAvg}). Minimum ${cfg.minRatingToGoOnline}` };
+  }
+  if (cfg.maxCancelRate7d >= 1) return null; // 100% = limit off
+  const { assigned, rate } = await computeCancelRate7d(pilotId);
+  if (assigned < cfg.minTripsForCancelRate || rate <= cfg.maxCancelRate7d) return null;
+  const pct = (n: number) => `${Math.round(n * 100)}%`;
+  return {
+    limit: 'cancel_rate' as const,
+    message: `You cancelled ${pct(rate)} of your trips in the last 7 days. The limit is ${pct(cfg.maxCancelRate7d)}. Please try again in a few days or contact support.`,
+  };
+}
+
+/**
+ * Admin "Auto-suspend" (off by default): suspends a pilot who is past a quality limit. Called after a pilot cancel and
+ * after a new rating. Never in the middle of a ride: the go-online gate catches them afterwards. Never throws.
+ */
+export async function autoSuspendIfBelowLimits(app: FastifyInstance, pilotId: string): Promise<void> {
+  try {
+    const cfg = await getQualityConfig();
+    if (!cfg.autoSuspendEnabled) return;
+    const pilot = await Pilot.findOne({ _id: pilotId, status: 'active' }).select('ratingAvg ratingCount').lean();
+    const breach = pilot && (await qualityBreach(pilotId, pilot, cfg));
+    if (!breach || (await Ride.exists({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } }))) return;
+    await suspendPilot('system', pilotId, `Automatic: ${breach.message}`, app);
+    app.log.warn({ event: 'pilot_auto_suspended', pilotId, limit: breach.limit }, 'pilot suspended automatically');
+  } catch (err) {
+    app.log.error({ err, pilotId }, 'auto-suspend check failed');
+  }
+}
+
 export async function assertPilotCanGoOnline(pilotId: string) {
   const pilot = await Pilot.findById(pilotId).lean();
   if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
@@ -900,27 +1184,29 @@ export async function assertPilotCanGoOnline(pilotId: string) {
   if (pilot.safetyPaused) {
     throw new AppError('SAFETY_PAUSED', 'Account paused pending safety verification. Contact support.', 403);
   }
-  const cfg = await getQualityConfig();
-  if (pilot.ratingCount && pilot.ratingCount >= 5 && pilot.ratingAvg != null) {
-    if (pilot.ratingAvg < cfg.minRatingToGoOnline) {
-      throw new AppError(
-        'QUALITY_GATE',
-        `Rating too low (${pilot.ratingAvg}). Minimum ${cfg.minRatingToGoOnline}`,
-        403,
-      );
-    }
+  const breach = await qualityBreach(pilotId, pilot, await getQualityConfig());
+  // The app says "online" again when it resumes: a pilot already on a trip must be able to finish it.
+  if (breach && !(breach.limit === 'cancel_rate' && (await Ride.exists({ pilotId, status: { $in: ACTIVE_PILOT_STATUSES } })))) {
+    throw new AppError('QUALITY_GATE', breach.message, 403);
   }
   await assertDuesWithinCap(pilotId);
   return true;
 }
 
+/** Cancels that say nothing about the pilot: a man on a women-only ride, or the ride taken away by a suspension. */
+const CANCELS_NOT_COUNTED = ['MALE_PASSENGER_ON_SHAKTHI', 'pilot_suspended'];
+
+/**
+ * Share of trips this pilot accepted in the last 7 days (IST) and then cancelled. After a pilot cancel the ride goes to
+ * another pilot, so those are found in `pilotCancellations`, not by `pilotId`.
+ */
 export async function computeCancelRate7d(pilotId: string) {
   const toYmd = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const fromD = new Date(`${toYmd}T12:00:00+05:30`);
   fromD.setDate(fromD.getDate() - 6);
   const fromYmd = fromD.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const { from, to } = istDayBounds(fromYmd, toYmd);
-  const assigned = await Ride.countDocuments({
+  const kept = await Ride.countDocuments({
     pilotId,
     createdAt: { $gte: from, $lte: to },
     status: {
@@ -937,11 +1223,26 @@ export async function computeCancelRate7d(pilotId: string) {
       ],
     },
   });
-  const cancelledByPilot = await Ride.countDocuments({
+  const ended = await Ride.countDocuments({
     pilotId,
     status: 'cancelled_by_pilot',
     createdAt: { $gte: from, $lte: to },
   });
+  const me = new Types.ObjectId(pilotId);
+  const passedOn = await Ride.aggregate<{ n: number }>([
+    { $match: { 'pilotCancellations.pilotId': me, 'pilotCancellations.at': { $gte: from } } },
+    { $unwind: '$pilotCancellations' },
+    {
+      $match: {
+        'pilotCancellations.pilotId': me,
+        'pilotCancellations.at': { $gte: from, $lte: to },
+        'pilotCancellations.reasonCode': { $nin: CANCELS_NOT_COUNTED },
+      },
+    },
+    { $count: 'n' },
+  ]);
+  const cancelledByPilot = ended + (passedOn[0]?.n ?? 0);
+  const assigned = kept + (passedOn[0]?.n ?? 0);
   const rate = assigned === 0 ? 0 : cancelledByPilot / assigned;
   return { assigned, cancelledByPilot, rate };
 }
@@ -955,14 +1256,15 @@ export async function listPilots(status: string | undefined, page: number, limit
   }
   const [items, total] = await Promise.all([
     Pilot.find(filter as never)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 }) // `_id` breaks ties, so no pilot repeats or goes missing between pages
       .skip((page - 1) * limit)
       .limit(limit)
       .select(
         'phone name gender shaktiOptIn vehicleType vehicleNumber kycStatus online status suspendReason ratingAvg ratingCount createdAt',
       )
+      .maxTimeMS(HEAVY_QUERY_MAX_MS)
       .lean(),
-    Pilot.countDocuments(filter as never),
+    Pilot.countDocuments(filter as never).maxTimeMS(HEAVY_QUERY_MAX_MS),
   ]);
   const liveOnline = await getLiveOnlinePilotIds();
   const ids = items.map((p) => p._id);
@@ -999,9 +1301,51 @@ export async function listPilots(status: string | undefined, page: number, limit
   };
 }
 
-export async function suspendPilot(actor: string, pilotId: string, reason: string, app?: { io?: unknown }) {
-  await Pilot.updateOne(
-    { _id: pilotId },
+type ReleasedRide = Awaited<ReturnType<typeof import('../rides/service.js').releaseRideOfSuspendedPilot>>;
+
+async function pilotForSuspension(pilotId: string) {
+  const pilot = Types.ObjectId.isValid(pilotId) ? await Pilot.findById(pilotId).select('status suspendReason phone').lean() : null;
+  if (!pilot) throw new AppError('NOT_FOUND', 'Pilot not found', 404);
+  return pilot;
+}
+type PilotForSuspension = Awaited<ReturnType<typeof pilotForSuspension>>;
+
+/** By phone as well: a deleted pilot suspended before 2026-12-31 has status `suspended`. */
+const isDeletedPilot = (p: PilotForSuspension) => p.status === 'deleted' || p.phone.startsWith('deleted:');
+
+async function auditSuspension(
+  actor: string,
+  action: 'pilot.suspend' | 'pilot.unsuspend',
+  pilotId: string,
+  before: PilotForSuspension,
+  after: Record<string, unknown>,
+  meta: Record<string, unknown> = {},
+) {
+  await AdminAuditLog.create({
+    actor,
+    action,
+    key: 'pilot',
+    before: { status: before.status, suspendReason: before.suspendReason ?? null },
+    after,
+    meta: { pilotId, ...meta },
+  });
+}
+
+export async function suspendPilot(
+  actor: string,
+  pilotId: string,
+  reason: string,
+  app?: FastifyInstance,
+): Promise<{ id: string; status: string; reason: string; by: string; ride: ReleasedRide }> {
+  const before = await pilotForSuspension(pilotId);
+  if (isDeletedPilot(before)) {
+    // Only the number can still be banned. The row stays deleted: lifting a suspension must never bring the account back.
+    await banPilotPhone(pilotId);
+    await auditSuspension(actor, 'pilot.suspend', pilotId, before, { status: 'deleted', numberBanned: true, suspendReason: reason });
+    return { id: pilotId, status: 'deleted', reason, by: actor, ride: null };
+  }
+  const changed = await Pilot.updateOne(
+    { _id: pilotId, phone: before.phone },
     {
       $set: {
         status: 'suspended',
@@ -1012,6 +1356,7 @@ export async function suspendPilot(actor: string, pilotId: string, reason: strin
       },
     },
   );
+  if (!changed.matchedCount) return suspendPilot(actor, pilotId, reason, app); // deleted at this very moment
   await banPilotPhone(pilotId); // the number cannot start a clean account either
   const { markPilotOffline } = await import('../dispatch/index.js');
   markPilotOffline(pilotId);
@@ -1023,20 +1368,40 @@ export async function suspendPilot(actor: string, pilotId: string, reason: strin
   // Kick live sockets too, so a suspended pilot stops receiving offers / ride events immediately.
   if (app?.io) {
     const { disconnectUserSockets } = await import('../socket/index.js');
-    disconnectUserSockets(app.io as Parameters<typeof disconnectUserSockets>[0], 'pilot', pilotId);
+    disconnectUserSockets(app.io, 'pilot', pilotId);
   }
-  return { id: pilotId, status: 'suspended', reason, by: actor };
+  // Last, and never a reason to report the suspension as failed: the rider they were serving gets another pilot.
+  let ride: ReleasedRide = null;
+  if (app) {
+    try {
+      const { releaseRideOfSuspendedPilot } = await import('../rides/service.js');
+      ride = await releaseRideOfSuspendedPilot(app, actor, pilotId);
+      if (ride) markPilotOffline(pilotId); // the live entry was kept for the trip that is over now
+    } catch (err) {
+      app.log.error({ err, pilotId }, 'pilot suspended, but the ride they hold could not be released: cancel it by hand');
+    }
+  }
+  await auditSuspension(actor, 'pilot.suspend', pilotId, before, { status: 'suspended', suspendReason: reason }, ride ? { ride } : {});
+  return { id: pilotId, status: 'suspended', reason, by: actor, ride };
 }
 
-export async function unsuspendPilot(actor: string, pilotId: string) {
-  await Pilot.updateOne(
-    { _id: pilotId },
-    { $set: { status: 'active' }, $unset: { suspendReason: 1, suspendedAt: 1 } },
+export async function unsuspendPilot(actor: string, pilotId: string): Promise<{ id: string; status: string; by: string }> {
+  const before = await pilotForSuspension(pilotId);
+  // A deleted account stays deleted; only its number is allowed again.
+  const status = isDeletedPilot(before) ? 'deleted' : 'active';
+  const changed = await Pilot.updateOne(
+    { _id: pilotId, phone: before.phone },
+    { $set: { status }, $unset: { suspendReason: 1, suspendedAt: 1 } },
   );
+  if (!changed.matchedCount) return unsuspendPilot(actor, pilotId); // deleted at this very moment
   await unbanPilotPhone(pilotId);
-  return { id: pilotId, status: 'active', by: actor };
+  const { forgetAccountStatus } = await import('../../plugins/auth.js');
+  forgetAccountStatus(pilotId);
+  await auditSuspension(actor, 'pilot.unsuspend', pilotId, before, { status });
+  return { id: pilotId, status, by: actor };
 }
 
+/** Pilot-facing: no admin identities, no payment reference. Admins get serializeAdminPayout. */
 function serializePayout(p: { toObject: () => Record<string, unknown> }) {
   const o = p.toObject();
   return {
@@ -1053,5 +1418,17 @@ function serializePayout(p: { toObject: () => Record<string, unknown> }) {
     adminNote: o.adminNote as string | undefined,
     processedAt: o.processedAt,
     createdAt: o.createdAt,
+  };
+}
+
+/** Admin rows only. Fields that were never set (older payouts) are simply absent from the JSON. */
+function serializeAdminPayout(p: PayoutDoc) {
+  return {
+    ...serializePayout(p),
+    approvedBy: p.approvedBy ?? undefined,
+    approvedAt: p.approvedAt ?? undefined,
+    paidBy: p.paidBy ?? undefined,
+    paidAt: p.paidAt ?? undefined,
+    paymentRef: p.paymentRef ?? undefined,
   };
 }

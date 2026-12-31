@@ -1,9 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { ok } from '../../lib/envelope.js';
 import { authenticateAdmin, authenticateRider } from '../../plugins/auth.js';
-import { supportConfigUpdateSchema, ticketCreateSchema } from './schemas.js';
+import { adminTicketUpdateSchema, adminTicketsQuerySchema, supportConfigUpdateSchema, ticketCreateSchema } from './schemas.js';
 import * as svc from './service.js';
-import { createTicket, listTickets } from './tickets.js';
+import { createTicket, listTickets, listTicketsForAdmin, updateTicket } from './tickets.js';
 
 export async function supportRoutes(app: FastifyInstance) {
   // Pre-login: both apps read the helpline numbers before the user signs in.
@@ -19,6 +19,15 @@ export async function supportRoutes(app: FastifyInstance) {
   app.put('/admin/settings/support', { preHandler: authenticateAdmin }, async (req, reply) => {
     const body = supportConfigUpdateSchema.parse(req.body);
     return reply.send(ok(await svc.updateSupportConfig(req.user.sub, body)));
+  });
+
+  app.get('/admin/support/tickets', { preHandler: authenticateAdmin }, async (req, reply) =>
+    reply.send(ok(await listTicketsForAdmin(adminTicketsQuerySchema.parse(req.query)))),
+  );
+
+  app.patch('/admin/support/tickets/:id', { preHandler: authenticateAdmin }, async (req, reply) => {
+    const body = adminTicketUpdateSchema.parse(req.body);
+    return reply.send(ok(await updateTicket(req.user.sub, (req.params as { id: string }).id, body)));
   });
 
   app.get('/rider/support/tickets', { preHandler: authenticateRider }, async (req, reply) =>

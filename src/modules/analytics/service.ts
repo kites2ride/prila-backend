@@ -1,6 +1,23 @@
 import { Types } from 'mongoose';
+import { AppError } from '../../lib/errors.js';
 import { istDayBounds } from '../admin/ist.js';
 import { AnalyticsEvent } from './model.js';
+
+/** Events one account may store per IST day. The apps send a handful; in memory, so per server instance. */
+export const MAX_EVENTS_PER_DAY = 500;
+let countedDay = '';
+const eventsToday = new Map<string, number>();
+
+function assertDailyEventBudget(userId: string) {
+  const day = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  if (day !== countedDay) {
+    countedDay = day;
+    eventsToday.clear();
+  }
+  const n = eventsToday.get(userId) ?? 0;
+  if (n >= MAX_EVENTS_PER_DAY) throw new AppError('RATE_LIMITED', 'Too many events today.', 429);
+  eventsToday.set(userId, n + 1);
+}
 
 export async function trackEvent(input: {
   name: string;
@@ -12,6 +29,7 @@ export async function trackEvent(input: {
   build?: number;
   durationSec?: number;
 }) {
+  if (input.userId) assertDailyEventBudget(`${input.app}:${input.userId}`);
   const props = { ...(input.props ?? {}) };
   if (input.durationSec != null) props.durationSec = input.durationSec;
   await AnalyticsEvent.create({

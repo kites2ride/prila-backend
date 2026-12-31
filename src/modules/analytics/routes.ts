@@ -5,7 +5,13 @@ import { ANALYTICS_BODY_LIMIT_BYTES, analyticsQuerySchema, trackEventSchema } fr
 import * as analytics from './service.js';
 
 export async function analyticsRoutes(app: FastifyInstance) {
-  app.post('/analytics/events', { preHandler: authenticateAppUser, bodyLimit: ANALYTICS_BODY_LIMIT_BYTES }, async (req, reply) => {
+  // Every event is a stored row: limited per account (see lib/rateLimit.ts), and per day in the service.
+  const opts = {
+    preHandler: authenticateAppUser,
+    bodyLimit: ANALYTICS_BODY_LIMIT_BYTES,
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+  };
+  app.post('/analytics/events', opts, async (req, reply) => {
     const body = trackEventSchema.parse(req.body);
     const appKind = req.user.typ === 'pilot' ? 'pilot' : 'customer';
     const data = await analytics.trackEvent({

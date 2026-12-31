@@ -8,6 +8,7 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ha, hb);
 }
 import type { FastifyInstance } from 'fastify';
+import { Types } from 'mongoose';
 import { env } from '../../config/env.js';
 import { AppError } from '../../lib/errors.js';
 import { OtpChallenge, OtpPhoneLimit, Pilot, RefreshToken, Rider } from './model.js';
@@ -30,6 +31,14 @@ async function ensureReferralCode(kind: 'CUSTOMER' | 'PILOT', userId: string) {
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_WINDOW_MS = 60 * 60_000;
 const OTP_TTL_MS = 5 * 60_000;
+
+/**
+ * Fixed `_id` of a phone's challenge in one app. Mongo keeps `_id` unique, so of several first requests arriving together
+ * only one can create the row (a new unique index could fail to build on duplicates already stored).
+ */
+function challengeId(phone: string, app: 'customer' | 'pilot'): Types.ObjectId {
+  return new Types.ObjectId(createHash('sha256').update(`otp:${app}:${phone}`).digest('hex').slice(0, 24));
+}
 
 function hashOtp(code: string): string {
   return createHash('sha256').update(code).digest('hex');
@@ -252,9 +261,38 @@ async function issueOtpChallenge(
   // Per-phone throttle: resend cooldown + at most OTP_MAX_REQUESTS_PER_HOUR codes per phone+app per hour.
   // Re-requesting a code resets the 5-guess budget, so without this cap an attacker could request/guess forever
   // (and bots could drain SMS credits).
-  const existing = await OtpChallenge.findOne({ phone, app: input.app });
-  let challengeId: unknown;
-  if (existing?.windowStartedAt && now - existing.windowStartedAt.getTime() < OTP_WINDOW_MS) {
+  const id = challengeId(phone, input.app);
+  let existing = await OtpChallenge.findOne({ phone, app: input.app }).sort({ createdAt: -1 });
+  if (!existing?.windowStartedAt || now - existing.windowStartedAt.getTime() >= OTP_WINDOW_MS) existing = null;
+  let sentId: unknown = id;
+  if (!existing) {
+    // First code of this hour. Several requests at once: one starts the window, the others then meet the cooldown below.
+    try {
+      await OtpChallenge.findOneAndUpdate(
+        { _id: id, $or: [{ windowStartedAt: null }, { windowStartedAt: { $lte: new Date(now - OTP_WINDOW_MS) } }] },
+        {
+          $set: {
+            phone,
+            app: input.app,
+            codeHash: hashOtp(code),
+            expiresAt,
+            attempts: 0,
+            requestCount: 1,
+            windowStartedAt: new Date(now),
+            lastSentAt: new Date(now),
+          },
+        },
+        { upsert: true },
+      );
+      await OtpChallenge.deleteMany({ phone, app: input.app, _id: { $ne: id } });
+    } catch (err) {
+      if ((err as { code?: number }).code !== 11000) throw err;
+      existing = await OtpChallenge.findById(id);
+      // The other request's code was used in this very moment: nothing may be sent that is not stored.
+      if (!existing) throw new AppError('OTP_COOLDOWN', 'Please wait 1s before requesting another OTP.', 429, { retryAfterSec: 1 });
+    }
+  }
+  if (existing) {
     const filter: Record<string, unknown> = { _id: existing._id, requestCount: { $lt: e.OTP_MAX_REQUESTS_PER_HOUR } };
     if (cooldownMs > 0) {
       filter.$or = [{ lastSentAt: { $exists: false } }, { lastSentAt: null }, { lastSentAt: { $lte: new Date(now - cooldownMs) } }];
@@ -274,19 +312,7 @@ async function issueOtpChallenge(
       const retryAfterSec = Math.max(1, Math.ceil((sentAt + cooldownMs - now) / 1000));
       throw new AppError('OTP_COOLDOWN', `Please wait ${retryAfterSec}s before requesting another OTP.`, 429, { retryAfterSec });
     }
-    challengeId = updated._id;
-  } else {
-    await OtpChallenge.deleteMany({ phone, app: input.app });
-    const created = await OtpChallenge.create({
-      phone,
-      app: input.app,
-      codeHash: hashOtp(code),
-      expiresAt,
-      requestCount: 1,
-      windowStartedAt: new Date(now),
-      lastSentAt: new Date(now),
-    });
-    challengeId = created._id;
+    sentId = updated._id;
   }
 
   if (!demoPhone) {
@@ -294,7 +320,7 @@ async function issueOtpChallenge(
       await sendOtpSms(phone, code, app.log);
     } catch (err) {
       // The user got nothing: do not make them wait out the resend cooldown.
-      await OtpChallenge.updateOne({ _id: challengeId }, { $unset: { lastSentAt: 1 } });
+      await OtpChallenge.updateOne({ _id: sentId }, { $unset: { lastSentAt: 1 } });
       throw err;
     }
   }
@@ -378,10 +404,10 @@ export async function verifyOtp(
 
 async function issueUserTokens(
   app: FastifyInstance,
-  claims: { userId: string; typ: 'access' | 'pilot'; familyId?: string },
+  claims: { userId: string; typ: 'access' | 'pilot'; familyId?: string; jti?: string },
 ) {
   const e = env();
-  const jti = randomUUID();
+  const jti = claims.jti ?? randomUUID();
   const familyId = claims.familyId ?? randomUUID();
   const accessToken = await app.jwt.sign(
     { sub: claims.userId, typ: claims.typ },
@@ -399,6 +425,9 @@ async function issueUserTokens(
     typ: claims.typ,
     familyId,
     expiresAt: new Date(Date.now() + refreshMs),
+  }).catch((err: { code?: number }) => {
+    // A repeated refresh hands out the same successor again: its record is already there.
+    if (!(claims.jti && err.code === 11000)) throw err;
   });
 
   return {
@@ -424,19 +453,11 @@ export async function refreshTokens(app: FastifyInstance, refreshToken: string) 
     throw new AppError('UNAUTHORIZED', 'Invalid refresh token type', 401);
   }
 
-  const stored = await RefreshToken.findOne({ jti: decoded.jti });
-  if (stored?.revokedAt && stored.revokedBy === 'rotation' && Date.now() - stored.revokedAt.getTime() > REUSE_GRACE_MS) {
-    // An already-rotated token is being replayed: it was stolen (or the client is broken). Kill every live session
-    // of this user in this app so the thief's freshly rotated token dies too; the real user simply logs in again.
-    await RefreshToken.updateMany(
-      { userId: stored.userId, typ: stored.typ, revokedAt: { $exists: false } },
-      { $set: { revokedAt: new Date(), revokedBy: 'reuse' } },
-    );
-    throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
-  }
-  if (!stored || stored.revokedAt || stored.expiresAt.getTime() < Date.now()) {
-    throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
-  }
+  const stored = await RefreshToken.findOne({ jti: decoded.jti }).lean();
+  if (!stored || stored.expiresAt.getTime() < Date.now()) throw refreshRejected();
+  // Replaced because nobody had used it, yet here it is: two holders. Only a rotated token may be replayed (below).
+  if (stored.revokedAt && stored.revokedBy === 'superseded') await rejectReusedToken(stored);
+  if (stored.revokedAt && stored.revokedBy !== 'rotation') throw refreshRejected();
 
   // A suspended / deleted account cannot keep minting tokens.
   const account =
@@ -446,19 +467,88 @@ export async function refreshTokens(app: FastifyInstance, refreshToken: string) 
   if (!account || account.status === 'deleted') throw new AppError('UNAUTHORIZED', 'Account not found', 401);
   if (account.status !== 'active') throw new AppError('ACCOUNT_SUSPENDED', 'Account suspended', 403);
 
-  // Atomic rotation: of two parallel refreshes with the same token only one wins.
-  const rotated = await RefreshToken.updateOne({ jti: decoded.jti, revokedAt: { $exists: false } }, { $set: { revokedAt: new Date(), revokedBy: 'rotation' } });
-  if (rotated.modifiedCount !== 1) throw new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
+  // Atomic rotation: of two parallel refreshes with the same token only one rotates it. The successor's id is saved in
+  // the same write, so the other one (and a retry after a lost answer) is given that same successor.
+  let jti: string = randomUUID();
+  const rotated = stored.revokedAt
+    ? null
+    : await RefreshToken.updateOne(
+        { jti: decoded.jti, revokedAt: { $exists: false } },
+        { $set: { revokedAt: new Date(), revokedBy: 'rotation', replacedBy: jti } },
+      );
+  if (rotated?.modifiedCount !== 1) jti = await successorForReplay(decoded.jti);
 
   return issueUserTokens(app, {
     userId: decoded.sub,
     typ: decoded.typ as 'access' | 'pilot',
     familyId: stored.familyId ?? undefined,
+    jti,
   });
 }
 
 /** A rotated token replayed within this window is treated as a client race, not theft. */
 const REUSE_GRACE_MS = 10_000;
+/** How long a lost answer can be recovered by sending the old token again. */
+const LOST_ANSWER_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Each recovery adds one link to the chain; a real phone never gets near this. */
+const MAX_SUPERSEDED_LINKS = 50;
+
+const refreshRejected = () => new AppError('UNAUTHORIZED', 'Refresh token revoked or expired', 401);
+
+/**
+ * A used-up token came back and its successor is in use too: it was stolen (or the client is broken). Kill every live
+ * session of this user in this app so the thief's token dies as well; the real user simply logs in again.
+ */
+async function rejectReusedToken(token: { userId: unknown; typ: string }): Promise<never> {
+  await RefreshToken.updateMany(
+    { userId: token.userId, typ: token.typ, revokedAt: { $exists: false } } as never,
+    { $set: { revokedAt: new Date(), revokedBy: 'reuse' } },
+  );
+  throw refreshRejected();
+}
+
+/**
+ * An already-rotated refresh token was presented again. On a weak network the answer to the first refresh is often lost,
+ * so the app still holds the old token: as long as nobody has used the successor, the app gets a session back.
+ * - within REUSE_GRACE_MS: the same successor again (parallel requests, instant retry);
+ * - later, up to LOST_ANSWER_WINDOW_MS: the unused successor is replaced, so if somebody does hold it, using it exposes
+ *   the theft (`rejectReusedToken`);
+ * - successor already used, too old, or a token from before `replacedBy` existed: theft, as before.
+ * Returns the `jti` to issue.
+ */
+async function successorForReplay(jti: string): Promise<string> {
+  const first = await RefreshToken.findOne({ jti }).lean();
+  // Logged out / revoked by a parallel request.
+  if (!first?.revokedAt || first.revokedBy !== 'rotation') throw refreshRejected();
+  let link = first;
+  for (let i = 0; i < MAX_SUPERSEDED_LINKS && link.replacedBy; i++) {
+    const next = await RefreshToken.findOne({ jti: link.replacedBy }).lean();
+    if (next?.revokedAt) {
+      if (next.revokedBy !== 'superseded') break; // used, logged out or revoked
+      link = next;
+      continue;
+    }
+    if (Date.now() - link.revokedAt!.getTime() <= REUSE_GRACE_MS) return link.replacedBy;
+    if (Date.now() - first.revokedAt.getTime() > LOST_ANSWER_WINDOW_MS) break;
+    if (!next) return link.replacedBy; // the server stopped between the rotation and saving the successor
+    const fresh = randomUUID();
+    const replaced = await RefreshToken.updateOne(
+      { jti: next.jti, revokedAt: { $exists: false } },
+      { $set: { revokedAt: new Date(), revokedBy: 'superseded', replacedBy: fresh } },
+    );
+    if (replaced.modifiedCount === 1) return fresh;
+    // Changed at this very moment: look at the same link again.
+  }
+  if (Date.now() - first.revokedAt.getTime() <= REUSE_GRACE_MS) throw refreshRejected();
+  return rejectReusedToken(first);
+}
+
+/** The person signed out or deleted the account: their live connections end now, not when the access token expires. */
+export async function closeLiveSockets(app: FastifyInstance, role: 'rider' | 'pilot', id: string) {
+  if (!app.io) return;
+  const { disconnectUserSockets } = await import('../socket/index.js');
+  disconnectUserSockets(app.io, role, id);
+}
 
 /** Logout: revokes the presented refresh token. Idempotent: unknown / invalid / already-revoked tokens still succeed. */
 export async function logout(app: FastifyInstance, refreshToken: string, accessUser?: { sub: string; typ: string }) {
@@ -468,10 +558,19 @@ export async function logout(app: FastifyInstance, refreshToken: string, accessU
     if (decoded.jti && (decoded.typ === 'access' || decoded.typ === 'pilot')) {
       // When called with an access token, only that user's own refresh token may be revoked.
       if (accessUser && accessUser.sub !== decoded.sub) return { loggedOut: true };
-      await RefreshToken.updateOne(
-        { jti: decoded.jti, revokedAt: { $exists: false } },
-        { $set: { revokedAt: new Date(), revokedBy: 'logout' } },
-      );
+      // The app may still hold an already-rotated token (lost answer): end the unused successor too, or it could be revived.
+      let jti: string | null | undefined = decoded.jti;
+      for (let i = 0; i <= MAX_SUPERSEDED_LINKS && jti; i++) {
+        const out = await RefreshToken.updateOne(
+          { jti, revokedAt: { $exists: false } },
+          { $set: { revokedAt: new Date(), revokedBy: 'logout' } },
+        );
+        if (out.modifiedCount === 1) break;
+        const old: { revokedBy?: string | null; replacedBy?: string | null } | null = await RefreshToken.findOne({ jti }).select('revokedBy replacedBy').lean();
+        if (i > 0 && old?.revokedBy !== 'superseded') break; // the successor was used: another holder's session, not ours
+        jti = old?.replacedBy;
+      }
+      await closeLiveSockets(app, decoded.typ === 'pilot' ? 'pilot' : 'rider', decoded.sub);
     }
   } catch {
     /* invalid / expired token: nothing to revoke */
@@ -479,8 +578,8 @@ export async function logout(app: FastifyInstance, refreshToken: string, accessU
   return { loggedOut: true };
 }
 
-export async function adminLogin(app: FastifyInstance, email: string, password: string) {
-  await assertAdminNotLocked(email);
+export async function adminLogin(app: FastifyInstance, email: string, password: string, ip: string) {
+  await assertAdminNotLocked(email, ip);
   const logins = env().ADMIN_LOGINS;
   const expected = logins[email.toLowerCase()] ?? logins[email];
   // Always run one full hash check (a dummy for unknown emails) so timing does not reveal valid emails.
@@ -490,10 +589,13 @@ export async function adminLogin(app: FastifyInstance, email: string, password: 
     : // Plaintext values are accepted outside production only (env validation rejects them there).
       expected !== undefined && safeEqual(password, expected);
   if (!expected || !valid) {
-    await recordAdminLoginFailure(email);
+    if (await recordAdminLoginFailure(email, ip)) {
+      // Several of these close together = guessing from many IPs (each IP has its own lock). No email or IP in the log.
+      app.log.warn({ knownAdmin: expected !== undefined }, 'admin login locked after repeated failures');
+    }
     throw new AppError('UNAUTHORIZED', 'Invalid credentials', 401);
   }
-  await clearAdminLoginFailures(email);
+  await clearAdminLoginFailures(email, ip);
 
   // `jti` identifies this session so POST /admin/auth/logout can revoke exactly this token server-side.
   const accessToken = await app.jwt.sign(
